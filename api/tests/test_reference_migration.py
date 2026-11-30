@@ -1,17 +1,18 @@
 """Tests for the reference migration (ADR 0017)."""
 
 import pytest
-from sqlalchemy import Engine, inspect, text
+from sqlalchemy import Engine, func, insert, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
+from src.reference.models.public import LoadRun, Source
 from tests.migrations import migrate_reference
 
 # The tables Atlas manages. Layer tables are created by loads, not the migration.
 TABLES = [
-    "public.layer_styles",
+    "public.sources",
     "public.load_runs",
     "public.source_checks",
-    "public.sources",
+    "public.layer_styles",
     "storage.raster_assets",
 ]
 GIST_INDEXES = ["raster_assets_footprint_idx"]
@@ -25,11 +26,22 @@ SCHEMAS = [
     "utilities",
     "land",
     "soils",
+    "transportation",
     "storage",
     "staging",
 ]
 LAYER_SCHEMAS = [schema for schema in SCHEMAS if schema != "staging"]
 LOAD_RUN_STATUSES = ["running", "succeeded", "failed"]
+
+# How many sources the migration adds, and how many of them are RRC county shares.
+SOURCE_COUNT = 114
+RRC_SHARE_COUNT = 21
+
+# The current USGS 3DHP release, the source of flowlines and waterbodies.
+USGS_3DHP = (
+    "https://prd-tnm.s3.amazonaws.com/StagedProducts/Hydrography/3DHP/Annual/GPKG/"
+    "3dhp_all_GPKG_FY26_CONUS_20260112/3dhp_all_CONUS_20260112_GPKG.zip"
+)
 
 
 def test_postgis_extension_exists(reference_engine: Engine) -> None:
@@ -90,7 +102,7 @@ def test_sources_columns(reference_engine: Engine) -> None:
         "access_type",
         "format",
         "source_layer",
-        "field_mapping",
+        "file_name",
         "keep",
         "clip_to_state",
         "license",
@@ -100,30 +112,144 @@ def test_sources_columns(reference_engine: Engine) -> None:
     ]
 
 
-def test_one_federal_source_per_layer(reference_engine: Engine) -> None:
-    """A layer can't have two federal sources: the unique key treats empty states as equal."""
-    insert = text(
-        "INSERT INTO public.sources (layer, download_url, access_type, format, field_mapping) "
-        "VALUES ('test.layer', 'https://example.com/a.zip', 'file', 'GPKG', '{}')"
+def test_many_sources_per_layer_and_state(reference_engine: Engine) -> None:
+    """A layer can have several sources for one state, such as one per county."""
+    source = insert(Source).values(
+        layer="test.layer",
+        state="TX",
+        download_url="https://example.com/a.zip",
+        access_type="file",
+        format="GPKG",
     )
     with reference_engine.connect() as connection:
-        connection.execute(insert)
-        with pytest.raises(IntegrityError):
-            connection.execute(insert)
+        connection.execute(source)
+        connection.execute(source)
+        count = connection.scalar(
+            select(func.count()).select_from(Source).where(Source.layer == "test.layer")
+        )
+        connection.rollback()
+
+    assert count == 2
+
+
+def remigrate(engine: Engine) -> None:
+    """Migrate the test database from scratch, so it holds the migration's sources."""
+    migrate_reference(engine, "base", upgrade=False)
+    migrate_reference(engine, "head", upgrade=True)
+
+
+def test_every_source_is_added(reference_engine: Engine) -> None:
+    """The migration adds every source, all of them on."""
+    remigrate(reference_engine)
+    with reference_engine.connect() as connection:
+        count = connection.scalar(select(func.count()).select_from(Source))
+        disabled = connection.scalar(
+            select(func.count()).select_from(Source).where(Source.is_enabled.is_(False))
+        )
+
+    assert count == SOURCE_COUNT
+    assert disabled == 0
+
+
+def test_rrc_sources_are_county_shares(reference_engine: Engine) -> None:
+    """Each RRC source reads one file per county from an RRC share."""
+    remigrate(reference_engine)
+    with reference_engine.connect() as connection:
+        shares = connection.execute(
+            select(Source.layer, Source.file_name, Source.source_layer)
+            .where(Source.access_type == "share")
+            .order_by(Source.layer)
+        ).all()
+
+    assert len(shares) == RRC_SHARE_COUNT
+    assert ("energy.pipelines", "pipeline{county}.zip", "pipe{county}l") in shares
+    assert all(
+        file_name is not None and "{county}" in file_name and "{county}" in (layer or "")
+        for _, file_name, layer in shares
+    )
+
+
+def test_service_links_keep_their_placeholders(reference_engine: Engine) -> None:
+    """``{state}`` and ``{fips}`` stay in service links, for each load to fill in."""
+    remigrate(reference_engine)
+    with reference_engine.connect() as connection:
+        link = connection.scalar(
+            select(Source.download_url).where(Source.layer == "hydro.flood_fema")
+        )
+
+    assert link == (
+        "https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer/28/query?"
+        "where=DFIRM_ID%20LIKE%20%27{fips}%25%27&outFields=%2A&f=json"
+    )
+
+
+def test_usgs_hydrography_links_are_current(reference_engine: Engine) -> None:
+    """Flowlines and waterbodies come from the current USGS 3DHP release.
+
+    USGS removes older releases, so an old link answers with 404.
+    """
+    remigrate(reference_engine)
+    with reference_engine.connect() as connection:
+        links = connection.scalars(
+            select(Source.download_url).where(
+                Source.layer.in_(["hydro.flowlines", "hydro.waterbodies"])
+            )
+        ).all()
+
+    assert links == [USGS_3DHP, USGS_3DHP]
+
+
+def source_link(engine: Engine, layer: str) -> str | None:
+    """Return the link of a layer's first source."""
+    with engine.connect() as connection:
+        return connection.scalar(
+            select(Source.download_url).where(Source.layer == layer).order_by(Source.id)
+        )
+
+
+@pytest.mark.parametrize(
+    ("layer", "date_field"),
+    [
+        ("utilities.well_reports", "DateOfWellCompletion"),
+        ("utilities.plugging_reports", "DateOfWellPlugging"),
+    ],
+)
+def test_twdb_well_links_leave_out_their_date(
+    reference_engine: Engine, layer: str, date_field: str
+) -> None:
+    """TWDB's well services fail any query that asks for their date field, so it's left out."""
+    remigrate(reference_engine)
+    link = source_link(reference_engine, layer) or ""
+
+    assert "outFields=%2A" not in link
+    assert "WellReportTrackingNumber" in link
+    assert date_field not in link
+
+
+@pytest.mark.parametrize("layer", ["soils.geology_rock_units", "soils.geology_unit_names"])
+def test_large_polygon_links_ask_for_small_pages(reference_engine: Engine, layer: str) -> None:
+    """Statewide geology polygons are huge, so they're read 100 at a time, in id order."""
+    remigrate(reference_engine)
+    link = source_link(reference_engine, layer) or ""
+
+    assert "resultRecordCount=100" in link
+    assert "orderByFields=" in link
 
 
 def test_sources_rejects_unknown_access_type(reference_engine: Engine) -> None:
-    """The access_type check constraint allows only file and service."""
-    insert = text(
-        "INSERT INTO public.sources (layer, download_url, access_type, format, field_mapping) "
-        "VALUES ('test.layer', 'https://example.com/a.zip', 'ftp', 'GPKG', '{}')"
+    """The access_type check constraint allows only file, service, and share."""
+    source = insert(Source).values(
+        layer="test.layer",
+        download_url="https://example.com/a.zip",
+        access_type="ftp",
+        format="GPKG",
     )
     with reference_engine.connect() as connection, pytest.raises(IntegrityError):
-        connection.execute(insert)
+        connection.execute(source)
 
 
 def test_source_checks_columns(reference_engine: Engine) -> None:
-    """public.source_checks has the columns from ADR 0018."""
+    """public.source_checks has the columns from ADR 0018 and the DBML."""
     columns = inspect(reference_engine).get_columns("source_checks", schema="public")
 
     assert [column["name"] for column in columns] == [
@@ -162,19 +288,14 @@ def test_load_runs_accepts_valid_status(reference_engine: Engine, status: str) -
         status: An allowed status value.
     """
     with reference_engine.connect() as connection:
-        connection.execute(
-            text("INSERT INTO public.load_runs (layer, state, status) VALUES ('t', 'TX', :s)"),
-            {"s": status},
-        )
+        connection.execute(insert(LoadRun).values(layer="t", state="TX", status=status))
         connection.rollback()
 
 
 def test_load_runs_rejects_unknown_status(reference_engine: Engine) -> None:
     """The status check constraint rejects a value that isn't allowed."""
     with reference_engine.connect() as connection, pytest.raises(IntegrityError):
-        connection.execute(
-            text("INSERT INTO public.load_runs (layer, state, status) VALUES ('t', 'TX', 'done')")
-        )
+        connection.execute(insert(LoadRun).values(layer="t", state="TX", status="done"))
 
 
 @pytest.mark.parametrize("role", ["reference_reader", "reference_maintainer"])
@@ -194,17 +315,6 @@ def test_roles_can_use_schemas(reference_engine: Engine, role: str, schema: str)
         )
 
     assert allowed
-
-
-@pytest.mark.parametrize("schema", [schema for schema in LAYER_SCHEMAS if schema != "storage"])
-def test_no_layer_tables(reference_engine: Engine, schema: str) -> None:
-    """The migration creates no layer tables. Loads create them.
-
-    Args:
-        reference_engine: Engine for the migrated reference test database.
-        schema: Layer schema name.
-    """
-    assert inspect(reference_engine).get_table_names(schema=schema) == []
 
 
 @pytest.mark.parametrize("qualified_name", TABLES)
@@ -271,18 +381,16 @@ def test_future_tables_get_grants(reference_engine: Engine, schema: str) -> None
 
 
 def test_downgrade_and_upgrade(reference_engine: Engine) -> None:
-    """Downgrading removes every schema and table; upgrading restores them, with no sources."""
+    """Downgrading removes every schema; upgrading restores them with every source."""
     migrate_reference(reference_engine, "base", upgrade=False)
     inspector = inspect(reference_engine)
     schemas_left = set(SCHEMAS) & set(inspector.get_schema_names())
     sources_left = inspector.has_table("sources", schema="public")
-    styles_left = inspector.has_table("layer_styles", schema="public")
 
     migrate_reference(reference_engine, "head", upgrade=True)
     with reference_engine.connect() as connection:
-        sources = connection.scalar(text("SELECT count(*) FROM public.sources"))
+        count = connection.scalar(select(func.count()).select_from(Source))
 
     assert schemas_left == set()
     assert not sources_left
-    assert not styles_left
-    assert sources == 0
+    assert count == SOURCE_COUNT

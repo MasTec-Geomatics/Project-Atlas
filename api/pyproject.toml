@@ -3,67 +3,67 @@ name = "project-atlas-api"
 version = "0.1.0"
 requires-python = ">=3.14"
 classifiers = [
-  "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.14",
-  "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-  "alembic>=1.20.1",
-  "fastapi[standard]==0.165",
-  "fastapi-swagger-ui-theme>=0.1",
-  "geoalchemy2==0.21",
-  "httpx>=0.28.1",
-  "psycopg==3.3.9",
-  "pydantic==2.14.4",
-  "python-dotenv>=1.2.4",
-  "sqlalchemy==2.1.9",
-  "structlog>=26.1",
-  "uvicorn>=0.54",
+    "alembic>=1.20.1",
+    "fastapi[standard]>=0.165",
+    "fastapi-swagger-ui-theme>=0.1",
+    "geoalchemy2>=0.21",
+    "httpx>=0.28.1",
+    "psycopg>=3.3.9",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "sqlalchemy>=2.1.9",
+    "structlog>=26.1",
+    "uvicorn>=0.55.0",
 ]
 
 [dependency-groups]
 dev = [
-  "mypy>=2.4.1",
-  "pytest>=9.2",
-  "rich>=15",
-  "ruff>=0.17.3",
+    "mypy>=2.4.1",
+    "pytest>=9.2",
+    "rich>=15",
+    "ruff>=0.17.3",
 ]
 
 [tool.ruff]
 line-length = 100
 lint.select = [
-  "B",    # likely bugs
-  "C4",   # comprehensions
-  "DTZ",  # timezone-naive datetimes
-  "E",
-  "F",    # pycodestyle + pyflakes basics
-  "FAST", # FastAPI-specific
-  "I",    # import sorting
-  "N",    # naming
-  "PT",   # pytest style
-  "RUF",  # ruff's own rules
-  "S",    # security (bandit)
-  "SIM",  # simplifications
-  "T20",  # stray print()
-  "UP",   # modern syntax for 3.14
-  "W",
+    "B", # likely bugs
+    "C4", # comprehensions
+    "DTZ", # timezone-naive datetimes
+    "E",
+    "F", # pycodestyle + pyflakes basics
+    "FAST", # FastAPI-specific
+    "I", # import sorting
+    "N", # naming
+    "PT", # pytest style
+    "RUF", # ruff's own rules
+    "S", # security (bandit)
+    "SIM", # simplifications
+    "T20", # stray print()
+    "UP", # modern syntax for 3.14
+    "W",
 ]
-lint.per-file-ignores."tests/**" = [ "S101" ]  # assert is how pytest works
+lint.per-file-ignores."tests/**" = ["S101"]  # assert is how pytest works
 
 [tool.mypy]
-files = [ "main.py", "src", "tests" ]
+files = ["main.py", "src", "tests"]
 python_version = "3.14"
 check_untyped_defs = true
-plugins = [ "pydantic.mypy" ]
+plugins = ["pydantic.mypy"]
 overrides = [
-  # fastapi-swagger-ui-theme has type hints but no py.typed marker, so mypy won't read them
-  # unless told to. This makes mypy check calls into it against its own type hints.
-  { module = "fastapi_swagger_ui_theme.*", follow_untyped_imports = true }
+    # fastapi-swagger-ui-theme has type hints but no py.typed marker, so mypy won't read them
+    # unless told to. This makes mypy check calls into it against its own type hints.
+    { module = "fastapi_swagger_ui_theme.*", follow_untyped_imports = true }
 ]
 
 [tool.pytest]
-ini_options.testpaths = [ "tests" ]
-ini_options.pythonpath = [ "." ]
+ini_options.testpaths = ["tests"]
+ini_options.pythonpath = ["."]
 ini_options.addopts = "-ra --strict-markers --strict-config"
 
 [tool.fastapi]

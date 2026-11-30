@@ -1,0 +1,1037 @@
+"""Tests for the reference loader (ADR 0018, ADR 0021).
+
+Each test builds small datasets, zips them like the providers do, and serves them from a
+local HTTP server, so the full download, stage, swap, and record steps run without the
+internet.
+"""
+
+import json
+import os
+import shutil
+import threading
+import time
+import zipfile
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from functools import partial
+from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import (
+    Engine,
+    Executable,
+    MetaData,
+    Table,
+    TableClause,
+    func,
+    insert,
+    inspect,
+    select,
+    update,
+)
+from sqlalchemy import column as sql_column
+from sqlalchemy import table as sql_table
+from sqlalchemy.exc import DataError
+from sqlalchemy.schema import DropView
+
+from src.reference import load
+from src.reference.load import (
+    LoadError,
+    check_link,
+    explain_gdal_error,
+    fill,
+    plan_loads,
+    readable_error,
+    run_loads,
+)
+from src.reference.models.public import LoadRun, Source, SourceCheck
+
+# Schemas that hold layer tables.
+LAYER_SCHEMAS = ("boundaries", "hydro", "energy", "storage")
+
+
+def square(lon: float, lat: float, size: float = 0.1) -> list[list[float]]:
+    """Return a square ring with its lower-left corner at ``lon``, ``lat``."""
+    return [[lon, lat], [lon, lat + size], [lon + size, lat + size], [lon + size, lat], [lon, lat]]
+
+
+# National files hold every state; each load keeps only its own state's rows.
+STATES: list[dict[str, Any]] = [
+    {"STATEFP": "48", "STUSPS": "TX", "NAME": "Texas", "ring": square(-98.0, 31.0, 1.0)},
+    {"STATEFP": "22", "STUSPS": "LA", "NAME": "Louisiana", "ring": square(-92.0, 31.0, 1.0)},
+]
+COUNTIES: list[dict[str, Any]] = [
+    {"STATEFP": "48", "GEOID": "48453", "NAME": "Travis", "ring": square(-97.8, 30.2)},
+    {"STATEFP": "48", "GEOID": "48201", "NAME": "Harris", "ring": square(-95.4, 29.7)},
+    {
+        "STATEFP": "22",
+        "GEOID": "22033",
+        "NAME": "East Baton Rouge",
+        "ring": square(-91.1, 30.4),
+    },
+]
+PLACES: list[dict[str, Any]] = [
+    {"GEOID": "4805000", "NAME": "Austin", "ring": square(-97.75, 30.25)},
+    {"GEOID": "4835000", "NAME": "Houston", "ring": square(-95.35, 29.75)},
+]
+WETLANDS: list[dict[str, Any]] = [
+    {
+        "ATTRIBUTE": "PEM1C",
+        "WETLAND_TYPE": "Freshwater Emergent Wetland",
+        "ACRES": 2.5,
+        "ring": square(-97.5, 31.5),
+    },
+    {"ATTRIBUTE": "L1UBH", "WETLAND_TYPE": "Lake", "ACRES": 40.0, "ring": square(-97.4, 31.4)},
+]
+
+
+def write_zip(
+    directory: Path,
+    name: str,
+    features: list[dict[str, Any]],
+    *,
+    gdal_format: str = "ESRI Shapefile",
+    layer_name: str | None = None,
+    measured: bool = False,
+) -> None:
+    """Write ``<name>.zip`` holding one dataset, the way providers package downloads.
+
+    The dataset is stored in EPSG:4269 (NAD83), so the staging step has to reproject it.
+
+    Args:
+        directory: Folder the local HTTP server serves.
+        name: File name without extension, such as ``tl_2026_us_state``.
+        features: Attributes plus a ``ring`` for each polygon.
+        gdal_format: ``ESRI Shapefile`` or ``GPKG``.
+        layer_name: Layer name inside a GeoPackage.
+        measured: Whether each point also has a measure (M) value, as some providers'
+            line files do.
+    """
+    collection = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {key: value for key, value in feature.items() if key != "ring"},
+                "geometry": {"type": "Polygon", "coordinates": [feature["ring"]]},
+            }
+            for feature in features
+        ],
+    }
+    build = directory / "build" / name
+    build.mkdir(parents=True, exist_ok=True)
+    geojson = build / f"{name}.geojson"
+    geojson.write_text(json.dumps(collection))
+    suffix = ".shp" if gdal_format == "ESRI Shapefile" else ".gpkg"
+    layer = [] if layer_name is None else ["-nln", layer_name]
+    dimensions = ["-dim", "XYM"] if measured else []
+    load.run_gdal(
+        "ogr2ogr",
+        [
+            "-f",
+            gdal_format,
+            str(build / f"{name}{suffix}"),
+            str(geojson),
+            "-a_srs",
+            "EPSG:4269",
+            *layer,
+            *dimensions,
+        ],
+    )
+
+    with zipfile.ZipFile(directory / f"{name}.zip", "w") as archive:
+        for part in build.iterdir():
+            if part.suffix != ".geojson":
+                archive.write(part, part.name)
+
+
+def drop_layer_tables(engine: Engine) -> None:
+    """Drop every layer table and view a load created, so each test starts with none."""
+    inspector = inspect(engine)
+    with engine.begin() as connection:
+        for schema in LAYER_SCHEMAS:
+            for view in inspector.get_view_names(schema=schema):
+                connection.execute(DropView(Table(view, MetaData(), schema=schema)))
+            for table in inspector.get_table_names(schema=schema):
+                if (schema, table) != ("storage", "raster_assets"):
+                    Table(table, MetaData(), schema=schema).drop(connection)
+
+
+@contextmanager
+def serve(engine: Engine, http_server: HTTPServer) -> Iterator[str]:
+    """Run a local HTTP server with no layer tables, then stop it and clean up.
+
+    Args:
+        engine: Engine for the test reference database.
+        http_server: The server to run, on ``127.0.0.1``.
+
+    Yields:
+        The server's base URL.
+    """
+    drop_layer_tables(engine)
+    thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{http_server.server_port}"
+    finally:
+        http_server.shutdown()
+        http_server.server_close()
+        shutil.rmtree(load.DOWNLOADS_DIR, ignore_errors=True)
+        drop_layer_tables(engine)
+
+
+@pytest.fixture
+def server(tmp_path: Path, clean_engine: Engine) -> Iterator[tuple[Path, str]]:
+    """Serve ``tmp_path`` over HTTP, with no layer tables.
+
+    Yields:
+        The served folder and its base URL.
+    """
+    handler = partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    with serve(clean_engine, ThreadingHTTPServer(("127.0.0.1", 0), handler)) as base_url:
+        yield tmp_path, base_url
+
+
+def add_source(engine: Engine, **values: Any) -> None:
+    """Insert one ``public.sources`` row, with a shapefile download by default."""
+    row = {"access_type": "file", "format": "ESRI Shapefile", **values}
+    with engine.begin() as connection:
+        connection.execute(insert(Source).values(**row))
+
+
+def load_states(engine: Engine, layer: str, states: list[str]) -> None:
+    """Load a layer for the given states, the way the load endpoint does."""
+    run_loads(engine, [plan_loads(engine, layer, state) for state in states])
+
+
+def rows(engine: Engine, query: Executable) -> list[tuple[object, ...]]:
+    """Run a query and return its rows as tuples."""
+    with engine.connect() as connection:
+        return [tuple(row) for row in connection.execute(query)]
+
+
+def loaded_table(name: str, *columns: str) -> TableClause:
+    """Return a layer table or view a load created, such as ``boundaries.states_tx``.
+
+    Args:
+        name: The table or view, with its schema.
+        columns: The columns the test reads.
+
+    Returns:
+        The table, for building a query.
+    """
+    schema, table_name = name.split(".")
+    return sql_table(table_name, *map(sql_column, columns), schema=schema)
+
+
+def add_state_outlines(engine: Engine, base_url: str, folder: Path, states: list[str]) -> None:
+    """Load ``boundaries.states`` for the given states from a national state file."""
+    write_zip(folder, "tl_2026_us_state", STATES)
+    add_source(
+        engine,
+        layer="boundaries.states",
+        download_url=f"{base_url}/tl_2026_us_state.zip",
+        keep={"STUSPS": ["{state}"]},
+    )
+    load_states(engine, "boundaries.states", states)
+
+
+def test_fill() -> None:
+    """``{state}`` and ``{fips}`` are filled in for the state."""
+    assert fill("tl_2026_{fips}_place.zip", "TX") == "tl_2026_48_place.zip"
+    assert fill("{state}_Wetlands", "LA") == "LA_Wetlands"
+
+
+def test_load_creates_the_layer_with_every_field(
+    clean_engine: Engine, server: tuple[Path, str]
+) -> None:
+    """The first load creates the layer table with every provider field, in lowercase."""
+    folder, base_url = server
+    add_state_outlines(clean_engine, base_url, folder, ["TX"])
+
+    columns = [
+        column["name"] for column in inspect(clean_engine).get_columns("states", "boundaries")
+    ]
+    states = loaded_table("boundaries.states", "state", "stusps", "name", "geom")
+    assert columns == ["id", "state", "geom", "statefp", "stusps", "name"]
+    assert rows(
+        clean_engine,
+        select(*states.c["state", "stusps", "name"], func.ST_SRID(states.c.geom)),
+    ) == [("TX", "TX", "Texas", 4326)]
+
+
+def test_load_creates_the_state_view(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """Each state gets its own view of the layer, holding only its rows."""
+    folder, base_url = server
+    add_state_outlines(clean_engine, base_url, folder, ["TX", "LA"])
+
+    texas = loaded_table("boundaries.states_tx", "name")
+    louisiana = loaded_table("boundaries.states_la", "name")
+    assert rows(clean_engine, select(texas.c.name)) == [("Texas",)]
+    assert rows(clean_engine, select(louisiana.c.name)) == [("Louisiana",)]
+
+
+def test_keep_by_fips(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """``{fips}`` in a keep value keeps the state's counties."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_county", COUNTIES)
+    add_source(
+        clean_engine,
+        layer="boundaries.counties",
+        download_url=f"{base_url}/tl_2026_us_county.zip",
+        keep={"STATEFP": ["{fips}"]},
+    )
+
+    load_states(clean_engine, "boundaries.counties", ["TX"])
+
+    counties = loaded_table("boundaries.counties", "state", "geoid", "name")
+    assert rows(
+        clean_engine,
+        select(*counties.c["state", "geoid", "name"]).order_by(counties.c.geoid),
+    ) == [("TX", "48201", "Harris"), ("TX", "48453", "Travis")]
+
+
+def test_link_filled_per_state(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """``{fips}`` in the link downloads the state's own file."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_48_place", PLACES)
+    add_source(
+        clean_engine,
+        layer="boundaries.places",
+        download_url=f"{base_url}/tl_2026_{{fips}}_place.zip",
+    )
+
+    load_states(clean_engine, "boundaries.places", ["TX"])
+
+    places = loaded_table("boundaries.places", "state", "geoid", "name")
+    assert rows(
+        clean_engine,
+        select(*places.c["state", "geoid", "name"]).order_by(places.c.geoid),
+    ) == [("TX", "4805000", "Austin"), ("TX", "4835000", "Houston")]
+
+
+def test_state_sources_replace_the_federal_source(
+    clean_engine: Engine, server: tuple[Path, str]
+) -> None:
+    """A layer's sources for the state are used instead of its federal source."""
+    folder, base_url = server
+    write_zip(folder, "texas_places", PLACES[:1])
+    add_source(
+        clean_engine,
+        layer="boundaries.places",
+        download_url=f"{base_url}/missing_{{fips}}.zip",
+    )
+    add_source(
+        clean_engine,
+        layer="boundaries.places",
+        state="TX",
+        download_url=f"{base_url}/texas_places.zip",
+    )
+
+    load_states(clean_engine, "boundaries.places", ["TX"])
+
+    places = loaded_table("boundaries.places", "name")
+    assert rows(clean_engine, select(places.c.name)) == [("Austin",)]
+
+
+def test_many_sources_for_one_state(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """Every source a layer has for the state is loaded together, such as one per county."""
+    folder, base_url = server
+    write_zip(folder, "travis", [{"NAME": "Austin", "ring": square(-97.75, 30.25)}])
+    write_zip(folder, "harris", [{"NAME": "Houston", "ring": square(-95.35, 29.75)}])
+    for county in ("travis", "harris"):
+        add_source(
+            clean_engine,
+            layer="energy.pipelines",
+            state="TX",
+            download_url=f"{base_url}/{county}.zip",
+        )
+
+    load_states(clean_engine, "energy.pipelines", ["TX"])
+
+    pipelines = loaded_table("energy.pipelines", "name")
+    assert rows(clean_engine, select(pipelines.c.name).order_by(pipelines.c.name)) == [
+        ("Austin",),
+        ("Houston",),
+    ]
+    assert rows(clean_engine, select(func.count()).select_from(LoadRun)) == [(1,)]
+
+
+def test_new_field_becomes_a_column(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """A field the provider adds becomes a new column, and no column is ever dropped."""
+    folder, base_url = server
+    write_zip(folder, "places", [{"NAME": "Austin", "OLD": "a", "ring": square(-97.75, 30.25)}])
+    add_source(clean_engine, layer="boundaries.places", download_url=f"{base_url}/places.zip")
+    load_states(clean_engine, "boundaries.places", ["TX"])
+
+    write_zip(folder, "places", [{"NAME": "Austin", "NEW": "b", "ring": square(-97.75, 30.25)}])
+    load_states(clean_engine, "boundaries.places", ["TX"])
+
+    places = loaded_table("boundaries.places", "name", "old", "new")
+    places_tx = loaded_table("boundaries.places_tx", "name", "old", "new")
+    assert rows(clean_engine, select(*places.c["name", "old", "new"])) == [("Austin", None, "b")]
+    assert rows(clean_engine, select(*places_tx.c["name", "old", "new"])) == [
+        ("Austin", None, "b"),
+    ]
+
+
+def test_provider_state_field_is_kept(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """A provider field named like a layer column is kept as ``source_<name>``."""
+    folder, base_url = server
+    write_zip(folder, "sites", [{"STATE": "Texas", "ID": "7", "ring": square(-97.75, 30.25)}])
+    add_source(clean_engine, layer="hydro.dams", download_url=f"{base_url}/sites.zip")
+
+    load_states(clean_engine, "hydro.dams", ["TX"])
+
+    dams = loaded_table("hydro.dams", "state", "source_state", "source_id")
+    assert rows(clean_engine, select(*dams.c["state", "source_state", "source_id"])) == [
+        ("TX", "Texas", "7"),
+    ]
+
+
+def test_geopackage_layer_and_keep(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """The ``{state}`` layer inside a GeoPackage is loaded, keeping only listed values."""
+    folder, base_url = server
+    write_zip(
+        folder,
+        "TX_geopackage_wetlands",
+        WETLANDS,
+        gdal_format="GPKG",
+        layer_name="TX_Wetlands",
+    )
+    add_source(
+        clean_engine,
+        layer="hydro.wetlands",
+        download_url=f"{base_url}/{{state}}_geopackage_wetlands.zip",
+        format="GPKG",
+        source_layer="{state}_Wetlands",
+        keep={"WETLAND_TYPE": ["Freshwater Emergent Wetland"]},
+    )
+
+    load_states(clean_engine, "hydro.wetlands", ["TX"])
+
+    wetlands = loaded_table("hydro.wetlands", "state", "attribute", "wetland_type")
+    assert rows(
+        clean_engine,
+        select(*wetlands.c["state", "attribute", "wetland_type"]),
+    ) == [("TX", "PEM1C", "Freshwater Emergent Wetland")]
+
+
+def test_clip_to_state(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """With ``clip_to_state``, a shape crossing the state line keeps only its part inside."""
+    folder, base_url = server
+    add_state_outlines(clean_engine, base_url, folder, ["TX"])
+    crossing = [{"GEOID": "1", "NAME": "Across", "ring": square(-97.5, 31.5, 1.0)}]
+    write_zip(folder, "crossing", crossing)
+    add_source(
+        clean_engine,
+        layer="boundaries.places",
+        download_url=f"{base_url}/crossing.zip",
+        clip_to_state=True,
+    )
+
+    load_states(clean_engine, "boundaries.places", ["TX"])
+
+    places = loaded_table("boundaries.places", "geom")
+    [(area,)] = rows(clean_engine, select(func.ST_Area(places.c.geom)))
+    assert area == pytest.approx(0.25, rel=1e-3)
+
+
+def test_clip_needs_the_state_outline(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """A clipped load fails when the state's outline isn't loaded."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_48_place", PLACES)
+    add_source(
+        clean_engine,
+        layer="boundaries.places",
+        download_url=f"{base_url}/tl_2026_{{fips}}_place.zip",
+        clip_to_state=True,
+    )
+
+    with pytest.raises(LoadError, match=r"Load boundaries\.states for TX first"):
+        load_states(clean_engine, "boundaries.places", ["TX"])
+
+
+def test_one_download_for_states_sharing_a_file(
+    clean_engine: Engine,
+    server: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two states from the same national file are loaded from a single download."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_state", STATES)
+    url = f"{base_url}/tl_2026_us_state.zip"
+    add_source(
+        clean_engine,
+        layer="boundaries.states",
+        download_url=url,
+        keep={"STUSPS": ["{state}"]},
+    )
+    downloads: list[str] = []
+    real_download = load.download
+
+    def counting_download(
+        source_url: str,
+        on_progress: load.Counted | None = None,
+    ) -> tuple[Path, str | None]:
+        if not load.kept_download(source_url).exists():
+            downloads.append(source_url)
+        return real_download(source_url, on_progress)
+
+    monkeypatch.setitem(vars(load), "download", counting_download)
+
+    load_states(clean_engine, "boundaries.states", ["TX", "LA"])
+
+    assert downloads == [url]
+    states = loaded_table("boundaries.states", "state", "name")
+    assert rows(clean_engine, select(*states.c["state", "name"]).order_by(states.c.state)) == [
+        ("LA", "Louisiana"),
+        ("TX", "Texas"),
+    ]
+    assert rows(
+        clean_engine,
+        select(LoadRun.state, LoadRun.status).order_by(LoadRun.state),
+    ) == [("LA", "succeeded"), ("TX", "succeeded")]
+
+
+def test_decimal_fields_take_any_size(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """Decimal fields are stored as plain numbers, so a value wider than declared still loads.
+
+    Providers declare decimal fields with a width, such as 24 digits with 15 after the
+    point, and some send values wider than that.
+    """
+    folder, base_url = server
+    write_zip(folder, "wetlands", WETLANDS)
+    add_source(clean_engine, layer="hydro.wetlands", download_url=f"{base_url}/wetlands.zip")
+
+    load_states(clean_engine, "hydro.wetlands", ["TX"])
+
+    [acres] = [
+        column
+        for column in inspect(clean_engine).get_columns("wetlands", "hydro")
+        if column["name"] == "acres"
+    ]
+    assert acres["type"].python_type is float
+
+
+def test_measured_geometry_loads_flat(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """Geometry with measure (M) or height (Z) values is loaded with only X and Y.
+
+    Layer tables hold flat geometry, and some providers' files carry M values.
+    """
+    folder, base_url = server
+    write_zip(folder, "wetlands", WETLANDS, measured=True)
+    add_source(clean_engine, layer="hydro.wetlands", download_url=f"{base_url}/wetlands.zip")
+
+    load_states(clean_engine, "hydro.wetlands", ["TX"])
+
+    with clean_engine.connect() as connection:
+        dimensions = connection.scalars(
+            select(func.ST_NDims(sql_column("geom"))).select_from(
+                sql_table("wetlands", sql_column("geom"), schema="hydro")
+            )
+        ).all()
+    assert dimensions == [2, 2]
+
+
+def test_service_requests_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GDAL retries a request the provider's server answers with a temporary error."""
+    environments: list[dict[str, str]] = []
+
+    def fake_run(*_args: Any, env: dict[str, str], **_kwargs: Any) -> Any:
+        environments.append(env)
+        return load.subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+    monkeypatch.setattr(load.subprocess, "run", fake_run)
+
+    load.run_gdal("ogrinfo", ["--version"])
+
+    [environment] = environments
+    assert environment["GDAL_HTTP_MAX_RETRY"] == load.HTTP_RETRIES
+    assert environment["GDAL_HTTP_RETRY_DELAY"] == load.HTTP_RETRY_DELAY
+
+
+def test_failed_download_fails_the_load(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """A download that fails records the load as failed."""
+    _, base_url = server
+    add_source(clean_engine, layer="boundaries.states", download_url=f"{base_url}/missing.zip")
+
+    with pytest.raises(LoadError, match="404"):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+
+    assert rows(clean_engine, select(LoadRun.state, LoadRun.status)) == [
+        ("TX", "failed"),
+    ]
+
+
+def test_failed_load_does_not_stop_the_others(
+    clean_engine: Engine, server: tuple[Path, str]
+) -> None:
+    """A load that fails is recorded, and the loads after it still run."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_state", STATES)
+    add_source(clean_engine, layer="hydro.wetlands", download_url=f"{base_url}/missing.zip")
+    add_source(
+        clean_engine,
+        layer="boundaries.states",
+        download_url=f"{base_url}/tl_2026_us_state.zip",
+        keep={"STUSPS": ["{state}"]},
+    )
+
+    with pytest.raises(LoadError, match=r"hydro\.wetlands in TX failed"):
+        run_loads(
+            clean_engine,
+            [
+                plan_loads(clean_engine, "hydro.wetlands", "TX"),
+                plan_loads(clean_engine, "boundaries.states", "TX"),
+            ],
+        )
+
+    assert rows(
+        clean_engine,
+        select(LoadRun.layer, LoadRun.status).order_by(LoadRun.layer),
+    ) == [("boundaries.states", "succeeded"), ("hydro.wetlands", "failed")]
+
+
+def test_missing_keep_field_leaves_the_layer_alone(
+    clean_engine: Engine,
+    server: tuple[Path, str],
+) -> None:
+    """A keep field missing from the source fails the load without touching the layer."""
+    folder, base_url = server
+    add_state_outlines(clean_engine, base_url, folder, ["TX"])
+    with clean_engine.begin() as connection:
+        connection.execute(
+            update(Source)
+            .where(Source.layer == "boundaries.states")
+            .values(keep={"USPS": ["{state}"]})
+        )
+
+    with pytest.raises(LoadError, match="usps"):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+
+    states = loaded_table("boundaries.states", "name")
+    assert rows(clean_engine, select(states.c.name)) == [("Texas",)]
+
+
+def test_no_source(clean_engine: Engine) -> None:
+    """A layer with no enabled source for the state can't be planned."""
+    with pytest.raises(LoadError, match=r"No enabled source for hydro\.wetlands in TX"):
+        plan_loads(clean_engine, "hydro.wetlands", "TX")
+
+
+def test_check_link_lists_layers_and_fields(server: tuple[Path, str]) -> None:
+    """Checking a link reports its format, layers, and fields."""
+    folder, base_url = server
+    write_zip(
+        folder, "TX_geopackage_wetlands", WETLANDS, gdal_format="GPKG", layer_name="TX_Wetlands"
+    )
+
+    checked = check_link(
+        "hydro.wetlands",
+        "TX",
+        f"{base_url}/{{state}}_geopackage_wetlands.zip",
+        "file",
+        "GPKG",
+    )
+
+    assert checked.format == "GPKG"
+    assert [(item.name, item.fields) for item in checked.layers] == [
+        ("TX_Wetlands", ["ATTRIBUTE", "WETLAND_TYPE", "ACRES"]),
+    ]
+
+
+def kept_downloads() -> list[Path]:
+    """The files in the kept downloads folder."""
+    if not load.DOWNLOADS_DIR.exists():
+        return []
+    return sorted(load.DOWNLOADS_DIR.iterdir())
+
+
+def test_load_uses_the_checked_download(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """A load uses the file Check link downloaded instead of downloading it again."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_state", STATES)
+    url = f"{base_url}/tl_2026_us_state.zip"
+    add_source(
+        clean_engine,
+        layer="boundaries.states",
+        download_url=url,
+        keep={"STUSPS": ["{state}"]},
+    )
+    check_link("boundaries.states", "TX", url, "file", "ESRI Shapefile")
+    (folder / "tl_2026_us_state.zip").unlink()
+
+    load_states(clean_engine, "boundaries.states", ["TX"])
+
+    states = loaded_table("boundaries.states", "name")
+    assert rows(clean_engine, select(states.c.name)) == [("Texas",)]
+
+
+def test_load_deletes_the_download_after_the_swap(
+    clean_engine: Engine,
+    server: tuple[Path, str],
+) -> None:
+    """Once every load that uses a file is swapped in, the kept download is deleted."""
+    folder, base_url = server
+    url = f"{base_url}/tl_2026_us_state.zip"
+    write_zip(folder, "tl_2026_us_state", STATES)
+    check_link("boundaries.states", "TX", url, "file", "ESRI Shapefile")
+    assert kept_downloads()
+
+    add_state_outlines(clean_engine, base_url, folder, ["TX", "LA"])
+
+    assert kept_downloads() == []
+
+
+def test_failed_load_keeps_the_download(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """A failed load keeps the download, and the next load uses it."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_state", STATES)
+    add_source(
+        clean_engine,
+        layer="boundaries.states",
+        download_url=f"{base_url}/tl_2026_us_state.zip",
+        keep={"USPS": ["{state}"]},
+    )
+    with pytest.raises(LoadError, match="usps"):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+    assert kept_downloads()
+
+    (folder / "tl_2026_us_state.zip").unlink()
+    with clean_engine.begin() as connection:
+        connection.execute(
+            update(Source)
+            .where(Source.layer == "boundaries.states")
+            .values(keep={"STUSPS": ["{state}"]})
+        )
+    load_states(clean_engine, "boundaries.states", ["TX"])
+
+    states = loaded_table("boundaries.states", "name")
+    assert rows(clean_engine, select(states.c.name)) == [("Texas",)]
+    assert kept_downloads() == []
+
+
+def current_run(engine: Engine) -> list[tuple[object, ...]]:
+    """The status, stage, and stage progress of every ``public.load_runs`` row."""
+    return rows(
+        engine,
+        select(LoadRun.status, LoadRun.stage, LoadRun.progress_done, LoadRun.progress_total),
+    )
+
+
+def unzipped_size(archive: Path) -> int:
+    """The total size of the files inside a zip, once unzipped."""
+    with zipfile.ZipFile(archive) as opened:
+        return sum(member.file_size for member in opened.infolist())
+
+
+def stage_order(stages: Sequence[object]) -> list[object]:
+    """The stages in the order they came, each listed once per run of repeats."""
+    return [stage for index, stage in enumerate(stages) if index == 0 or stages[index - 1] != stage]
+
+
+def test_load_records_each_stage(
+    clean_engine: Engine,
+    server: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A running load records each stage in turn, with how far along it is.
+
+    Downloading and unzipping count bytes, copying counts percent, and swapping has no
+    count. The progress is cleared when the load ends.
+    """
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_state", STATES)
+    archive = folder / "tl_2026_us_state.zip"
+    size = archive.stat().st_size
+    unzipped = unzipped_size(archive)
+    add_source(
+        clean_engine,
+        layer="boundaries.states",
+        download_url=f"{base_url}/tl_2026_us_state.zip",
+        keep={"STUSPS": ["{state}"]},
+    )
+    seen: list[tuple[object, ...]] = []
+
+    def watch(recorder: str) -> Any:
+        """Wrap a recorder so the load's row is read back each time it's written."""
+        recorder_function = vars(load)[recorder]
+
+        def watching(*args: Any) -> None:
+            recorder_function(*args)
+            seen.extend(current_run(clean_engine))
+
+        return watching
+
+    for recorder_name in ("set_stage", "record_progress"):
+        monkeypatch.setitem(vars(load), recorder_name, watch(recorder_name))
+
+    load_states(clean_engine, "boundaries.states", ["TX"])
+
+    assert stage_order([row[1] for row in seen]) == [
+        "downloading",
+        "unzipping",
+        "copying",
+        "swapping",
+    ]
+    last = {row[1]: row for row in seen}
+    assert last["downloading"] == ("running", "downloading", size, size)
+    assert last["unzipping"] == ("running", "unzipping", unzipped, unzipped)
+    assert last["copying"] == ("running", "copying", 100, 100)
+    assert last["swapping"] == ("running", "swapping", None, None)
+    assert current_run(clean_engine) == [("succeeded", None, None, None)]
+
+
+def test_unzip_refuses_a_path_outside_its_folder(
+    clean_engine: Engine,
+    server: tuple[Path, str],
+) -> None:
+    """A zip holding a path that climbs out of the unzip folder fails the load."""
+    folder, base_url = server
+    with zipfile.ZipFile(folder / "climbing.zip", "w") as archive:
+        archive.writestr("../outside.shp", "x")
+    add_source(clean_engine, layer="boundaries.states", download_url=f"{base_url}/climbing.zip")
+
+    with pytest.raises(LoadError, match=r"outside\.shp"):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+
+
+def test_clipped_load_stages_only_the_state_area(
+    clean_engine: Engine,
+    server: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A load cut at the state line stages only what's inside the state's rectangle."""
+    folder, base_url = server
+    add_state_outlines(clean_engine, base_url, folder, ["TX"])
+    write_zip(folder, "tl_2026_48_place", PLACES)
+    add_source(
+        clean_engine,
+        layer="boundaries.places",
+        download_url=f"{base_url}/tl_2026_{{fips}}_place.zip",
+        clip_to_state=True,
+    )
+    commands: list[list[str]] = []
+    real_run_gdal = load.run_gdal
+
+    def recording_run_gdal(
+        tool: str,
+        arguments: list[str],
+        *,
+        password: str | None = None,
+        on_progress: load.Counted | None = None,
+    ) -> str:
+        commands.append(arguments)
+        return real_run_gdal(tool, arguments, password=password, on_progress=on_progress)
+
+    monkeypatch.setitem(vars(load), "run_gdal", recording_run_gdal)
+
+    load_states(clean_engine, "boundaries.places", ["TX"])
+
+    [staging_command] = commands
+    spat = staging_command.index("-spat")
+    assert [float(value) for value in staging_command[spat + 1 : spat + 5]] == pytest.approx(
+        [-98.0, 31.0, -97.0, 32.0],
+        abs=1e-3,
+    )
+    assert staging_command[spat + 5 : spat + 7] == ["-spat_srs", "EPSG:4326"]
+
+
+def test_restart_fails_interrupted_loads(clean_engine: Engine) -> None:
+    """Loads left running when the API stopped are recorded as failed."""
+    with clean_engine.begin() as connection:
+        connection.execute(
+            insert(LoadRun).values(
+                layer="hydro.wetlands",
+                state="TX",
+                status="running",
+                stage="downloading",
+            ),
+        )
+
+    load.fail_interrupted_runs(clean_engine)
+
+    assert rows(
+        clean_engine,
+        select(LoadRun.status, LoadRun.stage, LoadRun.error, LoadRun.finished_at.is_not(None)),
+    ) == [("failed", None, "The API restarted during this load.", True)]
+
+
+def test_check_link_reports_its_progress(server: tuple[Path, str]) -> None:
+    """Checking a link reports the download, then the unzip, then reading the fields."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_state", STATES)
+    archive = folder / "tl_2026_us_state.zip"
+    size = archive.stat().st_size
+    unzipped = unzipped_size(archive)
+    progress: list[tuple[str, int | None, int | None]] = []
+
+    def report(stage: str, done: int | None, total: int | None) -> None:
+        progress.append((stage, done, total))
+
+    check_link(
+        "boundaries.states",
+        "TX",
+        f"{base_url}/tl_2026_us_state.zip",
+        "file",
+        "ESRI Shapefile",
+        progress=report,
+    )
+
+    assert stage_order([stage for stage, _, _ in progress]) == [
+        "downloading",
+        "unzipping",
+        "reading",
+    ]
+    last = {stage: (done, total) for stage, done, total in progress}
+    assert last == {
+        "downloading": (size, size),
+        "unzipping": (unzipped, unzipped),
+        "reading": (None, None),
+    }
+
+
+def source_checks(engine: Engine) -> list[tuple[object, ...]]:
+    """The layer, state, result, and error of every ``public.source_checks`` row."""
+    return rows(
+        engine,
+        select(
+            SourceCheck.layer, SourceCheck.state, SourceCheck.update_available, SourceCheck.error
+        ).order_by(SourceCheck.checked_at, SourceCheck.id),
+    )
+
+
+def test_source_check_finds_a_newer_file(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """A source whose file changed since the last load is marked as having an update."""
+    folder, base_url = server
+    add_state_outlines(clean_engine, base_url, folder, ["TX"])
+
+    load.check_sources(clean_engine)
+    later = time.time() + 3600
+    os.utime(folder / "tl_2026_us_state.zip", (later, later))
+    load.check_sources(clean_engine)
+
+    assert source_checks(clean_engine) == [
+        ("boundaries.states", "TX", False, None),
+        ("boundaries.states", "TX", True, None),
+    ]
+
+
+def test_source_check_reports_each_source(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """A change check reports each layer and state before asking its sources.
+
+    The two states share one national file, so the file is asked once, but each state is
+    still reported and recorded.
+    """
+    folder, base_url = server
+    add_state_outlines(clean_engine, base_url, folder, ["LA", "TX"])
+    progress: list[tuple[int, int, str, str]] = []
+
+    def report(checked: int, total: int, layer: str, state: str) -> None:
+        progress.append((checked, total, layer, state))
+
+    count = load.check_sources(clean_engine, progress=report)
+
+    assert count == 2
+    assert progress == [
+        (0, 2, "boundaries.states", "LA"),
+        (1, 2, "boundaries.states", "TX"),
+    ]
+    assert len(source_checks(clean_engine)) == 2
+
+
+def test_source_check_records_an_unreachable_source(
+    clean_engine: Engine,
+    server: tuple[Path, str],
+) -> None:
+    """A source that can't be reached is recorded with the reason."""
+    folder, base_url = server
+    add_state_outlines(clean_engine, base_url, folder, ["TX"])
+    (folder / "tl_2026_us_state.zip").unlink()
+
+    load.check_sources(clean_engine)
+
+    [(layer, state, update_available, error)] = source_checks(clean_engine)
+    assert (layer, state, update_available) == ("boundaries.states", "TX", False)
+    assert isinstance(error, str)
+    assert "404" in error
+
+
+# What ogr2ogr printed when a service dropped the connection, from a real failed load.
+DROPPED_CONNECTION = (
+    "ERROR 1: HTTP/2 stream 1 reset by server (error 0x2 INTERNAL_ERROR). You may set the "
+    "CPL_CURL_IGNORE_ERROR configuration option to YES to try to ignore it.\n"
+    "ERROR 1: Unable to open datasource `ESRIJSON:https://services.arcgis.com/QVENGdaPbd4LUkLV/"
+    "arcgis/rest/services/USFWS_Critical_Habitat/FeatureServer/0/query?where=1%3D1&f=json' "
+    "with the following drivers.\n  -> `MEM'\n  -> `FITS'\n  -> `PCIDSK'\n"
+    "ERROR 1: libpodofo.so.2: cannot open shared object file: No such file or directory\n"
+    "  -> `ESRI Shapefile'\n  -> `HTTP'\n"
+)
+
+
+def test_dropped_connection_is_explained() -> None:
+    """A dropped connection says so in plain words, without GDAL's driver list."""
+    assert explain_gdal_error(DROPPED_CONNECTION) == (
+        "The provider's server dropped the connection partway through. "
+        "This is usually temporary; try the load again later."
+    )
+
+
+# What ogr2ogr printed when a provider's server never answered, from a real failed load.
+NO_ANSWER = (
+    "ERROR 1: Failed to connect to gisweb.tceq.texas.gov:443 after 133016 ms: Could not "
+    "connect to server\n"
+    "ERROR 1: Unable to open datasource `ESRIJSON:https://gisweb.tceq.texas.gov/arcgis/rest/"
+    "services/Public/Surface_Water/MapServer/5/query?where=1%3D1&f=json' "
+    "with the following drivers.\n  -> `MEM'\n"
+)
+
+
+def test_server_that_never_answers_is_explained() -> None:
+    """A server that can't be reached says so, instead of blaming the data."""
+    assert explain_gdal_error(NO_ANSWER) == (
+        "The provider's server didn't answer. The site may be down; try the load again later."
+    )
+
+
+def test_unreadable_file_is_explained() -> None:
+    """A file GDAL can't open says the link didn't give data it can read."""
+    stderr = "ERROR 4: /tmp/work/dataset.shp not recognized as being in a supported file format.\n"
+
+    assert explain_gdal_error(stderr) == (
+        "The link didn't give data that can be read. Open it with Check link to see what "
+        "it returns."
+    )
+
+
+def test_database_errors_leave_out_the_sql() -> None:
+    """A database error shows the database's own message, without the SQL it ran."""
+    error = DataError(
+        "the statement that failed",
+        {"param_1": "TX"},
+        Exception("Geometry has M dimension but column does not\nDETAIL: more"),
+    )
+
+    assert readable_error(error) == "Geometry has M dimension but column does not"
+
+
+def test_other_load_errors_are_shown_as_they_are() -> None:
+    """Any other error shows its own message."""
+    assert readable_error(LoadError("No enabled source for hydro.wetlands in TX")) == (
+        "No enabled source for hydro.wetlands in TX"
+    )
+
+
+def test_other_errors_keep_only_the_error_lines() -> None:
+    """Any other error keeps GDAL's error lines, without the driver list or library noise."""
+    stderr = (
+        "Warning 1: something minor\n"
+        "ERROR 1: libpodofo.so.2: cannot open shared object file: No such file or directory\n"
+        "ERROR 1: Field 'usps' not found.\n"
+        "  -> `MEM'\n"
+    )
+
+    assert explain_gdal_error(stderr) == "Field 'usps' not found."

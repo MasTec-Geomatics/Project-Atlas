@@ -17,7 +17,7 @@ from sqlalchemy import Engine, insert
 
 from src.app import app
 from src.reference import api
-from src.reference.load import Load
+from src.reference.load import Load, LoadError
 from src.reference.models.public import LoadRun, Source
 
 client = TestClient(app)
@@ -37,7 +37,6 @@ def add_source(engine: Engine, layer: str, state: str | None = None) -> None:
                 download_url=f"https://example.com/{layer}/{state or '{state}'}.zip",
                 access_type="file",
                 format="GPKG",
-                field_mapping={"name": "NAME"},
             )
         )
 
@@ -47,15 +46,101 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[list[Load]]:
     """Record the loads the endpoint starts, instead of running them.
 
     Returns:
-        The loads of each started request.
+        The loads of each started request, every layer and state's loads together.
     """
     calls: list[list[Load]] = []
 
-    def record(_engine: Engine, loads: Sequence[Load]) -> None:
-        calls.append(list(loads))
+    def record(_engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
+        calls.append([load for loads in plans for load in loads])
 
     monkeypatch.setitem(vars(api), "run_loads", record)
     return calls
+
+
+def test_load_pairs(api_engine: Engine, started: list[list[Load]]) -> None:
+    """Each layer and state pair is loaded, in one background run."""
+    add_source(api_engine, "boundaries.counties")
+
+    response = client.post(
+        URL,
+        json=[
+            {"layer": "boundaries.counties", "state": "TX"},
+            {"layer": "boundaries.counties", "state": "LA"},
+        ],
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {
+        "loads": [
+            {"layer": "boundaries.counties", "state": "TX"},
+            {"layer": "boundaries.counties", "state": "LA"},
+        ]
+    }
+    [loads] = started
+    assert [(load.layer, load.state, load.url) for load in loads] == [
+        ("boundaries.counties", "TX", "https://example.com/boundaries.counties/TX.zip"),
+        ("boundaries.counties", "LA", "https://example.com/boundaries.counties/LA.zip"),
+    ]
+
+
+def test_state_source_is_used(api_engine: Engine, started: list[list[Load]]) -> None:
+    """A state's sources are used for it; other states use the federal source."""
+    add_source(api_engine, "hydro.wetlands")
+    add_source(api_engine, "hydro.wetlands", "TX")
+
+    client.post(
+        URL,
+        json=[
+            {"layer": "hydro.wetlands", "state": "TX"},
+            {"layer": "hydro.wetlands", "state": "LA"},
+        ],
+    )
+
+    [loads] = started
+    assert [load.url for load in loads] == [
+        "https://example.com/hydro.wetlands/TX.zip",
+        "https://example.com/hydro.wetlands/LA.zip",
+    ]
+
+
+def test_duplicate_pairs_load_once(api_engine: Engine, started: list[list[Load]]) -> None:
+    """The same layer and state sent twice is loaded once."""
+    add_source(api_engine, "hydro.wetlands")
+
+    response = client.post(
+        URL,
+        json=[
+            {"layer": "hydro.wetlands", "state": "TX"},
+            {"layer": "hydro.wetlands", "state": "TX"},
+        ],
+    )
+
+    assert response.json() == {"loads": [{"layer": "hydro.wetlands", "state": "TX"}]}
+    [loads] = started
+    assert len(loads) == 1
+
+
+def test_problems_start_nothing(api_engine: Engine, started: list[list[Load]]) -> None:
+    """An unknown layer or a missing source answers 422, listing each, and starts nothing."""
+    add_source(api_engine, "hydro.wetlands")
+
+    response = client.post(
+        URL,
+        json=[
+            {"layer": "hydro.wetlands", "state": "TX"},
+            {"layer": "Not a layer", "state": "TX"},
+            {"layer": "boundaries.places", "state": "LA"},
+        ],
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": [
+            "No layer named 'Not a layer'",
+            "No enabled source for boundaries.places in LA",
+        ]
+    }
+    assert started == []
 
 
 @pytest.mark.usefixtures("api_engine")
@@ -74,6 +159,22 @@ def test_bad_state_code(started: list[list[Load]]) -> None:
 
     assert response.status_code == 422
     assert started == []
+
+
+def test_failed_load_does_not_break_the_response(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A load that fails in the background still leaves the 202 response intact."""
+    add_source(api_engine, "hydro.wetlands")
+
+    def failing_loads(_engine: Engine, _plans: Sequence[Sequence[Load]]) -> None:
+        raise LoadError("source is down")
+
+    monkeypatch.setitem(vars(api), "run_loads", failing_loads)
+
+    response = client.post(URL, json=[{"layer": "hydro.wetlands", "state": "TX"}])
+
+    assert response.status_code == 202
 
 
 def add_run(engine: Engine, layer: str, state: str, status: str, started: datetime) -> None:
@@ -112,21 +213,22 @@ def test_states_are_in_name_order() -> None:
 
 
 def test_layers_come_from_the_sources(api_engine: Engine) -> None:
-    """Each layer with a source comes back once, by name, with its table and schema."""
+    """Every layer with a source comes back once, by name, grouped by its schema."""
     add_source(api_engine, "hydro.wetlands")
     add_source(api_engine, "hydro.wetlands", "TX")
-    add_source(api_engine, "boundaries.states")
+    add_source(api_engine, "energy.pipelines", "TX")
 
     response = client.get(LAYERS_URL)
 
     assert response.status_code == 200
     assert response.json() == [
-        {"name": "boundaries.states", "title": "states", "group": "boundaries"},
+        {"name": "energy.pipelines", "title": "pipelines", "group": "energy"},
         {"name": "hydro.wetlands", "title": "wetlands", "group": "hydro"},
     ]
 
 
-def test_no_layers_without_sources(api_engine: Engine) -> None:
+@pytest.mark.usefixtures("api_engine")
+def test_no_layers_without_sources() -> None:
     """With no sources, there are no layers."""
     assert client.get(LAYERS_URL).json() == []
 

@@ -8,7 +8,6 @@ from sqlalchemy import (
     DateTime,
     Identity,
     Index,
-    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -21,14 +20,19 @@ class Source(ReferenceBase):
     """Where a layer comes from and how to read it.
 
     A source with no ``state`` is federal and covers every state. A source with a
-    ``state`` covers only that state. A load uses the state source if there is one,
-    otherwise the federal source.
+    ``state`` covers only that state. A layer can have several sources for one state,
+    such as one per county. A load uses the layer's sources for the state if it has any,
+    otherwise its federal sources.
+
+    A ``share`` source is a GoAnywhere share page. Its ``file_name`` picks the files to
+    load, such as ``pipeline{county}.zip``, and its ``source_layer`` names the layer in
+    each, such as ``pipe{county}l``.
     """
 
     __tablename__ = "sources"
     __table_args__ = (
-        UniqueConstraint("layer", "state", postgresql_nulls_not_distinct=True),
-        CheckConstraint("access_type IN ('file', 'service')", name="access_type"),
+        Index(None, "layer", "state"),
+        CheckConstraint("access_type IN ('file', 'service', 'share')", name="access_type"),
         {"schema": "public"},
     )
 
@@ -39,7 +43,7 @@ class Source(ReferenceBase):
     access_type: Mapped[str]
     format: Mapped[str]
     source_layer: Mapped[str | None]
-    field_mapping: Mapped[dict[str, str]] = mapped_column(JSONB)
+    file_name: Mapped[str | None]
     keep: Mapped[dict[str, list[str]] | None] = mapped_column(JSONB)
     clip_to_state: Mapped[bool] = mapped_column(server_default="false")
     license: Mapped[str | None]

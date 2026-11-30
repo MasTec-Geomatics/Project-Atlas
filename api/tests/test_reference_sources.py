@@ -23,12 +23,11 @@ PLACES_SOURCE: dict[str, Any] = {
     "download_url": "https://example.com/tl_2026_{fips}_place.zip",
     "access_type": "file",
     "format": "ESRI Shapefile",
-    "field_mapping": {"geoid": "GEOID", "name": "NAME"},
 }
 
 
 def test_add_federal_and_state_sources(api_engine: Engine) -> None:
-    """A layer can have one federal source and one source per state."""
+    """A layer can have a federal source and sources for each state."""
     federal = client.post(URL, json=PLACES_SOURCE)
     texas = client.post(
         URL, json={**PLACES_SOURCE, "state": "TX", "download_url": "https://tx.example.com/a.zip"}
@@ -45,24 +44,40 @@ def test_add_federal_and_state_sources(api_engine: Engine) -> None:
     ]
 
 
-def test_second_federal_source_conflicts(api_engine: Engine) -> None:
-    """A layer can't have two federal sources."""
-    client.post(URL, json=PLACES_SOURCE)
+def test_many_sources_for_one_state(api_engine: Engine) -> None:
+    """A layer can have several sources for one state, such as one per county."""
+    first = client.post(URL, json={**PLACES_SOURCE, "state": "TX"})
+    second = client.post(
+        URL, json={**PLACES_SOURCE, "state": "TX", "download_url": "https://tx.example.com/b.zip"}
+    )
 
-    response = client.post(URL, json=PLACES_SOURCE)
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert len(client.get(URL).json()) == 2
 
-    assert response.status_code == 409
-    assert response.json() == {"detail": "boundaries.places already has a federal source"}
 
+def test_add_share_source(api_engine: Engine) -> None:
+    """A share source keeps its file name and layer name, each with ``{county}``."""
+    response = client.post(
+        URL,
+        json={
+            "layer": "energy.pipelines",
+            "state": "TX",
+            "download_url": "https://mft.rrc.texas.gov/link/pipelines",
+            "access_type": "share",
+            "format": "ESRI Shapefile",
+            "file_name": "pipeline{county}.zip",
+            "source_layer": "pipe{county}l",
+        },
+    )
 
-def test_second_state_source_conflicts(api_engine: Engine) -> None:
-    """A layer can't have two sources for the same state."""
-    client.post(URL, json={**PLACES_SOURCE, "state": "TX"})
-
-    response = client.post(URL, json={**PLACES_SOURCE, "state": "TX"})
-
-    assert response.status_code == 409
-    assert response.json() == {"detail": "boundaries.places already has a source for TX"}
+    assert response.status_code == 201
+    saved = client.get(URL).json()[0]
+    assert (saved["access_type"], saved["file_name"], saved["source_layer"]) == (
+        "share",
+        "pipeline{county}.zip",
+        "pipe{county}l",
+    )
 
 
 def test_unknown_layer(api_engine: Engine) -> None:
@@ -82,7 +97,7 @@ def test_unknown_state(api_engine: Engine) -> None:
 
 
 def test_unknown_access_type(api_engine: Engine) -> None:
-    """The access type must be file or service."""
+    """The access type must be file, service, or share."""
     response = client.post(URL, json={**PLACES_SOURCE, "access_type": "ftp"})
 
     assert response.status_code == 422
@@ -97,7 +112,7 @@ def test_edit_source(api_engine: Engine) -> None:
 
     assert response.status_code == 200
     assert response.json()["download_url"] == new_url
-    assert response.json()["field_mapping"] == PLACES_SOURCE["field_mapping"]
+    assert response.json()["format"] == PLACES_SOURCE["format"]
 
 
 def test_edit_missing_source(api_engine: Engine) -> None:
@@ -130,7 +145,7 @@ def test_check_bad_link(api_engine: Engine) -> None:
 
 
 def test_check_unknown_layer(api_engine: Engine) -> None:
-    """A name that can't be a layer answers 422 before anything is checked."""
+    """An unknown layer answers 422 before anything is checked."""
     response = client.post(
         f"{URL}/check",
         json={"layer": "nope", "state": "TX", "download_url": "https://example.com/a.zip"},
@@ -144,15 +159,14 @@ def test_check_streams_progress_then_the_result(
 ) -> None:
     """A link check streams the download, then the unzip, then reading, then the result."""
 
-    def fake_check_link(*_args: Any, progress: Any) -> CheckedLink:
+    def fake_check_link(*_args: Any, file_name: str | None, progress: Any) -> CheckedLink:
+        assert file_name is None
         progress("downloading", 340, 1200)
         progress("unzipping", 500, 4000)
         progress("reading", None, None)
         return CheckedLink(
             format="GPKG",
             layers=[SourceLayer(name="places", fields=["NAME"])],
-            source_layer=None,
-            field_mapping={"name": "NAME", "geoid": None},
         )
 
     monkeypatch.setitem(vars(api), "check_link", fake_check_link)
@@ -172,11 +186,38 @@ def test_check_streams_progress_then_the_result(
             "result": {
                 "format": "GPKG",
                 "layers": [{"name": "places", "fields": ["NAME"]}],
-                "source_layer": None,
-                "field_mapping": {"name": "NAME", "geoid": None},
             },
         },
     ]
+
+
+def test_check_passes_the_share_file_name(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A share link check passes its file name to the check."""
+    checked_names: list[str | None] = []
+
+    def fake_check_link(*_args: Any, file_name: str | None, progress: Any) -> CheckedLink:
+        checked_names.append(file_name)
+        progress("reading", None, None)
+        return CheckedLink(format="ESRI Shapefile", layers=[])
+
+    monkeypatch.setitem(vars(api), "check_link", fake_check_link)
+
+    response = client.post(
+        f"{URL}/check",
+        json={
+            "layer": "energy.pipelines",
+            "state": "TX",
+            "download_url": "https://mft.rrc.texas.gov/link/pipelines",
+            "access_type": "share",
+            "format": "ESRI Shapefile",
+            "file_name": "pipeline{county}.zip",
+        },
+    )
+
+    assert response.status_code == 200
+    assert checked_names == ["pipeline{county}.zip"]
 
 
 def add_check(
