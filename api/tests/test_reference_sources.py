@@ -130,10 +130,10 @@ def test_check_bad_link(api_engine: Engine) -> None:
 
 
 def test_check_unknown_layer(api_engine: Engine) -> None:
-    """An unknown layer answers 422 before anything is checked."""
+    """A name that can't be a layer answers 422 before anything is checked."""
     response = client.post(
         f"{URL}/check",
-        json={"layer": "nope.nope", "state": "TX", "download_url": "https://example.com/a.zip"},
+        json={"layer": "nope", "state": "TX", "download_url": "https://example.com/a.zip"},
     )
 
     assert response.status_code == 422

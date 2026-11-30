@@ -1,19 +1,20 @@
 """Tests for the reference migration (ADR 0017)."""
 
-import re
-from pathlib import Path
-
 import pytest
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from tests.migrations import migrate_reference
 
-DBML = (Path(__file__).resolve().parents[2] / "docs" / "reference-db.dbml").read_text()
-
-# Every table and every GiST index name, read from the DBML so the tests follow it.
-TABLES = re.findall(r"^Table (\w+\.\w+) \{", DBML, flags=re.MULTILINE)
-GIST_INDEXES = re.findall(r"\[name: '(\w+)', note: 'GiST']", DBML)
+# The tables Atlas manages. Layer tables are created by loads, not the migration.
+TABLES = [
+    "public.layer_styles",
+    "public.load_runs",
+    "public.source_checks",
+    "public.sources",
+    "storage.raster_assets",
+]
+GIST_INDEXES = ["raster_assets_footprint_idx"]
 
 SCHEMAS = [
     "boundaries",
@@ -29,24 +30,6 @@ SCHEMAS = [
 ]
 LAYER_SCHEMAS = [schema for schema in SCHEMAS if schema != "staging"]
 LOAD_RUN_STATUSES = ["running", "succeeded", "failed"]
-# Every source the migrations add, as (layer, state), ordered by layer.
-STARTING_SOURCES = [
-    ("boundaries.counties", None),
-    ("boundaries.places", None),
-    ("boundaries.states", None),
-    ("cultural.nrhp", None),
-    ("hydro.flowlines", "TX"),
-    ("hydro.waterbodies", "TX"),
-    ("hydro.wetlands", None),
-    ("land.parcels", "TX"),
-    ("land.protected_areas", None),
-    ("utilities.water_wells", "TX"),
-]
-BEFORE_SEEDED = "5c2d9e71a0b4"
-PAGE_PARCELS = text(
-    "INSERT INTO public.sources (layer, state, download_url, access_type, format, field_mapping) "
-    "VALUES ('land.parcels', 'TX', 'https://example.com/parcels.zip', 'file', 'GPKG', '{}')"
-)
 
 
 def test_postgis_extension_exists(reference_engine: Engine) -> None:
@@ -66,11 +49,11 @@ def test_schemas_exist(reference_engine: Engine) -> None:
 
 @pytest.mark.parametrize("qualified_name", TABLES)
 def test_table_exists(reference_engine: Engine, qualified_name: str) -> None:
-    """Every table in docs/reference-db.dbml exists.
+    """Every table Atlas manages exists.
 
     Args:
         reference_engine: Engine for the migrated reference test database.
-        qualified_name: Table name with its schema, such as ``hydro.wetlands``.
+        qualified_name: Table name with its schema, such as ``public.sources``.
     """
     schema, table = qualified_name.split(".")
 
@@ -79,11 +62,11 @@ def test_table_exists(reference_engine: Engine, qualified_name: str) -> None:
 
 @pytest.mark.parametrize("index_name", GIST_INDEXES)
 def test_spatial_index_is_gist(reference_engine: Engine, index_name: str) -> None:
-    """Every spatial index exists with its DBML name and uses GiST.
+    """Every spatial index exists and uses GiST.
 
     Args:
         reference_engine: Engine for the migrated reference test database.
-        index_name: Index name from the DBML, such as ``wetlands_geom_idx``.
+        index_name: Index name, such as ``raster_assets_footprint_idx``.
     """
     with reference_engine.connect() as connection:
         definition = connection.scalar(
@@ -96,7 +79,7 @@ def test_spatial_index_is_gist(reference_engine: Engine, index_name: str) -> Non
 
 
 def test_sources_columns(reference_engine: Engine) -> None:
-    """public.sources has the columns from the DBML."""
+    """public.sources has its columns."""
     columns = inspect(reference_engine).get_columns("sources", schema="public")
 
     assert [column["name"] for column in columns] == [
@@ -140,7 +123,7 @@ def test_sources_rejects_unknown_access_type(reference_engine: Engine) -> None:
 
 
 def test_source_checks_columns(reference_engine: Engine) -> None:
-    """public.source_checks has the columns from ADR 0018 and the DBML."""
+    """public.source_checks has the columns from ADR 0018."""
     columns = inspect(reference_engine).get_columns("source_checks", schema="public")
 
     assert [column["name"] for column in columns] == [
@@ -163,7 +146,7 @@ def test_load_runs_started_at_defaults_to_now(reference_engine: Engine) -> None:
 
 
 def test_load_runs_index(reference_engine: Engine) -> None:
-    """public.load_runs has its lookup index from the DBML."""
+    """public.load_runs has its lookup index."""
     indexes = inspect(reference_engine).get_indexes("load_runs", schema="public")
     by_name = {index["name"]: index["column_names"] for index in indexes}
 
@@ -211,6 +194,17 @@ def test_roles_can_use_schemas(reference_engine: Engine, role: str, schema: str)
         )
 
     assert allowed
+
+
+@pytest.mark.parametrize("schema", [schema for schema in LAYER_SCHEMAS if schema != "storage"])
+def test_no_layer_tables(reference_engine: Engine, schema: str) -> None:
+    """The migration creates no layer tables. Loads create them.
+
+    Args:
+        reference_engine: Engine for the migrated reference test database.
+        schema: Layer schema name.
+    """
+    assert inspect(reference_engine).get_table_names(schema=schema) == []
 
 
 @pytest.mark.parametrize("qualified_name", TABLES)
@@ -277,69 +271,18 @@ def test_future_tables_get_grants(reference_engine: Engine, schema: str) -> None
 
 
 def test_downgrade_and_upgrade(reference_engine: Engine) -> None:
-    """Downgrading removes every schema; upgrading restores them with the starting sources."""
+    """Downgrading removes every schema and table; upgrading restores them, with no sources."""
     migrate_reference(reference_engine, "base", upgrade=False)
     inspector = inspect(reference_engine)
     schemas_left = set(SCHEMAS) & set(inspector.get_schema_names())
     sources_left = inspector.has_table("sources", schema="public")
+    styles_left = inspector.has_table("layer_styles", schema="public")
 
     migrate_reference(reference_engine, "head", upgrade=True)
     with reference_engine.connect() as connection:
-        starting = connection.execute(
-            text("SELECT layer, state FROM public.sources ORDER BY layer")
-        ).all()
+        sources = connection.scalar(text("SELECT count(*) FROM public.sources"))
 
     assert schemas_left == set()
     assert not sources_left
-    assert [tuple(row) for row in starting] == STARTING_SOURCES
-
-
-def test_seeded_sources_are_web_services(reference_engine: Engine) -> None:
-    """Every source the seed migration adds is a web service with a field for each column."""
-    with reference_engine.connect() as connection:
-        rows = connection.execute(
-            text(
-                "SELECT layer, access_type, format, field_mapping FROM public.sources "
-                "WHERE layer NOT LIKE 'boundaries.%' AND layer <> 'hydro.wetlands'"
-            )
-        ).all()
-
-    assert len(rows) == 6
-    assert {row.access_type for row in rows} == {"service"}
-    assert {row.format for row in rows} == {"ESRIJSON"}
-    assert all(row.field_mapping for row in rows)
-
-
-def test_seed_keeps_a_source_added_on_the_page(reference_engine: Engine) -> None:
-    """A layer and state that already has a source keeps it, through upgrade and downgrade."""
-    migrate_reference(reference_engine, BEFORE_SEEDED, upgrade=False)
-    with reference_engine.begin() as connection:
-        connection.execute(PAGE_PARCELS)
-
-    migrate_reference(reference_engine, "head", upgrade=True)
-    with reference_engine.connect() as connection:
-        after_upgrade = connection.scalars(
-            text("SELECT download_url FROM public.sources WHERE layer = 'land.parcels'")
-        ).all()
-
-    migrate_reference(reference_engine, BEFORE_SEEDED, upgrade=False)
-    with reference_engine.connect() as connection:
-        after_downgrade = connection.execute(
-            text("SELECT layer, state, download_url FROM public.sources ORDER BY layer")
-        ).all()
-
-    migrate_reference(reference_engine, "head", upgrade=True)
-    with reference_engine.begin() as connection:
-        connection.execute(text("DELETE FROM public.sources WHERE layer = 'land.parcels'"))
-    migrate_reference(reference_engine, BEFORE_SEEDED, upgrade=False)
-    migrate_reference(reference_engine, "head", upgrade=True)
-
-    assert after_upgrade == ["https://example.com/parcels.zip"]
-    assert [(row.layer, row.state) for row in after_downgrade] == [
-        ("boundaries.counties", None),
-        ("boundaries.places", None),
-        ("boundaries.states", None),
-        ("hydro.wetlands", None),
-        ("land.parcels", "TX"),
-    ]
-    assert after_downgrade[-1].download_url == "https://example.com/parcels.zip"
+    assert not styles_left
+    assert sources == 0
