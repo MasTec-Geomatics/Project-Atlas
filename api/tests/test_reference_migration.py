@@ -29,12 +29,24 @@ SCHEMAS = [
 ]
 LAYER_SCHEMAS = [schema for schema in SCHEMAS if schema != "staging"]
 LOAD_RUN_STATUSES = ["running", "succeeded", "failed"]
-STARTING_LAYERS = [
-    "boundaries.counties",
-    "boundaries.places",
-    "boundaries.states",
-    "hydro.wetlands",
+# Every source the migrations add, as (layer, state), ordered by layer.
+STARTING_SOURCES = [
+    ("boundaries.counties", None),
+    ("boundaries.places", None),
+    ("boundaries.states", None),
+    ("cultural.nrhp", None),
+    ("hydro.flowlines", "TX"),
+    ("hydro.waterbodies", "TX"),
+    ("hydro.wetlands", None),
+    ("land.parcels", "TX"),
+    ("land.protected_areas", None),
+    ("utilities.water_wells", "TX"),
 ]
+BEFORE_SEEDED = "5c2d9e71a0b4"
+PAGE_PARCELS = text(
+    "INSERT INTO public.sources (layer, state, download_url, access_type, format, field_mapping) "
+    "VALUES ('land.parcels', 'TX', 'https://example.com/parcels.zip', 'file', 'GPKG', '{}')"
+)
 
 
 def test_postgis_extension_exists(reference_engine: Engine) -> None:
@@ -279,4 +291,55 @@ def test_downgrade_and_upgrade(reference_engine: Engine) -> None:
 
     assert schemas_left == set()
     assert not sources_left
-    assert [tuple(row) for row in starting] == [(layer, None) for layer in STARTING_LAYERS]
+    assert [tuple(row) for row in starting] == STARTING_SOURCES
+
+
+def test_seeded_sources_are_web_services(reference_engine: Engine) -> None:
+    """Every source the seed migration adds is a web service with a field for each column."""
+    with reference_engine.connect() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT layer, access_type, format, field_mapping FROM public.sources "
+                "WHERE layer NOT LIKE 'boundaries.%' AND layer <> 'hydro.wetlands'"
+            )
+        ).all()
+
+    assert len(rows) == 6
+    assert {row.access_type for row in rows} == {"service"}
+    assert {row.format for row in rows} == {"ESRIJSON"}
+    assert all(row.field_mapping for row in rows)
+
+
+def test_seed_keeps_a_source_added_on_the_page(reference_engine: Engine) -> None:
+    """A layer and state that already has a source keeps it, through upgrade and downgrade."""
+    migrate_reference(reference_engine, BEFORE_SEEDED, upgrade=False)
+    with reference_engine.begin() as connection:
+        connection.execute(PAGE_PARCELS)
+
+    migrate_reference(reference_engine, "head", upgrade=True)
+    with reference_engine.connect() as connection:
+        after_upgrade = connection.scalars(
+            text("SELECT download_url FROM public.sources WHERE layer = 'land.parcels'")
+        ).all()
+
+    migrate_reference(reference_engine, BEFORE_SEEDED, upgrade=False)
+    with reference_engine.connect() as connection:
+        after_downgrade = connection.execute(
+            text("SELECT layer, state, download_url FROM public.sources ORDER BY layer")
+        ).all()
+
+    migrate_reference(reference_engine, "head", upgrade=True)
+    with reference_engine.begin() as connection:
+        connection.execute(text("DELETE FROM public.sources WHERE layer = 'land.parcels'"))
+    migrate_reference(reference_engine, BEFORE_SEEDED, upgrade=False)
+    migrate_reference(reference_engine, "head", upgrade=True)
+
+    assert after_upgrade == ["https://example.com/parcels.zip"]
+    assert [(row.layer, row.state) for row in after_downgrade] == [
+        ("boundaries.counties", None),
+        ("boundaries.places", None),
+        ("boundaries.states", None),
+        ("hydro.wetlands", None),
+        ("land.parcels", "TX"),
+    ]
+    assert after_downgrade[-1].download_url == "https://example.com/parcels.zip"
