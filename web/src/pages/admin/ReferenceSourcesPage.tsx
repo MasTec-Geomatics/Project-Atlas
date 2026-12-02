@@ -1,6 +1,7 @@
 import {
   Alert,
   Anchor,
+  Autocomplete,
   Button,
   Checkbox,
   Drawer,
@@ -48,20 +49,33 @@ import classes from "./ReferenceSourcesPage.module.css";
 /** The State option for a source that covers every state. */
 const FEDERAL = "FEDERAL";
 
+/** The formats a web service can be read as. */
+const SERVICE_FORMATS = [
+  { value: "ESRIJSON", label: "ArcGIS service" },
+  { value: "WFS", label: "WFS" },
+];
+
+/** A share's file name or layer name must hold `{county}`. */
+const COUNTY = "{county}";
+
 /**
- * The form's values. `columns` maps each of the layer's columns to the field picked for
- * it, or `null` when none is picked.
+ * The form's values. `serviceFormat` is how a service link is read. `format` is what
+ * Check link found, and stays empty until the link is checked. `fileName` and
+ * `shareLayer` are a share's county files and the layer in each, both with `{county}`.
  */
 interface FormValues {
-  layer: string | null;
+  layer: string;
   state: string | null;
   checkState: string | null;
   downloadUrl: string;
   accessType: string;
+  serviceFormat: string;
   format: string | null;
   sourceLayer: string | null;
+  fileName: string;
+  shareLayer: string;
   datasetLayers: { name: string; fields: string[] }[];
-  columns: Record<string, string | null>;
+  keep: Record<string, string[]> | null;
   clipToState: boolean;
   license: string;
   attribution: string;
@@ -69,42 +83,61 @@ interface FormValues {
 }
 
 const EMPTY_FORM: FormValues = {
-  layer: null,
+  layer: "",
   state: null,
   checkState: null,
   downloadUrl: "",
   accessType: "file",
+  serviceFormat: "ESRIJSON",
   format: null,
   sourceLayer: null,
+  fileName: "",
+  shareLayer: "",
   datasetLayers: [],
-  columns: {},
+  keep: null,
   clipToState: false,
   license: "",
   attribution: "",
   isEnabled: true,
 };
 
+/** Whether a name can be a layer: lowercase `schema.table`, such as `energy.pipelines`. */
+const LAYER_NAME = /^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/;
+
 /**
- * The form's values for an existing source. Its current fields are the only choices
- * until the link is checked again.
+ * The form's values for an existing source. Its fields show again once the link is
+ * checked.
  */
 function formFromSource(source: SourceRead): FormValues {
-  const fields = Object.values(source.field_mapping);
+  const share = source.access_type === "share";
   return {
     ...EMPTY_FORM,
     layer: source.layer,
     state: source.state ?? FEDERAL,
     downloadUrl: source.download_url,
     accessType: source.access_type,
+    serviceFormat: source.access_type === "service" ? source.format : "ESRIJSON",
     format: source.format,
-    sourceLayer: source.source_layer,
-    datasetLayers: [{ name: source.source_layer ?? "", fields }],
-    columns: source.field_mapping,
+    sourceLayer: share ? null : source.source_layer,
+    fileName: source.file_name ?? "",
+    shareLayer: share ? (source.source_layer ?? "") : "",
+    datasetLayers: share ? [] : [{ name: source.source_layer ?? "", fields: [] }],
+    keep: source.keep,
     clipToState: source.clip_to_state,
     license: source.license ?? "",
     attribution: source.attribution ?? "",
     isEnabled: source.is_enabled,
   };
+}
+
+/**
+ * Whether a dataset layer is a share's layer for one county, such as `pipe001l` for
+ * `pipe{county}l`.
+ */
+function isShareLayer(name: string, shareLayer: string): boolean {
+  const [before = "", after = ""] = shareLayer.split(COUNTY);
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^${escape(before)}[0-9A-Za-z]+${escape(after)}$`).test(name);
 }
 
 /**
@@ -142,15 +175,6 @@ function updatesText(event: SourcesCheckEvent | null, layerTitle: (name: string)
 }
 
 /**
- * The picked fields, leaving out columns with no field picked.
- */
-function fieldMapping(columns: Record<string, string | null>): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(columns).flatMap(([column, field]) => (field ? [[column, field]] : [])),
-  );
-}
-
-/**
  * A source's name for people: its layer title and state, such as `Wetlands, Federal`.
  */
 function sourceName(source: SourceRead, layers: LayerRead[]): string {
@@ -159,15 +183,12 @@ function sourceName(source: SourceRead, layers: LayerRead[]): string {
 }
 
 /**
- * The Layer dropdown's options, grouped under their group name, such as `Water`.
+ * The Layer box's suggestions: each layer's name, grouped under its group.
  */
 function layerOptions(layers: LayerRead[]) {
-  const groups = new Map<string, { value: string; label: string }[]>();
+  const groups = new Map<string, string[]>();
   for (const layer of layers) {
-    groups.set(layer.group, [
-      ...(groups.get(layer.group) ?? []),
-      { value: layer.name, label: layer.title },
-    ]);
+    groups.set(layer.group, [...(groups.get(layer.group) ?? []), layer.name]);
   }
   return [...groups].map(([group, items]) => ({ group, items }));
 }
@@ -182,11 +203,16 @@ interface SourceFormProps {
 /**
  * The Add source and Edit source form.
  *
- * Check link opens the link and fills in the format, the dataset layer, and the field
- * for each column it could match. While it runs, a bar shows the download's progress,
+ * The layer is picked from the existing layers, or typed as a new `schema.table` name.
+ * Check link opens the link and fills in the format and the dataset's layers and fields.
+ * A load keeps every field. While the check runs, a bar shows the download's progress,
  * then the unzip's, then reading the fields. The load uses the file Check link
  * downloaded. Save stays off until the link is checked, and again after the layer,
  * state, link, or type changes.
+ *
+ * A share is a page listing one file per county, such as the RRC's downloads. It needs
+ * the file name and the layer name in each file, both with `{county}`. Check link opens
+ * the first matching file.
  */
 function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
   const [form, setForm] = useState<FormValues>(editing ? formFromSource(editing) : EMPTY_FORM);
@@ -219,12 +245,11 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
       format: null,
       sourceLayer: null,
       datasetLayers: [],
-      columns: {},
     });
   }
 
   async function runCheck() {
-    if (form.layer === null || stateToCheck === null) return;
+    if (!LAYER_NAME.test(form.layer) || stateToCheck === null) return;
     const abort = new AbortController();
     checkAbort.current = abort;
     setChecking(true);
@@ -238,6 +263,8 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
           state: stateToCheck,
           download_url: form.downloadUrl,
           access_type: form.accessType,
+          format: form.accessType === "service" ? form.serviceFormat : "",
+          file_name: form.accessType === "share" ? form.fileName : null,
         },
         (event) => {
           if (event.stage === "done" && event.result) {
@@ -245,10 +272,14 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
             const result = event.result;
             setForm((current) => ({
               ...current,
-              format: result.format,
-              sourceLayer: result.source_layer,
+              format: current.accessType === "service" ? current.serviceFormat : result.format,
+              sourceLayer:
+                result.layers.length === 1
+                  ? null
+                  : (result.layers.find((item) => item.name === current.sourceLayer)?.name ??
+                    result.layers[0]?.name ??
+                    null),
               datasetLayers: result.layers,
-              columns: result.field_mapping,
             }));
           } else if (event.stage === "failed") {
             finished = true;
@@ -269,31 +300,18 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
     setChecking(false);
   }
 
-  /**
-   * Pick another layer in the dataset. Fields it doesn't have are cleared.
-   */
-  function pickDatasetLayer(name: string | null) {
-    const fields = form.datasetLayers.find((item) => item.name === name)?.fields ?? [];
-    setForm({
-      ...form,
-      sourceLayer: name,
-      columns: Object.fromEntries(
-        Object.entries(form.columns).map(([column, field]) => [
-          column,
-          field !== null && fields.includes(field) ? field : null,
-        ]),
-      ),
-    });
-  }
+  const share = form.accessType === "share";
+  const shareReady = !share || (form.fileName.includes(COUNTY) && form.shareLayer.includes(COUNTY));
 
   function submit() {
-    if (form.layer === null || form.format === null) return;
+    if (form.format === null || !shareReady) return;
     const settings = {
       download_url: form.downloadUrl,
       access_type: form.accessType,
       format: form.format,
-      source_layer: form.sourceLayer,
-      field_mapping: fieldMapping(form.columns),
+      source_layer: share ? form.shareLayer : form.sourceLayer,
+      file_name: share ? form.fileName : null,
+      keep: form.keep,
       clip_to_state: form.clipToState,
       license: form.license || null,
       attribution: form.attribution || null,
@@ -308,10 +326,11 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
     }
   }
 
-  const fields =
-    form.datasetLayers.find((item) => item.name === (form.sourceLayer ?? ""))?.fields ??
-    form.datasetLayers[0]?.fields ??
-    [];
+  const fields = share
+    ? (form.datasetLayers.find((item) => isShareLayer(item.name, form.shareLayer))?.fields ?? [])
+    : (form.datasetLayers.find((item) => item.name === (form.sourceLayer ?? ""))?.fields ??
+      form.datasetLayers[0]?.fields ??
+      []);
   const stateOptions = states.map((state) => ({
     value: state.code,
     label: `${state.name} (${state.code})`,
@@ -323,13 +342,18 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
         <Text fw={700}>{sourceName(editing, layers)}</Text>
       ) : (
         <>
-          <Select
+          <Autocomplete
             label="Layer"
-            placeholder="Pick a layer"
+            description="Pick a layer, or type a new one as schema.table, such as energy.pipelines"
+            placeholder="schema.table"
             data={layerOptions(layers)}
             value={form.layer}
             onChange={(layer) => changeLink({ layer })}
-            searchable
+            error={
+              form.layer !== "" && !LAYER_NAME.test(form.layer)
+                ? "Use lowercase schema.table, such as energy.pipelines"
+                : null
+            }
           />
           <Select
             label="State"
@@ -369,15 +393,57 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
         <Group>
           <Radio value="file" label="File" />
           <Radio value="service" label="Service" />
+          <Radio value="share" label="Share" />
         </Group>
       </Radio.Group>
+
+      {share && (
+        <>
+          <TextInput
+            label="File name"
+            description="Each county's file in the share, with {county}, such as pipeline{county}.zip"
+            value={form.fileName}
+            onChange={(event) => changeLink({ fileName: event.currentTarget.value })}
+            error={
+              form.fileName !== "" && !form.fileName.includes(COUNTY)
+                ? "Put {county} where the county code goes"
+                : null
+            }
+          />
+          <TextInput
+            label="Layer name"
+            description="The shapefile in each file, with {county}, such as pipe{county}l"
+            value={form.shareLayer}
+            onChange={(event) => setForm({ ...form, shareLayer: event.currentTarget.value })}
+            error={
+              form.shareLayer !== "" && !form.shareLayer.includes(COUNTY)
+                ? "Put {county} where the county code goes"
+                : null
+            }
+          />
+        </>
+      )}
+
+      {form.accessType === "service" && (
+        <Select
+          label="Service type"
+          data={SERVICE_FORMATS}
+          value={form.serviceFormat}
+          onChange={(serviceFormat) => changeLink({ serviceFormat: serviceFormat ?? "ESRIJSON" })}
+          allowDeselect={false}
+        />
+      )}
 
       <Group>
         <Button
           variant="default"
           onClick={() => void runCheck()}
           disabled={
-            checking || form.layer === null || stateToCheck === null || form.downloadUrl === ""
+            checking ||
+            !LAYER_NAME.test(form.layer) ||
+            stateToCheck === null ||
+            form.downloadUrl === "" ||
+            (share && !form.fileName.includes(COUNTY))
           }
         >
           Check link
@@ -411,40 +477,25 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
             <Text>{form.format}</Text>
           </div>
 
-          <Select
-            label="Dataset layer"
-            data={form.datasetLayers.map((item) => item.name).filter(Boolean)}
-            value={form.sourceLayer}
-            onChange={pickDatasetLayer}
-          />
+          {!share && form.datasetLayers.length > 1 && (
+            <Select
+              label="Dataset layer"
+              data={form.datasetLayers.map((item) => item.name).filter(Boolean)}
+              value={form.sourceLayer}
+              onChange={(sourceLayer) => setForm({ ...form, sourceLayer })}
+            />
+          )}
 
-          <Table className={classes.fields} aria-label="Fields">
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th>Column</Table.Th>
-                <Table.Th>Field in the data</Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {Object.entries(form.columns).map(([column, field]) => (
-                <Table.Tr key={column}>
-                  <Table.Td>{column}</Table.Td>
-                  <Table.Td>
-                    <Select
-                      aria-label={column}
-                      placeholder="No field"
-                      data={fields}
-                      value={field}
-                      onChange={(value) =>
-                        setForm({ ...form, columns: { ...form.columns, [column]: value } })
-                      }
-                      clearable
-                    />
-                  </Table.Td>
-                </Table.Tr>
-              ))}
-            </Table.Tbody>
-          </Table>
+          {fields.length > 0 && (
+            <div>
+              <Text size="sm" fw={700}>
+                Fields
+              </Text>
+              <Text size="sm" className={classes.fields} aria-label="Fields">
+                {fields.join(", ")}
+              </Text>
+            </div>
+          )}
         </>
       )}
 
@@ -477,7 +528,11 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
       )}
 
       <Group justify="flex-end">
-        <Button onClick={submit} disabled={form.format === null} loading={save.isPending}>
+        <Button
+          onClick={submit}
+          disabled={form.format === null || !shareReady}
+          loading={save.isPending}
+        >
           Save
         </Button>
       </Group>

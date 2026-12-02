@@ -23,6 +23,7 @@ const STATES: StateRead[] = [
 const LAYERS: LayerRead[] = [
   { name: "boundaries.places", title: "Cities and towns", group: "Boundaries" },
   { name: "hydro.wetlands", title: "Wetlands", group: "Water" },
+  { name: "energy.pipelines", title: "Pipelines", group: "Energy" },
 ];
 
 const WETLANDS: SourceRead = {
@@ -33,7 +34,7 @@ const WETLANDS: SourceRead = {
   access_type: "file",
   format: "GPKG",
   source_layer: "wetlands_poly",
-  field_mapping: { wetland_type: "WETLAND_TYPE", acres: "ACRES" },
+  file_name: null,
   keep: null,
   clip_to_state: false,
   license: "Public domain",
@@ -50,8 +51,19 @@ const PLACES_TX: SourceRead = {
   download_url: "https://example.gov/tx/places.zip",
   format: "ESRI Shapefile",
   source_layer: null,
-  field_mapping: { name: "NAME" },
   is_enabled: false,
+};
+
+const PIPELINES_TX: SourceRead = {
+  ...WETLANDS,
+  id: 3,
+  layer: "energy.pipelines",
+  state: "TX",
+  download_url: "https://mft.rrc.texas.gov/link/pipelines",
+  access_type: "share",
+  format: "ESRI Shapefile",
+  source_layer: "pipe{county}l",
+  file_name: "pipeline{county}.zip",
 };
 
 const CHECKED: CheckResult = {
@@ -60,8 +72,6 @@ const CHECKED: CheckResult = {
     { name: "places", fields: ["NAME", "GEOID", "POP"] },
     { name: "places_points", fields: ["NAME", "FID"] },
   ],
-  source_layer: "places",
-  field_mapping: { name: "NAME", geoid: "GEOID", population: null },
 };
 
 /**
@@ -177,11 +187,20 @@ async function pick(label: string, option: string, user = userEvent.setup()) {
 }
 
 /**
- * Open Add source and fill in Cities and towns for Texas with a link.
+ * Pick `option` from the Layer box, which also takes a typed layer name.
+ */
+async function pickLayer(option: string, user = userEvent.setup()) {
+  const form = screen.getByRole("dialog");
+  await user.click(within(form).getByRole("combobox", { name: "Layer" }));
+  await user.click(await screen.findByRole("option", { name: option }));
+}
+
+/**
+ * Open Add source and fill in boundaries.places for Texas with a link.
  */
 async function startNewSource(user = userEvent.setup()) {
   await user.click(await screen.findByRole("button", { name: "Add source" }));
-  await pick("Layer", "Cities and towns", user);
+  await pickLayer("boundaries.places", user);
   await pick("State", "Texas (TX)", user);
   await user.type(
     within(screen.getByRole("dialog")).getByRole("textbox", { name: "Link" }),
@@ -274,7 +293,59 @@ describe("/admin/reference/sources", () => {
       state: "TX",
       download_url: "https://example.gov/places.gpkg",
       access_type: "file",
+      format: "",
+      file_name: null,
     });
+  });
+
+  it("takes a new layer typed as schema.table", async () => {
+    const fetchStub = stubApi();
+    const user = userEvent.setup();
+    renderRoute(PAGE_URL);
+    await user.click(await screen.findByRole("button", { name: "Add source" }));
+    await user.type(screen.getByRole("combobox", { name: "Layer" }), "energy.pipelines");
+    await pick("State", "Texas (TX)", user);
+    await user.type(screen.getByRole("textbox", { name: "Link" }), "https://example.gov/p.zip");
+
+    await user.click(screen.getByRole("button", { name: "Check link" }));
+
+    await waitFor(() =>
+      expect(requests(fetchStub, "/api/v1/reference/sources/check", "POST")).toHaveLength(1),
+    );
+    const [[, init]] = requests(fetchStub, "/api/v1/reference/sources/check", "POST");
+    expect(jsonBody(init)).toMatchObject({ layer: "energy.pipelines" });
+  });
+
+  it("won't check a layer name that isn't schema.table", async () => {
+    stubApi();
+    const user = userEvent.setup();
+    renderRoute(PAGE_URL);
+    await user.click(await screen.findByRole("button", { name: "Add source" }));
+    await user.type(screen.getByRole("combobox", { name: "Layer" }), "Pipelines");
+    await pick("State", "Texas (TX)", user);
+    await user.type(screen.getByRole("textbox", { name: "Link" }), "https://example.gov/p.zip");
+
+    expect(
+      screen.getByText("Use lowercase schema.table, such as energy.pipelines"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Check link" })).toBeDisabled();
+  });
+
+  it("checks a service link as the service type picked", async () => {
+    const fetchStub = stubApi();
+    const user = userEvent.setup();
+    renderRoute(PAGE_URL);
+    await startNewSource(user);
+    await user.click(screen.getByRole("radio", { name: "Service" }));
+    await pick("Service type", "WFS", user);
+
+    await user.click(screen.getByRole("button", { name: "Check link" }));
+
+    await waitFor(() =>
+      expect(requests(fetchStub, "/api/v1/reference/sources/check", "POST")).toHaveLength(1),
+    );
+    const [[, init]] = requests(fetchStub, "/api/v1/reference/sources/check", "POST");
+    expect(jsonBody(init)).toMatchObject({ access_type: "service", format: "WFS" });
   });
 
   it("checks a federal source's link with the state picked to check with", async () => {
@@ -282,7 +353,7 @@ describe("/admin/reference/sources", () => {
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await user.click(await screen.findByRole("button", { name: "Add source" }));
-    await pick("Layer", "Cities and towns", user);
+    await pickLayer("boundaries.places", user);
     await pick("State", "Federal", user);
     await pick("Check with", "North Carolina (NC)", user);
     await user.type(
@@ -299,7 +370,7 @@ describe("/admin/reference/sources", () => {
     expect(jsonBody(init)).toMatchObject({ state: "NC" });
   });
 
-  it("fills in the format, dataset layer, and matched fields after the check", async () => {
+  it("fills in the format, dataset layer, and fields after the check", async () => {
     stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
@@ -310,9 +381,20 @@ describe("/admin/reference/sources", () => {
     const form = screen.getByRole("dialog");
     expect(await within(form).findByText("GPKG")).toBeInTheDocument();
     expect(within(form).getByRole("combobox", { name: "Dataset layer" })).toHaveValue("places");
-    expect(within(form).getByRole("combobox", { name: "name" })).toHaveValue("NAME");
-    expect(within(form).getByRole("combobox", { name: "geoid" })).toHaveValue("GEOID");
-    expect(within(form).getByRole("combobox", { name: "population" })).toHaveValue("");
+    expect(within(form).getByText("NAME, GEOID, POP")).toBeInTheDocument();
+  });
+
+  it("shows the fields of the dataset layer picked", async () => {
+    stubApi();
+    const user = userEvent.setup();
+    renderRoute(PAGE_URL);
+    await startNewSource(user);
+    await user.click(screen.getByRole("button", { name: "Check link" }));
+    await within(screen.getByRole("dialog")).findByText("GPKG");
+
+    await pick("Dataset layer", "places_points", user);
+
+    expect(within(screen.getByRole("dialog")).getByText("NAME, FID")).toBeInTheDocument();
   });
 
   it("shows the download, then the unzip, then reading, while the link is checked", async () => {
@@ -361,14 +443,13 @@ describe("/admin/reference/sources", () => {
     expect(await screen.findByText("Download failed with status 404")).toBeInTheDocument();
   });
 
-  it("saves a new source with the fields picked", async () => {
+  it("saves a new source", async () => {
     const fetchStub = stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await startNewSource(user);
     await user.click(screen.getByRole("button", { name: "Check link" }));
     await within(screen.getByRole("dialog")).findByText("GPKG");
-    await pick("population", "POP", user);
     await user.click(screen.getByRole("checkbox", { name: "Clip to the state line" }));
 
     await user.click(screen.getByRole("button", { name: "Save" }));
@@ -384,29 +465,13 @@ describe("/admin/reference/sources", () => {
       access_type: "file",
       format: "GPKG",
       source_layer: "places",
-      field_mapping: { name: "NAME", geoid: "GEOID", population: "POP" },
+      file_name: null,
+      keep: null,
       clip_to_state: true,
       license: null,
       attribution: null,
       is_enabled: true,
     });
-  });
-
-  it("leaves unmatched columns out of the saved fields", async () => {
-    const fetchStub = stubApi();
-    const user = userEvent.setup();
-    renderRoute(PAGE_URL);
-    await startNewSource(user);
-    await user.click(screen.getByRole("button", { name: "Check link" }));
-    await within(screen.getByRole("dialog")).findByText("GPKG");
-
-    await user.click(screen.getByRole("button", { name: "Save" }));
-
-    await waitFor(() =>
-      expect(requests(fetchStub, "/api/v1/reference/sources", "POST")).toHaveLength(1),
-    );
-    const [[, init]] = requests(fetchStub, "/api/v1/reference/sources", "POST");
-    expect(jsonBody(init)).toMatchObject({ field_mapping: { name: "NAME", geoid: "GEOID" } });
   });
 
   it("closes the form and reloads the list after saving", async () => {
@@ -425,8 +490,7 @@ describe("/admin/reference/sources", () => {
 
   it("shows why a source couldn't be saved", async () => {
     stubApi({
-      save: () =>
-        Response.json({ detail: "boundaries.places already has a source for TX" }, { status: 409 }),
+      save: () => Response.json({ detail: "Unknown state code 'ZZ'" }, { status: 422 }),
     });
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
@@ -436,9 +500,7 @@ describe("/admin/reference/sources", () => {
 
     await user.click(screen.getByRole("button", { name: "Save" }));
 
-    expect(
-      await screen.findByText("boundaries.places already has a source for TX"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Unknown state code 'ZZ'")).toBeInTheDocument();
   });
 
   it("asks for a new check when the link changes after a check", async () => {
@@ -590,9 +652,6 @@ describe("/admin/reference/sources", () => {
     const form = screen.getByRole("dialog", { name: "Edit source" });
     expect(within(form).getByText("Wetlands, Federal")).toBeInTheDocument();
     expect(within(form).getByRole("textbox", { name: "Link" })).toHaveValue(WETLANDS.download_url);
-    expect(within(form).getByRole("combobox", { name: "wetland_type" })).toHaveValue(
-      "WETLAND_TYPE",
-    );
     expect(within(form).getByRole("textbox", { name: "License" })).toHaveValue("Public domain");
     expect(within(form).getByRole("button", { name: "Save" })).toBeEnabled();
   });
@@ -616,11 +675,86 @@ describe("/admin/reference/sources", () => {
       access_type: "file",
       format: "GPKG",
       source_layer: "wetlands_poly",
-      field_mapping: WETLANDS.field_mapping,
+      file_name: null,
+      keep: null,
       clip_to_state: false,
       license: "Public domain",
       attribution: null,
       is_enabled: false,
     });
+  });
+
+  it("checks a share link with its file name", async () => {
+    const fetchStub = stubApi();
+    const user = userEvent.setup();
+    renderRoute(PAGE_URL);
+    await startNewSource(user);
+    await user.click(screen.getByRole("radio", { name: "Share" }));
+    expect(screen.getByRole("button", { name: "Check link" })).toBeDisabled();
+
+    await user.type(screen.getByRole("textbox", { name: "File name" }), "pipeline{{county}.zip");
+    await user.click(screen.getByRole("button", { name: "Check link" }));
+
+    await waitFor(() =>
+      expect(requests(fetchStub, "/api/v1/reference/sources/check", "POST")).toHaveLength(1),
+    );
+    const [[, init]] = requests(fetchStub, "/api/v1/reference/sources/check", "POST");
+    expect(jsonBody(init)).toMatchObject({
+      access_type: "share",
+      file_name: "pipeline{county}.zip",
+    });
+  });
+
+  it("saves a share source with its file name and layer name", async () => {
+    const fetchStub = stubApi({
+      check: () =>
+        checkStream([
+          {
+            stage: "done",
+            result: {
+              format: "ESRI Shapefile",
+              layers: [{ name: "pipe001l", fields: ["SYSTEM_NO", "COMMODITY"] }],
+            },
+          },
+        ]),
+    });
+    const user = userEvent.setup();
+    renderRoute(PAGE_URL);
+    await startNewSource(user);
+    await user.click(screen.getByRole("radio", { name: "Share" }));
+    await user.type(screen.getByRole("textbox", { name: "File name" }), "pipeline{{county}.zip");
+    await user.click(screen.getByRole("button", { name: "Check link" }));
+    await within(screen.getByRole("dialog")).findByText("ESRI Shapefile");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+    await user.type(screen.getByRole("textbox", { name: "Layer name" }), "pipe{{county}l");
+    expect(screen.getByLabelText("Fields")).toHaveTextContent("SYSTEM_NO, COMMODITY");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(requests(fetchStub, "/api/v1/reference/sources", "POST")).toHaveLength(1),
+    );
+    const [[, init]] = requests(fetchStub, "/api/v1/reference/sources", "POST");
+    expect(jsonBody(init)).toMatchObject({
+      access_type: "share",
+      format: "ESRI Shapefile",
+      file_name: "pipeline{county}.zip",
+      source_layer: "pipe{county}l",
+    });
+  });
+
+  it("opens a share source's file name and layer name with Edit", async () => {
+    stubApi({ sources: [PIPELINES_TX] });
+    const user = userEvent.setup();
+    renderRoute(PAGE_URL);
+    await user.click(await screen.findByRole("button", { name: "Edit Pipelines, TX" }));
+
+    const form = screen.getByRole("dialog", { name: "Edit source" });
+    expect(within(form).getByRole("radio", { name: "Share" })).toBeChecked();
+    expect(within(form).getByRole("textbox", { name: "File name" })).toHaveValue(
+      "pipeline{county}.zip",
+    );
+    expect(within(form).getByRole("textbox", { name: "Layer name" })).toHaveValue("pipe{county}l");
+    expect(within(form).getByRole("button", { name: "Save" })).toBeEnabled();
   });
 });

@@ -48,23 +48,16 @@ export interface CheckedLayer {
   fields: string[];
 }
 
-export type CheckResultFieldMapping = {[key: string]: string | null};
-
 /**
- * What the link holds and how its fields match the layer's columns.
+ * What the link holds.
  *
  * Attributes:
  *     format: GDAL format name, such as ``GPKG``.
- *     layers: Every layer in the link.
- *     source_layer: The layer to load, or ``None`` when it can't be picked.
- *     field_mapping: Column to matched field, or ``None`` when nothing matched. The
- *         admin page shows a dropdown of the layer's fields for those.
+ *     layers: Every layer in the link, with its fields. A load keeps every field.
  */
 export interface CheckResult {
   format: string;
   layers: CheckedLayer[];
-  source_layer: string | null;
-  field_mapping: CheckResultFieldMapping;
 }
 
 /**
@@ -97,7 +90,9 @@ export interface CheckEvent {
  *     layer: Layer name, such as ``boundaries.places``.
  *     state: Two-letter state code used to fill ``{state}`` and ``{fips}``.
  *     download_url: Link, which may hold ``{state}`` and ``{fips}``.
- *     access_type: ``file`` or ``service``.
+ *     access_type: ``file``, ``service``, or ``share``.
+ *     format: GDAL format name, such as ``ESRIJSON``. Services need it to be read.
+ *     file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
  */
 export interface CheckRequest {
   layer: string;
@@ -105,8 +100,10 @@ export interface CheckRequest {
   state: string;
   /** @pattern ^https?:// */
   download_url: string;
-  /** @pattern ^(file|service)$ */
+  /** @pattern ^(file|service|share)$ */
   access_type?: string;
+  format?: string;
+  file_name?: string | null;
 }
 
 export type ValidationErrorCtx = { [key: string]: unknown };
@@ -127,9 +124,9 @@ export interface HTTPValidationError {
  * A layer, with the names the admin page shows.
  *
  * Attributes:
- *     name: Table name, such as ``hydro.wetlands``. The page sends this to load it.
- *     title: Readable name, such as ``Wetlands``.
- *     group: Readable name of the layer's schema, such as ``Water``.
+ *     name: Layer name, such as ``hydro.wetlands``. The page sends this to load it.
+ *     title: The layer's table, such as ``wetlands``.
+ *     group: The layer's schema, such as ``hydro``.
  */
 export interface LayerRead {
   name: string;
@@ -220,8 +217,6 @@ export interface SourceChecksRead {
   updates: SourceUpdateRead[];
 }
 
-export type SourceCreateFieldMapping = {[key: string]: string};
-
 export type SourceCreateKeep = {[key: string]: string[]} | null;
 
 /**
@@ -231,10 +226,10 @@ export type SourceCreateKeep = {[key: string]: string[]} | null;
  *     layer: Layer name, such as ``hydro.wetlands``.
  *     state: Two-letter state code, or ``None`` for a federal source.
  *     download_url: Link, which may hold ``{state}`` and ``{fips}``.
- *     access_type: ``file`` or ``service``.
+ *     access_type: ``file``, ``service``, or ``share``.
  *     format: GDAL format name, such as ``GPKG``.
  *     source_layer: Layer name inside the dataset, or ``None`` for its only layer.
- *     field_mapping: Final column to provider field.
+ *     file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
  *     keep: Provider field to the values to keep, or ``None`` to keep every row.
  *     clip_to_state: Whether to cut the data at the state line.
  *     license: Source license.
@@ -246,20 +241,18 @@ export interface SourceCreate {
   state?: string | null;
   /** @pattern ^https?:// */
   download_url: string;
-  /** @pattern ^(file|service)$ */
+  /** @pattern ^(file|service|share)$ */
   access_type: string;
   /** @minLength 1 */
   format: string;
   source_layer?: string | null;
-  field_mapping: SourceCreateFieldMapping;
+  file_name?: string | null;
   keep?: SourceCreateKeep;
   clip_to_state?: boolean;
   license?: string | null;
   attribution?: string | null;
   is_enabled?: boolean;
 }
-
-export type SourceReadFieldMapping = {[key: string]: string};
 
 export type SourceReadKeep = {[key: string]: string[]} | null;
 
@@ -271,10 +264,10 @@ export type SourceReadKeep = {[key: string]: string[]} | null;
  *     layer: Layer name, such as ``hydro.wetlands``.
  *     state: Two-letter state code, or ``None`` for a federal source.
  *     download_url: Link, which may hold ``{state}`` and ``{fips}``.
- *     access_type: ``file`` or ``service``.
+ *     access_type: ``file``, ``service``, or ``share``.
  *     format: GDAL format name.
  *     source_layer: Layer name inside the dataset.
- *     field_mapping: Final column to provider field.
+ *     file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
  *     keep: Provider field to the values to keep.
  *     clip_to_state: Whether the data is cut at the state line.
  *     license: Source license.
@@ -290,7 +283,7 @@ export interface SourceRead {
   access_type: string;
   format: string;
   source_layer: string | null;
-  field_mapping: SourceReadFieldMapping;
+  file_name: string | null;
   keep: SourceReadKeep;
   clip_to_state: boolean;
   license: string | null;
@@ -299,8 +292,6 @@ export interface SourceRead {
   updated_at: string;
 }
 
-export type SourceUpdateFieldMapping = {[key: string]: string} | null;
-
 export type SourceUpdateKeep = {[key: string]: string[]} | null;
 
 /**
@@ -308,10 +299,10 @@ export type SourceUpdateKeep = {[key: string]: string[]} | null;
  *
  * Attributes:
  *     download_url: Link, which may hold ``{state}`` and ``{fips}``.
- *     access_type: ``file`` or ``service``.
+ *     access_type: ``file``, ``service``, or ``share``.
  *     format: GDAL format name, such as ``GPKG``.
  *     source_layer: Layer name inside the dataset, or ``None`` for its only layer.
- *     field_mapping: Final column to provider field.
+ *     file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
  *     keep: Provider field to the values to keep, or ``None`` to keep every row.
  *     clip_to_state: Whether to cut the data at the state line.
  *     license: Source license.
@@ -323,7 +314,7 @@ export interface SourceUpdate {
   access_type?: string | null;
   format?: string | null;
   source_layer?: string | null;
-  field_mapping?: SourceUpdateFieldMapping;
+  file_name?: string | null;
   keep?: SourceUpdateKeep;
   clip_to_state?: boolean | null;
   license?: string | null;
@@ -691,12 +682,13 @@ export const getReferenceListLayersUrl = () => {
 }
 
 /**
- * List every layer with its readable name and group.
+ * List every layer that has a source, by name.
  *
- * The readable names come from each model's ``info``.
+ * Args:
+ *     engine: Engine for the reference database.
  *
  * Returns:
- *     Every table with ``state`` and ``geom`` columns, in name order.
+ *     Each layer, with its table name as the title and its schema as the group.
  * @summary List Layers
  */
 export const referenceListLayers = async ( options?: Parameters<typeof customFetch>[1]): Promise<referenceListLayersResponse> => {
@@ -744,12 +736,13 @@ export type ReferenceListLayersQueryError = ErrorType<unknown>
 
 
 /**
- * List every layer with its readable name and group.
+ * List every layer that has a source, by name.
  *
- * The readable names come from each model's ``info``.
+ * Args:
+ *     engine: Engine for the reference database.
  *
  * Returns:
- *     Every table with ``state`` and ``geom`` columns, in name order.
+ *     Each layer, with its table name as the title and its schema as the group.
  * @summary List Layers
  */
 export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referenceListLayers>>, TError = ErrorType<unknown>>(
@@ -763,12 +756,13 @@ export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referen
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
- * List every layer with its readable name and group.
+ * List every layer that has a source, by name.
  *
- * The readable names come from each model's ``info``.
+ * Args:
+ *     engine: Engine for the reference database.
  *
  * Returns:
- *     Every table with ``state`` and ``geom`` columns, in name order.
+ *     Each layer, with its table name as the title and its schema as the group.
  * @summary List Layers
  */
 export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referenceListLayers>>, TError = ErrorType<unknown>>(
@@ -782,12 +776,13 @@ export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referen
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
- * List every layer with its readable name and group.
+ * List every layer that has a source, by name.
  *
- * The readable names come from each model's ``info``.
+ * Args:
+ *     engine: Engine for the reference database.
  *
  * Returns:
- *     Every table with ``state`` and ``geom`` columns, in name order.
+ *     Each layer, with its table name as the title and its schema as the group.
  * @summary List Layers
  */
 export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referenceListLayers>>, TError = ErrorType<unknown>>(
@@ -795,12 +790,13 @@ export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referen
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
- * List every layer with its readable name and group.
+ * List every layer that has a source, by name.
  *
- * The readable names come from each model's ``info``.
+ * Args:
+ *     engine: Engine for the reference database.
  *
  * Returns:
- *     Every table with ``state`` and ``geom`` columns, in name order.
+ *     Each layer, with its table name as the title and its schema as the group.
  * @summary List Layers
  */
 export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referenceListLayers>>, TError = ErrorType<unknown>>(
@@ -1298,7 +1294,7 @@ export const getReferenceCreateSourceUrl = () => {
 }
 
 /**
- * Add a source.
+ * Add a source. A layer can have several sources for one state, such as one per county.
  *
  * Args:
  *     body: The new source.
@@ -1308,8 +1304,7 @@ export const getReferenceCreateSourceUrl = () => {
  *     The saved source.
  *
  * Raises:
- *     HTTPException: 422 for an unknown layer or state code; 409 when the layer already
- *         has a source for that state, or already has a federal source.
+ *     HTTPException: 422 for an unknown layer or state code.
  * @summary Create Source
  */
 export const referenceCreateSource = async (sourceCreate: SourceCreate, options?: Parameters<typeof customFetch>[1]): Promise<referenceCreateSourceResponse> => {
@@ -1362,7 +1357,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ReferenceCreateSourceMutationVariables = {data: SourceCreate}
 
     /**
- * Add a source.
+ * Add a source. A layer can have several sources for one state, such as one per county.
  *
  * Args:
  *     body: The new source.
@@ -1372,8 +1367,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
  *     The saved source.
  *
  * Raises:
- *     HTTPException: 422 for an unknown layer or state code; 409 when the layer already
- *         has a source for that state, or already has a federal source.
+ *     HTTPException: 422 for an unknown layer or state code.
  * @summary Create Source
  */
 export const useReferenceCreateSource = <TError = ErrorType<HTTPValidationError>,
@@ -1533,17 +1527,15 @@ export const getReferenceCheckSourceUrl = () => {
 }
 
 /**
- * Open a link and match its fields to the layer's columns, without saving anything.
+ * Open a link and list its layers and fields, without saving anything.
  *
  * A file link is downloaded into the kept downloads folder, where the load finds it, so
  * the file is downloaded only once. The answer streams back one JSON line at a time: the
  * download's progress, then the unzip's, then reading, then the result or why it
- * failed. Fields are matched to the layer's current source first, then by the same name
- * as the column, ignoring case.
+ * failed.
  *
  * Args:
  *     body: The link to check.
- *     engine: Engine for the reference database.
  *
  * Returns:
  *     The streamed answer, as JSON lines (``application/x-ndjson``).
@@ -1602,17 +1594,15 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ReferenceCheckSourceMutationVariables = {data: CheckRequest}
 
     /**
- * Open a link and match its fields to the layer's columns, without saving anything.
+ * Open a link and list its layers and fields, without saving anything.
  *
  * A file link is downloaded into the kept downloads folder, where the load finds it, so
  * the file is downloaded only once. The answer streams back one JSON line at a time: the
  * download's progress, then the unzip's, then reading, then the result or why it
- * failed. Fields are matched to the layer's current source first, then by the same name
- * as the column, ignoring case.
+ * failed.
  *
  * Args:
  *     body: The link to check.
- *     engine: Engine for the reference database.
  *
  * Returns:
  *     The streamed answer, as JSON lines (``application/x-ndjson``).

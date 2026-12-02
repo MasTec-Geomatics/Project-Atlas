@@ -1,69 +1,91 @@
 """The reference loader (ADR 0018).
 
 There is one loader for every layer. Everything that differs between layers is data in
-``public.sources``: the link, access type, format, layer name inside the file, field
-mapping, rows to keep, and whether to cut the data at the state line.
+``public.sources``: the link, access type, format, layer name inside the file, rows to
+keep, and whether to cut the data at the state line.
 
-A load is one layer for one state. It uses the state source if there is one, otherwise
-the federal source. ``{state}`` and ``{fips}`` in a source's link, layer name, and keep
-values are filled in for the state being loaded.
+A load is one layer for one state. It uses every enabled source the layer has for that
+state, or the layer's federal sources when it has none for the state. ``{state}`` and
+``{fips}`` in a source's link, layer name, and keep values are filled in for the state.
 
-Each download link goes through the same steps, once per link:
+A ``share`` source is a GoAnywhere share page, such as the RRC's county downloads. Its
+``file_name`` picks the files to load, with ``{county}`` standing for any county code,
+such as ``pipeline{county}.zip``. Each file is loaded with its county filled in its layer
+name, such as ``pipe001l``. A file without that layer, such as a county with no
+government land, is left out.
 
-1. Download the file with ``httpx`` into the kept downloads folder, or use the file
-   Check link already downloaded there, then unzip it. A web service is read directly
-   instead.
-2. Stage it as-is into the ``staging`` schema with ``ogr2ogr``, reprojected to EPSG:4326.
-   A load cut at the state line stages only what's inside the state's rectangle.
-3. Swap each state into the final table in its own transaction. Users see the previous
-   data until that transaction commits.
-4. Record each state's run in ``public.load_runs``, with its stage (downloading,
-   unzipping, copying, swapping) and how far along the stage is, for the admin page.
-5. Delete the kept download once every state is swapped in. After a failed swap it stays,
-   for the next load to use.
+Each load goes through the same steps:
 
-A change check asks each loaded layer's source whether its file changed since the last
-load, without downloading it, and records the answer in ``public.source_checks``.
+1. Download each file with ``httpx`` into the kept downloads folder, or use the file
+   Check link already downloaded there, then unzip it. A web service is read directly.
+2. Stage each source as-is into the ``staging`` schema with ``ogr2ogr``, reprojected to
+   EPSG:4326, with every provider field in lowercase.
+3. Swap the state's rows into the layer table in one transaction. The loader creates the
+   table the first time, adds any new provider field as a column, and never drops one.
+   It also creates the state's view, such as ``energy.pipelines_tx``, for QGIS. Users see
+   the previous data until that transaction commits.
+4. Record the run in ``public.load_runs``, with its stage (downloading, unzipping,
+   copying, swapping) and how far along the stage is, for the admin page.
+5. Delete the kept downloads once no other load in the same request needs them. After a
+   failed load they stay, for the next load to use.
+
+A change check asks each loaded layer's sources whether their files changed since the
+last load, without downloading them, and records the answer in ``public.source_checks``.
 """
 
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 import zipfile
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from pathlib import Path
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
+from functools import partial
+from pathlib import Path, PurePosixPath
 from typing import IO, Any
+from urllib.parse import urlparse
 
 import httpx
 import structlog
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from geoalchemy2 import Geometry
 from sqlalchemy import (
+    BigInteger,
+    Column,
     ColumnElement,
+    Connection,
     Engine,
+    Identity,
+    Index,
     MetaData,
     Select,
     Table,
+    Text,
+    cast,
     delete,
     func,
     insert,
+    inspect,
     literal,
-    nulls_last,
     or_,
     select,
     update,
 )
+from sqlalchemy import column as sql_column
+from sqlalchemy import table as sql_table
 from sqlalchemy.dialects.postgresql import distinct_on
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.schema import CreateView, DropView
 
 from src.core.config import settings
-from src.reference.models import metadata
-from src.reference.models.boundaries import State
 from src.reference.models.public import LoadRun, Source, SourceCheck
+from src.reference.share import Share, ShareError, open_share, stream_file
 from src.reference.state_codes import STATE_FIPS
 
 log = structlog.get_logger(__name__)
@@ -73,8 +95,7 @@ STAGING_SCHEMA = "staging"
 # Connect and read timeouts. Read is per chunk, so large downloads are not cut off.
 DOWNLOAD_TIMEOUT = httpx.Timeout(60.0)
 
-# Downloads kept between Check link and the load, so a file is downloaded once. The load
-# deletes a file after every state that uses it is swapped in.
+# Downloads kept between Check link and the load, so a file is downloaded once.
 DOWNLOADS_DIR = settings.reference_work_dir / "downloads"
 
 # Seconds between progress reports, so a large download or unzip isn't reported per chunk.
@@ -82,6 +103,9 @@ PROGRESS_INTERVAL = 1.0
 
 # Bytes read at a time while unzipping, so a large file reports its progress as it goes.
 UNZIP_CHUNK_SIZE = 1024 * 1024
+
+# GDAL's OpenStreetMap settings, with power line tags as their own fields.
+OSM_CONFIG = Path(__file__).with_name("osmconf.ini")
 
 # Reports how far along one step is: how much is done, then the total if known. Bytes
 # while downloading or unzipping, percent while copying.
@@ -101,13 +125,27 @@ DATASET_SUFFIXES = {
     "GPKG": ".gpkg",
     "OpenFileGDB": ".gdb",
     "GeoJSON": ".geojson",
+    "OSM": ".osm.pbf",
 }
 
-# Final geometry type to the PostGIS dimension kept when a geometry is cut at a state line.
-CLIP_DIMENSIONS = {"MULTIPOINT": 1, "MULTILINESTRING": 2, "MULTIPOLYGON": 3}
+# Prefix GDAL needs to read a web service in a given format.
+SERVICE_PREFIXES = {"ESRIJSON": "ESRIJSON:", "WFS": "WFS:"}
 
-# Columns every layer table has that a source does not fill.
+# Columns every layer table has. A provider field with one of these names is kept as
+# ``source_<name>``, such as ``source_state``.
 FRAMEWORK_COLUMNS = ("id", "state", "geom")
+
+# Columns ogr2ogr adds to a staged table that aren't provider fields.
+STAGING_COLUMNS = ("ogc_fid", "geom")
+
+# State outlines, used to cut layers at the state line. Created by a load, not a model.
+STATES = sql_table("states", sql_column("state"), sql_column("geom"), schema="boundaries")
+
+# Stands for any county code in a share source's file and layer names, such as ``001``.
+COUNTY = "{county}"
+
+# A layer name is ``schema.table`` in lowercase, outside the schemas Atlas manages.
+LAYER_NAME = re.compile(r"^(?!public\.|staging\.)[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
 
 
 class LoadError(Exception):
@@ -116,66 +154,63 @@ class LoadError(Exception):
 
 @dataclass(frozen=True)
 class Load:
-    """One layer for one state, with its source filled in for that state.
+    """One source of one layer for one state, filled in for that state.
 
     Attributes:
-        table: The final table, such as ``boundaries.places``.
+        layer: The layer name, such as ``energy.pipelines``.
         state: Two-letter state code, such as ``TX``.
         url: The source link for this state.
-        access_type: ``file`` or ``service``.
+        access_type: ``file``, ``service``, or ``share``.
         format: GDAL format name, such as ``ESRI Shapefile``.
         source_layer: Layer name inside the dataset, or ``None`` for its only layer.
-        field_mapping: Final column to provider field.
         keep: Provider field to the values to keep. Empty keeps every row.
         clip_to_state: Whether to cut the data at the state line.
+        file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
     """
 
-    table: Table
+    layer: str
     state: str
     url: str
     access_type: str
     format: str
     source_layer: str | None
-    field_mapping: dict[str, str]
     keep: dict[str, list[str]]
     clip_to_state: bool
-
-    @property
-    def layer(self) -> str:
-        """The layer name, such as ``boundaries.places``."""
-        return self.table.fullname
+    file_name: str | None = None
 
 
-def fill(text: str, state: str) -> str:
+def fill(text_value: str, state: str) -> str:
     """Fill ``{state}`` and ``{fips}`` in a source value for one state.
 
     Args:
-        text: A link, layer name, or keep value, such as ``tl_2026_{fips}_place.zip``.
+        text_value: A link, layer name, or keep value, such as ``tl_2026_{fips}_place.zip``.
         state: Two-letter state code, such as ``TX``.
 
     Returns:
         The value for that state, such as ``tl_2026_48_place.zip``.
     """
-    return text.replace("{state}", state).replace("{fips}", STATE_FIPS[state])
+    return text_value.replace("{state}", state).replace("{fips}", STATE_FIPS[state])
 
 
-def layer_table(layer: str) -> Table | None:
-    """Return the final table for a layer name, or ``None`` if it isn't a layer.
+def is_layer_name(layer: str) -> bool:
+    """Return whether a name can be a layer, such as ``hydro.wetlands``.
 
     Args:
-        layer: Layer name, such as ``boundaries.places``.
+        layer: The name to check.
 
     Returns:
-        The table, when it exists and has ``state`` and ``geom`` columns.
+        ``True`` for a lowercase ``schema.table`` name outside ``public`` and ``staging``.
     """
-    table = metadata.tables.get(layer)
-    if table is None or "state" not in table.c or "geom" not in table.c:
-        return None
-    return table
+    return LAYER_NAME.match(layer) is not None
 
 
-def find_source(engine: Engine, layer: str, state: str) -> Source | None:
-    """Return the enabled source a layer uses for a state.
+def state_view_name(layer: str, state: str) -> str:
+    """Return the state's view of a layer, such as ``energy.pipelines_tx``."""
+    return f"{layer}_{state.lower()}"
+
+
+def find_sources(engine: Engine, layer: str, state: str) -> list[Source]:
+    """Return the enabled sources a layer uses for a state.
 
     Args:
         engine: Engine for the reference database.
@@ -183,7 +218,8 @@ def find_source(engine: Engine, layer: str, state: str) -> Source | None:
         state: Two-letter state code, such as ``TX``.
 
     Returns:
-        The state source if there is one, otherwise the federal source, or ``None``.
+        The layer's sources for the state, or its federal sources when it has none for
+        the state, in the order they were added.
     """
     query = (
         select(Source)
@@ -192,15 +228,16 @@ def find_source(engine: Engine, layer: str, state: str) -> Source | None:
             Source.is_enabled.is_(True),
             or_(Source.state == state, Source.state.is_(None)),
         )
-        .order_by(nulls_last(Source.state))
-        .limit(1)
+        .order_by(Source.id)
     )
     with Session(engine) as session:
-        return session.scalar(query)
+        sources = list(session.scalars(query))
+    for_state = [source for source in sources if source.state == state]
+    return for_state or sources
 
 
-def plan_load(engine: Engine, layer: str, state: str) -> Load:
-    """Build the load for one layer and state from its source.
+def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
+    """Build the loads for one layer and state from its sources.
 
     Args:
         engine: Engine for the reference database.
@@ -208,137 +245,326 @@ def plan_load(engine: Engine, layer: str, state: str) -> Load:
         state: Two-letter state code, such as ``TX``.
 
     Returns:
-        The load, with ``{state}`` and ``{fips}`` filled in.
+        One load per source, with ``{state}`` and ``{fips}`` filled in.
 
     Raises:
         LoadError: The layer or state is unknown, or the layer has no enabled source.
     """
-    table = layer_table(layer)
-    if table is None:
+    if not is_layer_name(layer):
         raise LoadError(f"No layer named '{layer}'")
     if state not in STATE_FIPS:
         raise LoadError(f"Unknown state code '{state}'")
-    source = find_source(engine, layer, state)
-    if source is None:
+    sources = find_sources(engine, layer, state)
+    if not sources:
         raise LoadError(f"No enabled source for {layer} in {state}")
 
-    return Load(
-        table=table,
-        state=state,
-        url=fill(source.download_url, state),
-        access_type=source.access_type,
-        format=source.format,
-        source_layer=None if source.source_layer is None else fill(source.source_layer, state),
-        field_mapping=source.field_mapping,
-        keep={
-            field: [fill(value, state) for value in values]
-            for field, values in (source.keep or {}).items()
-        },
-        clip_to_state=source.clip_to_state,
-    )
+    return [
+        Load(
+            layer=layer,
+            state=state,
+            url=fill(source.download_url, state),
+            access_type=source.access_type,
+            format=source.format,
+            source_layer=None if source.source_layer is None else fill(source.source_layer, state),
+            keep={
+                field: [fill(value, state) for value in values]
+                for field, values in (source.keep or {}).items()
+            },
+            clip_to_state=source.clip_to_state,
+            file_name=None if source.file_name is None else fill(source.file_name, state),
+        )
+        for source in sources
+    ]
 
 
-def run_loads(engine: Engine, loads: Sequence[Load]) -> None:
-    """Run each load, downloading each link only once.
+def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
+    """Run each layer and state's loads, downloading each link only once.
 
-    Loads that share a link, such as several states from one national file, are loaded
-    from a single download. Links are loaded in the order they first appear.
-
-    Args:
-        engine: Engine for the reference database.
-        loads: The layer and state of each load.
-
-    Raises:
-        LoadError: A load failed. Its states are recorded as ``failed``, and the links
-            after it are not loaded.
-    """
-    by_url: dict[str, list[Load]] = {}
-    for load in loads:
-        by_url.setdefault(load.url, []).append(load)
-    for url, url_loads in by_url.items():
-        run_download(engine, url, url_loads)
-
-
-def run_download(engine: Engine, url: str, loads: Sequence[Load]) -> None:
-    """Download one link, then stage, swap, and record each load that uses it.
-
-    Each final table and source layer is staged once from the download, then swapped in
-    one state at a time. Each state gets its own ``public.load_runs`` row.
+    A download is deleted once no later load in ``plans`` uses its link.
 
     Args:
         engine: Engine for the reference database.
-        url: The link the loads share.
-        loads: The layer and state loads that use this link.
+        plans: The loads for each layer and state, from ``plan_loads``.
 
     Raises:
-        LoadError: The download, staging, or a swap failed. Every state not yet loaded is
-            recorded as ``failed``, and its final table rows are unchanged.
+        LoadError: One or more loads failed. Each is recorded as ``failed``, and the
+            loads after it still run.
     """
-    runs = [(load, start_run(engine, load.layer, load.state)) for load in loads]
-    run_ids = [run_id for _, run_id in runs]
-    pending = set(run_ids)
-    url_log = log.bind(url=url, loads=[f"{load.layer}:{load.state}" for load in loads])
-    url_log.info("load_started")
-    staged_tables: set[str] = set()
+    failed: list[str] = []
+    for index, loads in enumerate(plans):
+        try:
+            downloaded = run_layer(engine, loads)
+        except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
+            failed.append(f"{loads[0].layer} in {loads[0].state} failed: {readable_error(error)}")
+            continue
+        later = {load.url for remaining in plans[index + 1 :] for load in remaining}
+        for url, key in downloaded:
+            if url not in later:
+                delete_download(key)
+    if failed:
+        raise LoadError("; ".join(failed))
 
+
+def readable_error(error: BaseException) -> str:
+    """Return the message to show for a failed load.
+
+    A database error shows only the database's own first line, such as ``numeric field
+    overflow``, without the SQL statement it ran.
+
+    Args:
+        error: What the load raised.
+
+    Returns:
+        The message to show on the admin page.
+    """
+    if isinstance(error, DBAPIError) and error.orig is not None:
+        return str(error.orig).splitlines()[0]
+    return str(error) or repr(error)
+
+
+class LayerRun:
+    """One running load of a layer for a state: what it staged and downloaded so far.
+
+    Attributes:
+        engine: Engine for the reference database.
+        run_id: The load's ``public.load_runs`` row.
+        staged: Each load and the name of the table it was staged into.
+        downloaded: The link and download key of each file downloaded.
+        versions: Each file source's version, in order.
+    """
+
+    def __init__(self, engine: Engine, run_id: int) -> None:
+        self.engine = engine
+        self.run_id = run_id
+        self.staged: list[tuple[Load, str]] = []
+        self.downloaded: list[tuple[str, str]] = []
+        self.versions: list[str] = []
+
+    def record(self, stage_name: str, done: int | None, total: int | None) -> None:
+        """Record the stage the load is in and how far along it is."""
+        record_progress(self.engine, [self.run_id], stage_name, done, total)
+
+    def stage_source(self, source: Load, source_dir: Path) -> None:
+        """Download or open one source and stage it, or each of its county files.
+
+        Args:
+            source: One of the layer's loads.
+            source_dir: Temporary folder for this source's files.
+        """
+        if source.access_type == "share":
+            for county_load, county_dataset, key in share_datasets(source, source_dir, self.record):
+                self.downloaded.append((source.url, key))
+                if county_dataset is not None:
+                    self.stage_dataset(county_load, county_dataset)
+            return
+        if source.access_type == "file":
+            set_stage(self.engine, [self.run_id], "downloading")
+            self.downloaded.append((source.url, source.url))
+        dataset_path, version = open_dataset(source, source_dir, self.record)
+        self.versions.append(version or "")
+        self.stage_dataset(source, dataset_path)
+
+    def stage_dataset(self, source: Load, dataset_path: str) -> None:
+        """Copy one dataset into its own staging table.
+
+        Args:
+            source: The load the dataset belongs to.
+            dataset_path: The dataset path or service address.
+        """
+        set_stage(self.engine, [self.run_id], "copying")
+        staged_name = f"{source.layer.replace('.', '_')}_{source.state.lower()}_{len(self.staged)}"
+        extent = state_extent(self.engine, [source.state]) if source.clip_to_state else None
+        self.staged.append((source, staged_name))
+        stage(
+            self.engine,
+            source,
+            dataset_path,
+            staged_name,
+            extent,
+            for_stage(self.record, "copying"),
+        )
+
+
+def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+    """Download and stage each source of one layer and state, then swap them in together.
+
+    Args:
+        engine: Engine for the reference database.
+        loads: The layer and state's loads, one per source.
+
+    Returns:
+        The link and download key of each file downloaded, for deleting them later.
+
+    Raises:
+        LoadError: A download, staging, or the swap failed. The run is recorded as
+            ``failed``, and the layer's rows are unchanged.
+    """
+    layer, state = loads[0].layer, loads[0].state
+    run = LayerRun(engine, start_run(engine, layer, state))
+    run_log = log.bind(layer=layer, state=state, run_id=run.run_id)
+    run_log.info("load_started", sources=len(loads))
     try:
         settings.reference_work_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
             prefix="reference-load-", dir=settings.reference_work_dir
         ) as work_dir:
-            if loads[0].access_type == "file":
-                set_stage(engine, run_ids, "downloading")
-
-            def record_opening(stage_name: str, done: int | None, total: int | None) -> None:
-                record_progress(engine, run_ids, stage_name, done, total)
-
-            def record_copying(done: int, total: int | None) -> None:
-                record_progress(engine, sorted(pending), "copying", done, total)
-
-            dataset, source_version = open_dataset(loads[0], Path(work_dir), record_opening)
-            staged: dict[tuple[str, str | None], str] = {}
-            for load, run_id in runs:
-                key = (load.layer, load.source_layer)
-                if key not in staged:
-                    staged[key] = f"{load.table.schema}_{load.table.name}_{len(staged)}"
-                    set_stage(engine, sorted(pending), "copying")
-                    clipped_states = [
-                        item.state
-                        for item in loads
-                        if item.clip_to_state and (item.layer, item.source_layer) == key
-                    ]
-                    extent = state_extent(engine, clipped_states) if clipped_states else None
-                    stage(engine, load, dataset, staged[key], extent, record_copying)
-                    staged_tables.add(staged[key])
-                set_stage(engine, [run_id], "swapping")
-                rows_loaded = swap(engine, load, staged[key])
-                finish_run(
-                    engine,
-                    run_id,
-                    status="succeeded",
-                    source_version=source_version,
-                    rows_loaded=rows_loaded,
-                )
-                pending.discard(run_id)
-                url_log.info(
-                    "load_succeeded",
-                    layer=load.layer,
-                    state=load.state,
-                    run_id=run_id,
-                    rows_loaded=rows_loaded,
-                    source_version=source_version,
-                )
-        # Every state that uses the file is swapped in, so it's no longer needed. After a
-        # failed swap it stays, for the next load to use.
-        delete_download(url)
+            for index, source in enumerate(loads):
+                source_dir = Path(work_dir) / str(index)
+                source_dir.mkdir()
+                run.stage_source(source, source_dir)
+        if not run.staged:
+            raise LoadError(f"No source for {layer} in {state} had any data to load")
+        set_stage(engine, [run.run_id], "swapping")
+        rows_loaded = swap(engine, layer, state, run.staged)
+        source_version = "; ".join(run.versions) or None
+        finish_run(
+            engine,
+            run.run_id,
+            status="succeeded",
+            source_version=source_version,
+            rows_loaded=rows_loaded,
+        )
+        run_log.info("load_succeeded", rows_loaded=rows_loaded, source_version=source_version)
     except BaseException as error:
-        # BaseException so Ctrl+C is recorded too, instead of leaving 'running' rows.
-        for run_id in pending:
-            finish_run(engine, run_id, status="failed", error=str(error) or repr(error))
-        url_log.exception("load_failed", failed_run_ids=sorted(pending))
+        # BaseException so Ctrl+C is recorded too, instead of leaving a 'running' row.
+        finish_run(engine, run.run_id, status="failed", error=readable_error(error))
+        run_log.exception("load_failed")
         raise
     finally:
-        drop_staged(engine, staged_tables)
+        drop_staged(engine, {name for _, name in run.staged})
+    return run.downloaded
+
+
+def share_file_pattern(file_name: str) -> re.Pattern[str]:
+    """Return the pattern a share's file names are matched with, capturing the county.
+
+    Args:
+        file_name: The file name, such as ``pipeline{county}.zip``.
+
+    Returns:
+        A pattern such as ``pipeline(?P<county>[0-9A-Za-z]+)\\.zip``.
+    """
+    before, _, after = file_name.partition(COUNTY)
+    county = "(?P<county>[0-9A-Za-z]+)" if COUNTY in file_name else ""
+    return re.compile(f"{re.escape(before)}{county}{re.escape(after)}")
+
+
+def matching_files(share: Share, file_name: str) -> list[tuple[str, str]]:
+    """Return each file in a share that matches a file name, with its county code.
+
+    Args:
+        share: The open share.
+        file_name: The file name, such as ``pipeline{county}.zip``.
+
+    Returns:
+        Each file name and its county, such as ``("pipeline001.zip", "001")``, by name.
+
+    Raises:
+        LoadError: No file in the share matches.
+    """
+    pattern = share_file_pattern(file_name)
+    matches: list[tuple[str, str]] = []
+    for name in sorted(share.files):
+        match = pattern.fullmatch(name)
+        if match is not None:
+            matches.append((name, match.groupdict().get("county") or ""))
+    if not matches:
+        raise LoadError(f"No file in the share matches {file_name}")
+    return matches
+
+
+def share_key(url: str, name: str) -> str:
+    """Return the download key for one file in a share."""
+    return f"{url}#{name}"
+
+
+def share_datasets(
+    load: Load, work_dir: Path, progress: Progress | None = None
+) -> Iterator[tuple[Load, str | None, str]]:
+    """Download each of a share's matching files and find its layer.
+
+    Args:
+        load: A ``share`` load.
+        work_dir: Temporary folder to unzip into.
+        progress: Called as each file downloads, then as it's unzipped.
+
+    Yields:
+        The load with the file's county filled in, the dataset to stage or ``None``
+        when the file doesn't have the layer, and the file's download key.
+
+    Raises:
+        LoadError: The share can't be read, or no file in it matches.
+    """
+    if load.file_name is None or load.source_layer is None:
+        raise LoadError(f"A share source for {load.layer} needs a file name and a layer name")
+    try:
+        with open_share(load.url, DOWNLOAD_TIMEOUT) as share:
+            for name, county in matching_files(share, load.file_name):
+                key = share_key(load.url, name)
+                downloaded = download_share_file(
+                    share, key, name, for_stage(progress, "downloading")
+                )
+                layer_name = load.source_layer.replace(COUNTY, county)
+                county_dir = work_dir / name
+                county_dir.mkdir()
+                dataset = find_layer(
+                    downloaded, county_dir, layer_name, for_stage(progress, "unzipping")
+                )
+                county_load = replace(load, source_layer=None)
+                yield county_load, None if dataset is None else str(dataset), key
+    except ShareError as error:
+        raise LoadError(str(error)) from error
+
+
+def download_share_file(
+    share: Share, key: str, name: str, on_progress: Counted | None = None
+) -> Path:
+    """Download a file from a share into the kept downloads folder, or reuse it.
+
+    Args:
+        share: The open share.
+        key: The file's download key.
+        name: The file name, such as ``pipeline001.zip``.
+        on_progress: Called as the file arrives, and once when it's complete.
+
+    Returns:
+        Path to the kept file.
+    """
+    kept = kept_download(key)
+    if kept.exists():
+        if on_progress is not None:
+            size = kept.stat().st_size
+            on_progress(size, size)
+        return kept
+
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    unfinished = kept.with_suffix(".part")
+    try:
+        with stream_file(share, name) as response:
+            write_download(response, unfinished, on_progress)
+    except BaseException:
+        unfinished.unlink(missing_ok=True)
+        raise
+    unfinished.rename(kept)
+    return kept
+
+
+def find_layer(
+    downloaded: Path, work_dir: Path, layer_name: str, on_progress: Counted | None = None
+) -> Path | None:
+    """Unzip a share file and return the shapefile for a layer, if the file has it.
+
+    Args:
+        downloaded: The kept download.
+        work_dir: Temporary folder to unzip into.
+        layer_name: The shapefile's name without its suffix, such as ``pipe001l``.
+        on_progress: Called as the zip is unzipped.
+
+    Returns:
+        Path to the shapefile, or ``None`` when the file doesn't have the layer.
+    """
+    unzip(downloaded, work_dir, on_progress)
+    return next(work_dir.rglob(f"{layer_name}.shp"), None)
 
 
 def open_dataset(
@@ -358,12 +584,14 @@ def open_dataset(
         LoadError: The download failed or holds no dataset of the source's format.
     """
     if load.access_type == "service":
-        return load.url, None
+        return SERVICE_PREFIXES.get(load.format, "") + load.url, None
     suffix = DATASET_SUFFIXES.get(load.format)
     if suffix is None:
         raise LoadError(f"Files in format '{load.format}' can't be loaded")
     downloaded, source_version = download(load.url, for_stage(progress, "downloading"))
-    dataset = find_dataset(downloaded, work_dir, [suffix], for_stage(progress, "unzipping"))
+    dataset = find_dataset(
+        downloaded, work_dir, [suffix], load.url, for_stage(progress, "unzipping")
+    )
     return str(dataset), source_version
 
 
@@ -371,11 +599,7 @@ def for_stage(progress: Progress | None, stage_name: str) -> Counted | None:
     """Turn a stage's progress reports into calls to ``progress`` with the stage's name."""
     if progress is None:
         return None
-
-    def report(done: int, total: int | None) -> None:
-        progress(stage_name, done, total)
-
-    return report
+    return partial(progress, stage_name)
 
 
 def kept_download(url: str) -> Path:
@@ -410,32 +634,42 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
         return kept, version or None
 
     DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    partial = kept.with_suffix(".part")
+    unfinished = kept.with_suffix(".part")
     try:
         with httpx.stream("GET", url, follow_redirects=True, timeout=DOWNLOAD_TIMEOUT) as response:
             if response.is_error:
                 raise LoadError(f"Download failed: HTTP {response.status_code} from {url}")
             source_version = response.headers.get("last-modified") or response.headers.get("etag")
-            length = response.headers.get("content-length")
-            total = int(length) if length is not None and length.isdigit() else None
-            reported_at = time.monotonic()
-            with partial.open("wb") as file:
-                for chunk in response.iter_raw():
-                    file.write(chunk)
-                    if on_progress is not None and (
-                        time.monotonic() - reported_at >= PROGRESS_INTERVAL
-                    ):
-                        on_progress(response.num_bytes_downloaded, total)
-                        reported_at = time.monotonic()
-            if on_progress is not None:
-                on_progress(response.num_bytes_downloaded, total)
+            write_download(response, unfinished, on_progress)
     except BaseException:
-        partial.unlink(missing_ok=True)
+        unfinished.unlink(missing_ok=True)
         raise
 
     version_file.write_text(source_version or "")
-    partial.rename(kept)
+    unfinished.rename(kept)
     return kept, source_version
+
+
+def write_download(response: httpx.Response, path: Path, on_progress: Counted | None) -> None:
+    """Write a download's body to a file as it arrives.
+
+    Args:
+        response: The open download.
+        path: File to write to.
+        on_progress: Called about once a second with the bytes downloaded and the total,
+            and once when the download is complete.
+    """
+    length = response.headers.get("content-length")
+    total = int(length) if length is not None and length.isdigit() else None
+    reported_at = time.monotonic()
+    with path.open("wb") as file:
+        for chunk in response.iter_raw():
+            file.write(chunk)
+            if on_progress is not None and time.monotonic() - reported_at >= PROGRESS_INTERVAL:
+                on_progress(response.num_bytes_downloaded, total)
+                reported_at = time.monotonic()
+    if on_progress is not None:
+        on_progress(response.num_bytes_downloaded, total)
 
 
 def delete_download(url: str) -> None:
@@ -445,29 +679,39 @@ def delete_download(url: str) -> None:
     kept.with_suffix(".version").unlink(missing_ok=True)
 
 
+def link_suffix(url: str) -> str:
+    """Return a link's file suffix, such as ``.osm.pbf``, or an empty string."""
+    return "".join(PurePosixPath(urlparse(url).path).suffixes)
+
+
 def find_dataset(
-    downloaded: Path, work_dir: Path, suffixes: Sequence[str], on_progress: Counted | None = None
+    downloaded: Path,
+    work_dir: Path,
+    suffixes: Sequence[str],
+    url: str,
+    on_progress: Counted | None = None,
 ) -> Path:
     """Return the dataset in a download, unzipping it first when it's a zip.
 
     The kept download is left as it is: a zip is unzipped into ``work_dir``, and any
-    other file is linked there under the dataset's suffix.
+    other file is linked there under its link's suffix, so GDAL can tell its format.
 
     Args:
         downloaded: The kept download.
         work_dir: Temporary folder to unzip or link into.
-        suffixes: Dataset suffixes to look for, in order, such as ``[".gpkg"]``.
+        suffixes: Dataset suffixes to look for in a zip, in order, such as ``[".gpkg"]``.
+        url: The download link.
         on_progress: Called as the zip is unzipped, with the bytes unzipped and the total.
 
     Returns:
-        Path to the one dataset with the first suffix found.
+        Path to the dataset.
 
     Raises:
         LoadError: No dataset, or more than one, has that suffix, or the zip holds a path
             outside the folder it's unzipped into.
     """
     if not zipfile.is_zipfile(downloaded):
-        linked = work_dir / f"dataset{suffixes[0]}"
+        linked = work_dir / f"dataset{link_suffix(url) or suffixes[0]}"
         linked.symlink_to(downloaded)
         return linked
 
@@ -534,6 +778,12 @@ def stage(
 ) -> None:
     """Copy the source layer into ``staging.<staged_name>`` as-is, reprojected to EPSG:4326.
 
+    Field names are lowercased, and every geometry is made multipart, so points, lines,
+    and polygons each have one type. Geometry keeps only X and Y, dropping any height (Z)
+    or measure (M) values, because layer tables hold flat geometry. Decimal fields are
+    stored as plain numbers, without the width the provider declares, because some
+    providers send values wider than that.
+
     Args:
         engine: Engine for the reference database.
         load: The load being run.
@@ -552,6 +802,7 @@ def stage(
     )
     source_layer = [] if load.source_layer is None else [load.source_layer]
     inside = [] if extent is None else ["-spat", *map(str, extent), "-spat_srs", "EPSG:4326"]
+    osm = ["-oo", f"CONFIG_FILE={OSM_CONFIG}"] if load.format == "OSM" else []
     run_gdal(
         "ogr2ogr",
         [
@@ -566,16 +817,58 @@ def stage(
             "-t_srs",
             "EPSG:4326",
             "-nlt",
-            final_geometry_type(load.table),
+            "PROMOTE_TO_MULTI",
             "-lco",
             "GEOMETRY_NAME=geom",
             "-lco",
+            "FID=ogc_fid",
+            "-lco",
             "SPATIAL_INDEX=NONE",
+            "-lco",
+            "PRECISION=NO",
+            "-dim",
+            "XY",
+            *osm,
             *inside,
         ],
         password=url.password,
         on_progress=on_progress,
     )
+
+
+# How many times GDAL asks again when a provider's server answers with a temporary
+# error (429, 502, 503, or 504), and how many seconds it waits before the first retry.
+HTTP_RETRIES = "3"
+HTTP_RETRY_DELAY = "10"
+
+# GDAL error lines that are never the reason a load failed.
+GDAL_NOISE = ("cannot open shared object file",)
+
+# Errors with a known cause, and what to tell people instead.
+GDAL_EXPLANATIONS: list[tuple[tuple[str, ...], str]] = [
+    (
+        ("reset by server", "Connection reset", "Connection timed out", "Operation timed out"),
+        "The provider's server dropped the connection partway through. "
+        "This is usually temporary; try the load again later.",
+    ),
+    (
+        ("Failed to connect", "Could not connect", "Couldn't connect"),
+        "The provider's server didn't answer. The site may be down; try the load again later.",
+    ),
+    (
+        ("Could not resolve host", "Couldn't resolve host"),
+        "The provider's server couldn't be found. Check the link, or try again later.",
+    ),
+    (
+        ("HTTP error code : 5", "HTTP error code: 5"),
+        "The provider's server had an error. This is usually temporary; try the load again later.",
+    ),
+    (
+        ("not recognized as being in a supported file format", "Unable to open datasource"),
+        "The link didn't give data that can be read. Open it with Check link to see what "
+        "it returns.",
+    ),
+]
 
 
 def run_gdal(
@@ -586,6 +879,8 @@ def run_gdal(
     on_progress: Counted | None = None,
 ) -> str:
     """Run a GDAL command-line tool and return what it printed.
+
+    Web requests are retried when the provider's server answers with a temporary error.
 
     Args:
         tool: ``ogr2ogr`` or ``ogrinfo``.
@@ -605,19 +900,24 @@ def run_gdal(
     if executable is None:
         raise LoadError(f"{tool} was not found. Install GDAL on this machine.")
 
-    environment = {**os.environ, "PGPASSWORD": password or ""}
+    environment = {
+        **os.environ,
+        "PGPASSWORD": password or "",
+        "GDAL_HTTP_MAX_RETRY": HTTP_RETRIES,
+        "GDAL_HTTP_RETRY_DELAY": HTTP_RETRY_DELAY,
+    }
     if on_progress is None:
         result = subprocess.run(  # noqa: S603
             [executable, *arguments], env=environment, capture_output=True, text=True
         )
         if result.returncode != 0:
-            raise LoadError(f"{tool} failed: {result.stderr.strip()}")
+            raise LoadError(explain_gdal_error(result.stderr))
         return result.stdout
 
     # Errors go to a file, so a tool that prints many warnings can't fill the pipe and
     # stop while its progress is being read.
     with tempfile.TemporaryFile() as errors:
-        process = subprocess.Popen(  # noqa: S603
+        process: subprocess.Popen[bytes] = subprocess.Popen(  # noqa: S603
             [executable, *arguments, "-progress"],
             env=environment,
             stdout=subprocess.PIPE,
@@ -625,12 +925,41 @@ def run_gdal(
             bufsize=0,
         )
         printed = read_progress(process.stdout, on_progress) if process.stdout else ""
-        returncode = process.wait()
+        exit_code = process.wait()
         errors.seek(0)
         error_text = errors.read().decode(errors="replace")
-    if returncode != 0:
-        raise LoadError(f"{tool} failed: {error_text.strip()}")
+    if exit_code != 0:
+        raise LoadError(explain_gdal_error(error_text))
     return printed
+
+
+def explain_gdal_error(stderr: str) -> str:
+    """Turn what a GDAL tool printed when it failed into a message people can read.
+
+    GDAL lists every driver it tried and warns about libraries it didn't need, so only
+    its ``ERROR`` lines are kept. Errors with a known cause are explained in plain words.
+
+    Args:
+        stderr: What the tool printed to standard error.
+
+    Returns:
+        The message to show on the admin page.
+    """
+    errors = [
+        line.split(":", 1)[1].strip()
+        for line in stderr.splitlines()
+        if line.startswith("ERROR") and ":" in line
+    ]
+    errors = [
+        error.split(" with the following drivers")[0]
+        for error in errors
+        if not any(noise in error for noise in GDAL_NOISE)
+    ]
+    message = " ".join(errors)
+    for causes, explanation in GDAL_EXPLANATIONS:
+        if any(cause in message for cause in causes):
+            return explanation
+    return message or stderr.strip() or "The GDAL tool failed without saying why."
 
 
 def read_progress(output: IO[bytes], on_progress: Counted) -> str:
@@ -659,14 +988,6 @@ def read_progress(output: IO[bytes], on_progress: Counted) -> str:
     return "".join(printed)
 
 
-def final_geometry_type(table: Table) -> str:
-    """Return the final table's geometry type, such as ``MULTIPOLYGON``."""
-    geometry = table.c.geom.type
-    if not isinstance(geometry, Geometry) or geometry.geometry_type is None:
-        raise TypeError(f"{table.fullname}.geom is not a typed PostGIS geometry column")
-    return geometry.geometry_type
-
-
 def state_extent(engine: Engine, states: Sequence[str]) -> tuple[float, float, float, float] | None:
     """Return the rectangle around the given states' outlines, from ``boundaries.states``.
 
@@ -678,10 +999,12 @@ def state_extent(engine: Engine, states: Sequence[str]) -> tuple[float, float, f
         West, south, east, and north edges in EPSG:4326, or ``None`` when none of the
         states' outlines are loaded.
     """
-    extent = func.ST_Extent(State.geom)
+    if not inspect(engine).has_table("states", schema="boundaries"):
+        return None
+    extent = func.ST_Extent(STATES.c.geom)
     query = select(
         func.ST_XMin(extent), func.ST_YMin(extent), func.ST_XMax(extent), func.ST_YMax(extent)
-    ).where(State.state.in_(states))
+    ).where(STATES.c.state.in_(states))
     with engine.connect() as connection:
         west, south, east, north = connection.execute(query).one()
     if west is None:
@@ -689,99 +1012,173 @@ def state_extent(engine: Engine, states: Sequence[str]) -> tuple[float, float, f
     return float(west), float(south), float(east), float(north)
 
 
-def swap(engine: Engine, load: Load, staged_name: str) -> int:
-    """Replace the state's rows in the final table with the staged rows, in one transaction.
+def layer_column_name(field: str) -> str:
+    """Return the layer column for a staged field, such as ``source_state`` for ``state``."""
+    return f"source_{field}" if field in FRAMEWORK_COLUMNS else field
 
-    The staged table is kept, so other states can be swapped in from it.
+
+def layer_table(connection: Connection, layer: str) -> Table:
+    """Return a layer's table, creating it with its framework columns the first time.
+
+    Args:
+        connection: Connection with an open transaction on the reference database.
+        layer: Layer name, such as ``energy.pipelines``.
+
+    Returns:
+        The table, as it is in the database.
+
+    Raises:
+        LoadError: The layer's schema doesn't exist.
+    """
+    schema, name = layer.split(".")
+    if schema not in inspect(connection).get_schema_names():
+        raise LoadError(f"There is no {schema} schema for {layer}")
+    new = Table(
+        name,
+        MetaData(),
+        Column("id", BigInteger, Identity(), primary_key=True),
+        Column("state", Text, nullable=False),
+        Column("geom", Geometry("GEOMETRY", srid=4326, spatial_index=False)),
+        Index(f"{name}_state_idx", "state"),
+        Index(f"{name}_geom_idx", "geom", postgresql_using="gist"),
+        schema=schema,
+    )
+    new.create(connection, checkfirst=True)
+    return Table(name, MetaData(), schema=schema, autoload_with=connection)
+
+
+def add_columns(connection: Connection, table: Table, staged: Sequence[Table]) -> Table:
+    """Add each staged field the layer table doesn't have yet, as a column of the same type.
+
+    Args:
+        connection: Connection with an open transaction on the reference database.
+        table: The layer table.
+        staged: The staged tables being swapped in.
+
+    Returns:
+        The layer table with its new columns.
+    """
+    operations = Operations(MigrationContext.configure(connection))
+    added = False
+    for staged_table in staged:
+        for field in staged_table.c:
+            name = layer_column_name(field.name)
+            if field.name in STAGING_COLUMNS or name in table.c:
+                continue
+            operations.add_column(table.name, Column(name, field.type), schema=table.schema)
+            table.append_column(Column(name, field.type))
+            added = True
+    if not added:
+        return table
+    return Table(table.name, MetaData(), schema=table.schema, autoload_with=connection)
+
+
+def staged_rows(
+    load: Load, staged: Table, table: Table
+) -> tuple[list[str], Select[tuple[Any, ...]]]:
+    """Select a staged source's rows for the layer table, kept and cut as its source says.
+
+    Args:
+        load: The load the rows were staged for.
+        staged: The staging table.
+        table: The layer table.
+
+    Returns:
+        The layer columns to insert into, and the rows in that column order.
+
+    Raises:
+        LoadError: A field the source keeps rows by is missing.
+    """
+    keep = {field.lower(): values for field, values in load.keep.items()}
+    missing = [field for field in keep if field not in staged.c]
+    if missing:
+        raise LoadError(
+            f"A source for {load.layer} has no fields {missing}. "
+            f"The provider may have renamed them; the layer was not touched."
+        )
+    kept: list[ColumnElement[bool]] = [
+        staged.c[field].in_(values) for field, values in keep.items()
+    ]
+    fields = [field for field in staged.c if field.name not in STAGING_COLUMNS]
+    names = [layer_column_name(field.name) for field in fields]
+    values = [cast(field, table.c[name].type) for field, name in zip(fields, names, strict=True)]
+
+    if "geom" not in staged.c:
+        rows = select(literal(load.state), *values, literal(None)).where(*kept)
+        return ["state", *names, "geom"], rows
+    if not load.clip_to_state:
+        rows = select(literal(load.state), *values, staged.c.geom).where(*kept)
+        return ["state", *names, "geom"], rows
+
+    cut = func.ST_Multi(
+        func.ST_CollectionExtract(
+            func.ST_Intersection(staged.c.geom, STATES.c.geom),
+            func.ST_Dimension(staged.c.geom) + 1,
+        )
+    )
+    inside = (
+        select(literal(load.state).label("state"), *values, cut.label("geom"))
+        .select_from(staged.join(STATES, func.ST_Intersects(staged.c.geom, STATES.c.geom)))
+        .where(STATES.c.state == load.state, *kept)
+        .subquery()
+    )
+    return ["state", *names, "geom"], select(*inside.c).where(
+        func.ST_IsEmpty(inside.c.geom).is_(False)
+    )
+
+
+def swap(engine: Engine, layer: str, state: str, staged: Sequence[tuple[Load, str]]) -> int:
+    """Replace the state's rows in a layer with its staged sources, in one transaction.
+
+    The layer table is created the first time, and any new provider field is added as a
+    column. The state's view, such as ``energy.pipelines_tx``, is created or replaced.
 
     Args:
         engine: Engine for the reference database.
-        load: The load being run.
-        staged_name: Name of the staging table.
+        layer: Layer name, such as ``energy.pipelines``.
+        state: Two-letter state code, such as ``TX``.
+        staged: Each load and the name of the table it was staged into.
 
     Returns:
         Number of rows loaded.
 
     Raises:
-        LoadError: The staged source is missing a mapped field, or the state's outline
-            is needed and not loaded.
+        LoadError: A kept field is missing, or the state's outline is needed and not
+            loaded.
     """
-    table = load.table
-    # ogr2ogr lowercases field names when it stages them.
-    mapping = {column: field.lower() for column, field in load.field_mapping.items()}
-    keep = {field.lower(): values for field, values in load.keep.items()}
-
     with engine.begin() as connection:
-        staged = Table(staged_name, MetaData(), schema=STAGING_SCHEMA, autoload_with=connection)
-
-        missing = [name for name in [*mapping.values(), *keep] if name not in staged.c]
-        if missing:
+        staged_tables = [
+            Table(name, MetaData(), schema=STAGING_SCHEMA, autoload_with=connection)
+            for _, name in staged
+        ]
+        if any(load.clip_to_state for load, _ in staged) and not has_outline(connection, state):
             raise LoadError(
-                f"The source for {load.layer} has no fields {missing}. "
-                f"The provider may have renamed them; the final table was not touched."
+                f"{layer} is cut at the state line. Load boundaries.states for {state} first."
             )
+        table = add_columns(connection, layer_table(connection, layer), staged_tables)
 
-        kept = [staged.c[field].in_(values) for field, values in keep.items()]
-        columns = [staged.c[field] for field in mapping.values()]
-        if load.clip_to_state:
-            has_outline = connection.scalar(
-                select(func.count()).select_from(State).where(State.state == load.state)
-            )
-            if not has_outline:
-                raise LoadError(
-                    f"{load.layer} is cut at the state line. Load boundaries.states for "
-                    f"{load.state} first."
-                )
-            rows = clipped_rows(load, staged, columns, kept)
-        else:
-            rows = select(literal(load.state), *columns, staged.c.geom).where(*kept)
-
-        in_state = table.c.state == load.state
+        in_state = table.c.state == state
         connection.execute(delete(table).where(in_state))
-        connection.execute(insert(table).from_select(["state", *mapping, "geom"], rows))
+        for (load, _), staged_table in zip(staged, staged_tables, strict=True):
+            columns, rows = staged_rows(load, staged_table, table)
+            connection.execute(insert(table).from_select(columns, rows))
+
+        view_schema, view_name = state_view_name(layer, state).split(".")
+        view = Table(view_name, MetaData(), schema=view_schema)
+        connection.execute(DropView(view, if_exists=True))
+        connection.execute(CreateView(select(table).where(in_state), view_name, schema=view_schema))
         rows_loaded = connection.scalar(select(func.count()).select_from(table).where(in_state))
         return rows_loaded or 0
 
 
-def clipped_rows(
-    load: Load,
-    staged: Table,
-    columns: Sequence[Any],
-    kept: Sequence[ColumnElement[bool]],
-) -> Select[*tuple[Any, ...]]:
-    """Select the staged rows cut at the state line, using ``boundaries.states``.
-
-    Args:
-        load: The load being run.
-        staged: The staging table.
-        columns: The staged fields, in final column order.
-        kept: Conditions for the rows to keep.
-
-    Returns:
-        The state code, mapped fields, and cut geometry of each row inside the state.
-    """
-    outline = State.__table__
-    geometry_type = final_geometry_type(load.table)
-    cut: ColumnElement[Any]
-    if geometry_type in CLIP_DIMENSIONS:
-        cut = func.ST_Multi(
-            func.ST_CollectionExtract(
-                func.ST_Intersection(staged.c.geom, outline.c.geom),
-                CLIP_DIMENSIONS[geometry_type],
-            )
-        )
-    elif geometry_type == "POINT":
-        cut = staged.c.geom
-    else:
-        cut = func.ST_Intersection(staged.c.geom, outline.c.geom)
-
-    inside = (
-        select(literal(load.state).label("state"), *columns, cut.label("geom"))
-        .select_from(staged.join(outline, func.ST_Intersects(staged.c.geom, outline.c.geom)))
-        .where(outline.c.state == load.state, *kept)
-        .subquery()
+def has_outline(connection: Connection, state: str) -> bool:
+    """Return whether ``boundaries.states`` holds the state's outline."""
+    if not inspect(connection).has_table("states", schema="boundaries"):
+        return False
+    count = connection.scalar(
+        select(func.count()).select_from(STATES).where(STATES.c.state == state)
     )
-    return select(*inside.c).where(func.ST_IsEmpty(inside.c.geom).is_(False))
+    return bool(count)
 
 
 def drop_staged(engine: Engine, staged_names: set[str]) -> None:
@@ -831,7 +1228,7 @@ def fail_interrupted_runs(engine: Engine) -> int:
     """Record loads still ``running`` as failed. Run when the API starts.
 
     A load runs inside the API, so one still ``running`` when the API starts was stopped
-    partway by the API stopping. Its final table rows were not changed.
+    partway by the API stopping. Its layer rows were not changed.
 
     Args:
         engine: Engine for the reference database.
@@ -899,55 +1296,49 @@ class SourceLayer:
 
 @dataclass(frozen=True)
 class CheckedLink:
-    """What a source link holds, and how it matches a layer's columns.
+    """What a source link holds.
 
     Attributes:
         format: GDAL format name, such as ``GPKG``.
-        layers: Every layer in the dataset.
-        source_layer: The layer to load, as a pattern with ``{state}`` when the current
-            source uses one, or ``None`` when it can't be picked.
-        field_mapping: Final column to the matched provider field, or ``None`` when no
-            field matched.
+        layers: Every layer in the dataset, with its fields.
     """
 
     format: str
     layers: list[SourceLayer]
-    source_layer: str | None
-    field_mapping: dict[str, str | None]
 
 
 def check_link(
-    engine: Engine,
     layer: str,
     state: str,
     url: str,
     access_type: str,
+    format_: str,
     *,
+    file_name: str | None = None,
     progress: Progress | None = None,
 ) -> CheckedLink:
-    """Open a source link with ``ogrinfo`` and match its fields to a layer's columns.
+    """Open a source link with ``ogrinfo`` and list its layers and fields.
 
-    A file link is downloaded into the kept downloads folder, where the load finds it.
-    Fields are matched to the layer's current source first, then by the same name as the
-    column, ignoring case.
+    A file link is downloaded into the kept downloads folder, where the load finds it. A
+    share is checked with its first matching file.
 
     Args:
-        engine: Engine for the reference database.
         layer: Layer name, such as ``boundaries.places``.
         state: Two-letter state code used to fill ``{state}`` and ``{fips}``.
         url: The link, which may hold ``{state}`` and ``{fips}``.
-        access_type: ``file`` or ``service``.
+        access_type: ``file``, ``service``, or ``share``.
+        format_: GDAL format name, such as ``ESRIJSON``.
+        file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
         progress: Called as the file downloads, then as it's unzipped, then with
             ``reading`` while the fields are read.
 
     Returns:
-        The format, layers, and matched fields.
+        The format and the layers with their fields.
 
     Raises:
         LoadError: The layer or state is unknown, or the link can't be opened.
     """
-    table = layer_table(layer)
-    if table is None:
+    if not is_layer_name(layer):
         raise LoadError(f"No layer named '{layer}'")
     if state not in STATE_FIPS:
         raise LoadError(f"Unknown state code '{state}'")
@@ -958,13 +1349,18 @@ def check_link(
         prefix="reference-check-", dir=settings.reference_work_dir
     ) as work_dir:
         if access_type == "service":
-            dataset = filled_url
+            dataset = SERVICE_PREFIXES.get(format_, "") + filled_url
+        elif access_type == "share":
+            dataset = str(
+                check_share_file(filled_url, fill(file_name or "", state), Path(work_dir), progress)
+            )
         else:
             downloaded, _ = download(filled_url, for_stage(progress, "downloading"))
             found = find_dataset(
                 downloaded,
                 Path(work_dir),
                 list(DATASET_SUFFIXES.values()),
+                filled_url,
                 for_stage(progress, "unzipping"),
             )
             dataset = str(found)
@@ -972,55 +1368,45 @@ def check_link(
             progress("reading", None, None)
         info: dict[str, Any] = json.loads(run_gdal("ogrinfo", ["-json", "-so", "-al", dataset]))
 
-    layers = [
-        SourceLayer(name=item["name"], fields=[field["name"] for field in item.get("fields", [])])
-        for item in info.get("layers", [])
-    ]
-    current = find_source(engine, layer, state)
-    chosen = pick_layer(layers, current, state)
-    fields = [] if chosen is None else chosen.fields
-    columns = [column.name for column in table.c if column.name not in FRAMEWORK_COLUMNS]
-    current_mapping = {} if current is None else current.field_mapping
-
-    field_mapping: dict[str, str | None] = {}
-    for column in columns:
-        by_name = {field.lower(): field for field in fields}
-        previous = current_mapping.get(column)
-        if previous is not None and previous.lower() in by_name:
-            field_mapping[column] = by_name[previous.lower()]
-        else:
-            field_mapping[column] = by_name.get(column.lower())
-
-    source_layer: str | None = None
-    if chosen is not None and len(layers) > 1:
-        pattern = None if current is None else current.source_layer
-        source_layer = pattern if pattern and fill(pattern, state) == chosen.name else chosen.name
-
     return CheckedLink(
         format=info.get("driverShortName", ""),
-        layers=layers,
-        source_layer=source_layer,
-        field_mapping=field_mapping,
+        layers=[
+            SourceLayer(
+                name=item["name"], fields=[field["name"] for field in item.get("fields", [])]
+            )
+            for item in info.get("layers", [])
+        ],
     )
 
 
-def pick_layer(layers: list[SourceLayer], current: Source | None, state: str) -> SourceLayer | None:
-    """Pick the layer to load: the only one, or the one the current source names.
+def check_share_file(url: str, file_name: str, work_dir: Path, progress: Progress | None) -> Path:
+    """Download and unzip a share's first matching file, for Check link.
 
     Args:
-        layers: Every layer in the dataset.
-        current: The layer's current source, if any.
-        state: Two-letter state code used to fill the current source's layer name.
+        url: The share page.
+        file_name: The files to load, such as ``pipeline{county}.zip``.
+        work_dir: Temporary folder to unzip into.
+        progress: Called as the file downloads, then as it's unzipped.
 
     Returns:
-        The layer, or ``None`` when it can't be picked.
+        The folder the file was unzipped into, which ``ogrinfo`` reads as one dataset.
+
+    Raises:
+        LoadError: The share can't be read, or no file in it matches.
     """
-    if len(layers) == 1:
-        return layers[0]
-    if current is None or current.source_layer is None:
-        return None
-    wanted = fill(current.source_layer, state)
-    return next((item for item in layers if item.name == wanted), None)
+    if not file_name:
+        raise LoadError("A share link needs a file name, such as pipeline{county}.zip")
+    try:
+        with open_share(url, DOWNLOAD_TIMEOUT) as share:
+            name, _ = matching_files(share, file_name)[0]
+            downloaded = download_share_file(
+                share, share_key(url, name), name, for_stage(progress, "downloading")
+            )
+    except ShareError as error:
+        raise LoadError(str(error)) from error
+    folder = work_dir / "share"
+    unzip(downloaded, folder, for_stage(progress, "unzipping"))
+    return folder
 
 
 def current_version(url: str) -> tuple[str | None, str | None]:
@@ -1043,13 +1429,55 @@ def current_version(url: str) -> tuple[str | None, str | None]:
         return None, str(error) or repr(error)
 
 
-def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) -> int:
-    """Ask each loaded layer's source whether its file changed since the last load.
+def source_check(
+    layer: str,
+    state: str,
+    loaded_version: str | None,
+    sources: Sequence[Source],
+    versions: dict[str, tuple[str | None, str | None]],
+) -> dict[str, Any]:
+    """Ask one layer and state's file sources for their versions, as a ``source_checks`` row.
 
-    Every layer and state with a successful load is checked against the source it would
-    load from now. A link is asked once, even when several states share it. Each answer
-    is recorded in ``public.source_checks``. Web services have no file version, so they
-    are not checked.
+    Args:
+        layer: Layer name, such as ``hydro.wetlands``.
+        state: Two-letter state code, such as ``TX``.
+        loaded_version: The source version of the layer's last successful load.
+        sources: The sources the layer would load from now.
+        versions: Each link's answer so far, so a link is asked once. Filled in here.
+
+    Returns:
+        The row to insert into ``public.source_checks``.
+    """
+    current: list[str] = []
+    errors: list[str] = []
+    for source in sources:
+        if source.access_type != "file":
+            current.append("")
+            continue
+        url = fill(source.download_url, state)
+        if url not in versions:
+            versions[url] = current_version(url)
+        version, error = versions[url]
+        current.append(version or "")
+        if error is not None:
+            errors.append(error)
+    version_text = "; ".join(current) or None
+    return {
+        "layer": layer,
+        "state": state,
+        "source_version": version_text,
+        "update_available": not errors and version_text != loaded_version,
+        "error": "; ".join(errors) or None,
+    }
+
+
+def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) -> int:
+    """Ask each loaded layer's sources whether their files changed since the last load.
+
+    Every layer and state with a successful load is checked against the sources it would
+    load from now. A link is asked once, even when several layers or states share it.
+    Each answer is recorded in ``public.source_checks``. Web services and shares have no
+    file version, so a layer with no file source is not checked.
 
     Args:
         engine: Engine for the reference database.
@@ -1068,29 +1496,18 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     with Session(engine) as session:
         loaded = [(run.layer, run.state, run.source_version) for run in session.scalars(query)]
 
-    to_check: list[tuple[str, str, str | None, str]] = []
+    to_check: list[tuple[str, str, str | None, list[Source]]] = []
     for layer, state, loaded_version in loaded:
-        source = find_source(engine, layer, state)
-        if source is not None and source.access_type != "service":
-            to_check.append((layer, state, loaded_version, fill(source.download_url, state)))
+        sources = find_sources(engine, layer, state)
+        if any(source.access_type == "file" for source in sources):
+            to_check.append((layer, state, loaded_version, sources))
 
     versions: dict[str, tuple[str | None, str | None]] = {}
     checks: list[dict[str, Any]] = []
-    for checked, (layer, state, loaded_version, url) in enumerate(to_check):
+    for checked, (layer, state, loaded_version, sources) in enumerate(to_check):
         if progress is not None:
             progress(checked, len(to_check), layer, state)
-        if url not in versions:
-            versions[url] = current_version(url)
-        version, error = versions[url]
-        checks.append(
-            {
-                "layer": layer,
-                "state": state,
-                "source_version": version,
-                "update_available": version is not None and version != loaded_version,
-                "error": error,
-            }
-        )
+        checks.append(source_check(layer, state, loaded_version, sources, versions))
 
     if checks:
         with engine.begin() as connection:

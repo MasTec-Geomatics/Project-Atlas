@@ -37,7 +37,6 @@ def add_source(engine: Engine, layer: str, state: str | None = None) -> None:
                 download_url=f"https://example.com/{layer}/{state or '{state}'}.zip",
                 access_type="file",
                 format="GPKG",
-                field_mapping={"name": "NAME"},
             )
         )
 
@@ -47,12 +46,12 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[list[Load]]:
     """Record the loads the endpoint starts, instead of running them.
 
     Returns:
-        The loads of each started request.
+        The loads of each started request, every layer and state's loads together.
     """
     calls: list[list[Load]] = []
 
-    def record(_engine: Engine, loads: Sequence[Load]) -> None:
-        calls.append(list(loads))
+    def record(_engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
+        calls.append([load for loads in plans for load in loads])
 
     monkeypatch.setitem(vars(api), "run_loads", record)
     return calls
@@ -85,7 +84,7 @@ def test_load_pairs(api_engine: Engine, started: list[list[Load]]) -> None:
 
 
 def test_state_source_is_used(api_engine: Engine, started: list[list[Load]]) -> None:
-    """A state source is used for its state; other states use the federal source."""
+    """A state's sources are used for it; other states use the federal source."""
     add_source(api_engine, "hydro.wetlands")
     add_source(api_engine, "hydro.wetlands", "TX")
 
@@ -129,7 +128,7 @@ def test_problems_start_nothing(api_engine: Engine, started: list[list[Load]]) -
         URL,
         json=[
             {"layer": "hydro.wetlands", "state": "TX"},
-            {"layer": "not.a_layer", "state": "TX"},
+            {"layer": "Not a layer", "state": "TX"},
             {"layer": "boundaries.places", "state": "LA"},
         ],
     )
@@ -137,7 +136,7 @@ def test_problems_start_nothing(api_engine: Engine, started: list[list[Load]]) -
     assert response.status_code == 422
     assert response.json() == {
         "detail": [
-            "No layer named 'not.a_layer'",
+            "No layer named 'Not a layer'",
             "No enabled source for boundaries.places in LA",
         ]
     }
@@ -168,7 +167,7 @@ def test_failed_load_does_not_break_the_response(
     """A load that fails in the background still leaves the 202 response intact."""
     add_source(api_engine, "hydro.wetlands")
 
-    def failing_loads(_engine: Engine, _loads: Sequence[Load]) -> None:
+    def failing_loads(_engine: Engine, _plans: Sequence[Sequence[Load]]) -> None:
         raise LoadError("source is down")
 
     monkeypatch.setitem(vars(api), "run_loads", failing_loads)
@@ -213,31 +212,25 @@ def test_states_are_in_name_order() -> None:
     assert names == sorted(names)
 
 
-def test_layers() -> None:
-    """Every layer table comes back by name; tables that aren't layers don't."""
+def test_layers_come_from_the_sources(api_engine: Engine) -> None:
+    """Every layer with a source comes back once, by name, grouped by its schema."""
+    add_source(api_engine, "hydro.wetlands")
+    add_source(api_engine, "hydro.wetlands", "TX")
+    add_source(api_engine, "energy.pipelines", "TX")
+
     response = client.get(LAYERS_URL)
 
     assert response.status_code == 200
-    names = [layer["name"] for layer in response.json()]
-    assert "boundaries.states" in names
-    assert "hydro.wetlands" in names
-    assert "public.sources" not in names
-    assert "public.load_runs" not in names
-    assert names == sorted(names)
+    assert response.json() == [
+        {"name": "energy.pipelines", "title": "pipelines", "group": "energy"},
+        {"name": "hydro.wetlands", "title": "wetlands", "group": "hydro"},
+    ]
 
 
-def test_layers_have_readable_names() -> None:
-    """Each layer comes with a readable name and the readable name of its group."""
-    layers = client.get(LAYERS_URL).json()
-
-    assert {"name": "hydro.wetlands", "title": "Wetlands", "group": "Water"} in layers
-
-
-def test_every_layer_has_a_title_and_group() -> None:
-    """No layer is missing its readable name or group."""
-    layers = client.get(LAYERS_URL).json()
-
-    assert [layer["name"] for layer in layers if not layer["title"] or not layer["group"]] == []
+@pytest.mark.usefixtures("api_engine")
+def test_no_layers_without_sources() -> None:
+    """With no sources, there are no layers."""
+    assert client.get(LAYERS_URL).json() == []
 
 
 def test_last_load_of_each_layer_and_state(api_engine: Engine) -> None:

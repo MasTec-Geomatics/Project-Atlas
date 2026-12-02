@@ -5,7 +5,7 @@
 - ``/loads``: load a list of layer and state pairs, the admin page's **Load** button, and
   read the last load of each layer and state.
 - ``/sources``: list, add, and edit sources.
-- ``/sources/check``: open a link and match its fields to a layer, before saving. The
+- ``/sources/check``: open a link and list its layers and fields, before saving. The
   answer streams back as the link downloads and unzips, so the page can show how far
   along it is.
 - ``/sources/checks``: check every loaded layer's source for a newer file, the **Check for
@@ -36,11 +36,10 @@ from src.reference.load import (
     LoadError,
     check_link,
     check_sources,
-    layer_table,
-    plan_load,
+    is_layer_name,
+    plan_loads,
     run_loads,
 )
-from src.reference.models import metadata
 from src.reference.models.public import LoadRun, Source, SourceCheck
 from src.reference.state_codes import STATE_FIPS, STATE_NAMES
 
@@ -50,7 +49,7 @@ router = APIRouter(prefix="/reference", tags=["reference"])
 
 STATE_PATTERN = r"^[A-Z]{2}$"
 URL_PATTERN = r"^https?://"
-ACCESS_TYPE_PATTERN = r"^(file|service)$"
+ACCESS_TYPE_PATTERN = r"^(file|service|share)$"
 
 
 class LoadRequest(BaseModel):
@@ -81,9 +80,9 @@ class LayerRead(BaseModel):
     """A layer, with the names the admin page shows.
 
     Attributes:
-        name: Table name, such as ``hydro.wetlands``. The page sends this to load it.
-        title: Readable name, such as ``Wetlands``.
-        group: Readable name of the layer's schema, such as ``Water``.
+        name: Layer name, such as ``hydro.wetlands``. The page sends this to load it.
+        title: The layer's table, such as ``wetlands``.
+        group: The layer's schema, such as ``hydro``.
     """
 
     name: str
@@ -142,10 +141,10 @@ class SourceCreate(BaseModel):
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, or ``None`` for a federal source.
         download_url: Link, which may hold ``{state}`` and ``{fips}``.
-        access_type: ``file`` or ``service``.
+        access_type: ``file``, ``service``, or ``share``.
         format: GDAL format name, such as ``GPKG``.
         source_layer: Layer name inside the dataset, or ``None`` for its only layer.
-        field_mapping: Final column to provider field.
+        file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
         keep: Provider field to the values to keep, or ``None`` to keep every row.
         clip_to_state: Whether to cut the data at the state line.
         license: Source license.
@@ -159,7 +158,7 @@ class SourceCreate(BaseModel):
     access_type: str = Field(pattern=ACCESS_TYPE_PATTERN)
     format: str = Field(min_length=1)
     source_layer: str | None = None
-    field_mapping: dict[str, str] = Field(min_length=1)
+    file_name: str | None = None
     keep: dict[str, list[str]] | None = None
     clip_to_state: bool = False
     license: str | None = None
@@ -172,10 +171,10 @@ class SourceUpdate(BaseModel):
 
     Attributes:
         download_url: Link, which may hold ``{state}`` and ``{fips}``.
-        access_type: ``file`` or ``service``.
+        access_type: ``file``, ``service``, or ``share``.
         format: GDAL format name, such as ``GPKG``.
         source_layer: Layer name inside the dataset, or ``None`` for its only layer.
-        field_mapping: Final column to provider field.
+        file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
         keep: Provider field to the values to keep, or ``None`` to keep every row.
         clip_to_state: Whether to cut the data at the state line.
         license: Source license.
@@ -187,7 +186,7 @@ class SourceUpdate(BaseModel):
     access_type: str | None = Field(default=None, pattern=ACCESS_TYPE_PATTERN)
     format: str | None = Field(default=None, min_length=1)
     source_layer: str | None = None
-    field_mapping: dict[str, str] | None = Field(default=None, min_length=1)
+    file_name: str | None = None
     keep: dict[str, list[str]] | None = None
     clip_to_state: bool | None = None
     license: str | None = None
@@ -203,10 +202,10 @@ class SourceRead(BaseModel):
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, or ``None`` for a federal source.
         download_url: Link, which may hold ``{state}`` and ``{fips}``.
-        access_type: ``file`` or ``service``.
+        access_type: ``file``, ``service``, or ``share``.
         format: GDAL format name.
         source_layer: Layer name inside the dataset.
-        field_mapping: Final column to provider field.
+        file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
         keep: Provider field to the values to keep.
         clip_to_state: Whether the data is cut at the state line.
         license: Source license.
@@ -224,7 +223,7 @@ class SourceRead(BaseModel):
     access_type: str
     format: str
     source_layer: str | None
-    field_mapping: dict[str, str]
+    file_name: str | None
     keep: dict[str, list[str]] | None
     clip_to_state: bool
     license: str | None
@@ -240,13 +239,17 @@ class CheckRequest(BaseModel):
         layer: Layer name, such as ``boundaries.places``.
         state: Two-letter state code used to fill ``{state}`` and ``{fips}``.
         download_url: Link, which may hold ``{state}`` and ``{fips}``.
-        access_type: ``file`` or ``service``.
+        access_type: ``file``, ``service``, or ``share``.
+        format: GDAL format name, such as ``ESRIJSON``. Services need it to be read.
+        file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
     """
 
     layer: str
     state: str = Field(pattern=STATE_PATTERN)
     download_url: str = Field(pattern=URL_PATTERN)
     access_type: str = Field(default="file", pattern=ACCESS_TYPE_PATTERN)
+    format: str = ""
+    file_name: str | None = None
 
 
 class CheckedLayer(BaseModel):
@@ -262,20 +265,15 @@ class CheckedLayer(BaseModel):
 
 
 class CheckResult(BaseModel):
-    """What the link holds and how its fields match the layer's columns.
+    """What the link holds.
 
     Attributes:
         format: GDAL format name, such as ``GPKG``.
-        layers: Every layer in the link.
-        source_layer: The layer to load, or ``None`` when it can't be picked.
-        field_mapping: Column to matched field, or ``None`` when nothing matched. The
-            admin page shows a dropdown of the layer's fields for those.
+        layers: Every layer in the link, with its fields. A load keeps every field.
     """
 
     format: str
     layers: list[CheckedLayer]
-    source_layer: str | None
-    field_mapping: dict[str, str | None]
 
 
 class CheckEvent(BaseModel):
@@ -360,7 +358,7 @@ def get_reference_engine() -> Engine:
 ReferenceEngine = Annotated[Engine, Depends(get_reference_engine)]
 
 
-def run_background_loads(engine: Engine, loads: Sequence[Load]) -> None:
+def run_background_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
     """Run the requested loads in the background.
 
     Each load records its outcome in ``public.load_runs`` and logs any failure, so a
@@ -368,14 +366,14 @@ def run_background_loads(engine: Engine, loads: Sequence[Load]) -> None:
 
     Args:
         engine: Engine for the reference database.
-        loads: The loads to run, one per layer and state.
+        plans: The loads for each layer and state.
     """
     try:
-        run_loads(engine, loads)
+        run_loads(engine, plans)
     except LoadError, httpx.HTTPError, OSError, SQLAlchemyError:
         log.warning(
             "background_load_failed",
-            loads=[f"{load.layer}:{load.state}" for load in loads],
+            loads=[f"{loads[0].layer}:{loads[0].state}" for loads in plans],
         )
 
 
@@ -389,7 +387,7 @@ def check_layer_and_state(layer: str, state: str | None) -> None:
     Raises:
         HTTPException: 422 for an unknown layer or state code.
     """
-    if layer_table(layer) is None:
+    if not is_layer_name(layer):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"No layer named '{layer}'")
     if state is not None and state not in STATE_FIPS:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Unknown state code '{state}'")
@@ -407,21 +405,22 @@ def list_states() -> list[StateRead]:
 
 
 @router.get("/layers")
-def list_layers() -> list[LayerRead]:
-    """List every layer with its readable name and group.
+def list_layers(engine: ReferenceEngine) -> list[LayerRead]:
+    """List every layer that has a source, by name.
 
-    The readable names come from each model's ``info``.
+    Args:
+        engine: Engine for the reference database.
 
     Returns:
-        Every table with ``state`` and ``geom`` columns, in name order.
+        Each layer, with its table name as the title and its schema as the group.
     """
-    tables = [
-        table for name, table in sorted(metadata.tables.items()) if layer_table(name) is not None
-    ]
-    return [
-        LayerRead(name=table.fullname, title=table.info["title"], group=table.info["group"])
-        for table in tables
-    ]
+    with Session(engine) as session:
+        names = session.scalars(select(Source.layer).distinct().order_by(Source.layer)).all()
+    layers = []
+    for name in names:
+        schema, table_name = name.split(".")
+        layers.append(LayerRead(name=name, title=table_name, group=schema))
+    return layers
 
 
 @router.get("/loads")
@@ -471,18 +470,18 @@ def start_loads(
     """
     pairs = list(dict.fromkeys((item.layer, item.state) for item in body))
     problems: list[str] = []
-    loads: list[Load] = []
+    plans: list[list[Load]] = []
 
     for layer, state in pairs:
         try:
-            loads.append(plan_load(engine, layer, state))
+            plans.append(plan_loads(engine, layer, state))
         except LoadError as error:
             problems.append(str(error))
 
     if problems:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problems)
 
-    background_tasks.add_task(run_background_loads, engine, loads)
+    background_tasks.add_task(run_background_loads, engine, plans)
     return LoadsStarted(loads=[LoadRequest(layer=layer, state=state) for layer, state in pairs])
 
 
@@ -503,7 +502,7 @@ def list_sources(engine: ReferenceEngine) -> list[SourceRead]:
 
 @router.post("/sources", status_code=status.HTTP_201_CREATED)
 def create_source(body: SourceCreate, engine: ReferenceEngine) -> SourceRead:
-    """Add a source.
+    """Add a source. A layer can have several sources for one state, such as one per county.
 
     Args:
         body: The new source.
@@ -513,21 +512,11 @@ def create_source(body: SourceCreate, engine: ReferenceEngine) -> SourceRead:
         The saved source.
 
     Raises:
-        HTTPException: 422 for an unknown layer or state code; 409 when the layer already
-            has a source for that state, or already has a federal source.
+        HTTPException: 422 for an unknown layer or state code.
     """
     check_layer_and_state(body.layer, body.state)
 
     with Session(engine) as session, session.begin():
-        existing = session.scalar(
-            select(Source.id).where(
-                Source.layer == body.layer,
-                Source.state.is_(None) if body.state is None else Source.state == body.state,
-            )
-        )
-        if existing is not None:
-            covers = "a federal source" if body.state is None else f"a source for {body.state}"
-            raise HTTPException(status.HTTP_409_CONFLICT, f"{body.layer} already has {covers}")
         source = Source(**body.model_dump())
         session.add(source)
         session.flush()
@@ -567,8 +556,6 @@ def check_result(checked: CheckedLink) -> CheckResult:
     return CheckResult(
         format=checked.format,
         layers=[CheckedLayer(name=item.name, fields=item.fields) for item in checked.layers],
-        source_layer=checked.source_layer,
-        field_mapping=checked.field_mapping,
     )
 
 
@@ -605,18 +592,16 @@ def streamed(model: type[BaseModel]) -> dict[int | str, dict[str, Any]]:
 
 
 @router.post("/sources/check", response_class=StreamingResponse, responses=streamed(CheckEvent))
-def check_source(body: CheckRequest, engine: ReferenceEngine) -> StreamingResponse:
-    """Open a link and match its fields to the layer's columns, without saving anything.
+def check_source(body: CheckRequest) -> StreamingResponse:
+    """Open a link and list its layers and fields, without saving anything.
 
     A file link is downloaded into the kept downloads folder, where the load finds it, so
     the file is downloaded only once. The answer streams back one JSON line at a time: the
     download's progress, then the unzip's, then reading, then the result or why it
-    failed. Fields are matched to the layer's current source first, then by the same name
-    as the column, ignoring case.
+    failed.
 
     Args:
         body: The link to check.
-        engine: Engine for the reference database.
 
     Returns:
         The streamed answer, as JSON lines (``application/x-ndjson``).
@@ -637,11 +622,12 @@ def check_source(body: CheckRequest, engine: ReferenceEngine) -> StreamingRespon
 
         try:
             checked = check_link(
-                engine,
                 body.layer,
                 body.state,
                 body.download_url,
                 body.access_type,
+                body.format,
+                file_name=body.file_name,
                 progress=report,
             )
             send(CheckEvent(stage="done", result=check_result(checked)))

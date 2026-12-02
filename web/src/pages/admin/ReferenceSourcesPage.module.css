@@ -90,7 +90,7 @@
   background-color: var(--color-white);
 }
 
-/* The form's column-to-field table fills the panel. */
+/* The dataset's field names wrap inside the panel. */
 .fields {
-  width: 100%;
+  overflow-wrap: anywhere;
 }
