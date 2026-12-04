@@ -52,7 +52,7 @@ def start_api(log_dir: Path, **env: str) -> subprocess.CompletedProcess[str]:
     child_env = os.environ | {"LOG_DIR": str(log_dir), "LOG_LEVEL": ""} | env
     if "FORCE_COLOR" in env:
         child_env.pop("NO_COLOR", None)
-    return subprocess.run(  # noqa: S603  # runs this test's own fixed code with this Python
+    return subprocess.run(
         [sys.executable, "-c", CHILD_CODE],
         cwd=API_DIR,
         env=child_env,
