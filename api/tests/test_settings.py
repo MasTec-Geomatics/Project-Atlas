@@ -12,9 +12,10 @@ from pathlib import Path
 
 API_DIR = Path(__file__).resolve().parents[1]
 
-# Test passwords with characters that have to be escaped inside a URL.
-ATLAS_CREDENTIAL = "p@ss/w:rd%7"
-REFERENCE_CREDENTIAL = "r3f#er?ence"
+# Test passwords long enough for the settings' minimum, with characters that have to be
+# escaped inside a URL.
+ATLAS_CREDENTIAL = "atlas-p@ss/w:rd%7-test"
+REFERENCE_CREDENTIAL = "reference-r3f#er?ence-test"
 
 DATABASE_ENV = {
     "DATABASE_HOST": "db.example.com",
@@ -145,4 +146,4 @@ def test_empty_password_stops_startup(tmp_path: Path) -> None:
     result = read_settings(URL_PARTS_CODE, tmp_path, DATABASE_PASSWORD="")
 
     assert result.returncode != 0
-    assert "DATABASE_PASSWORD" in result.stderr
+    assert "database_password" in result.stderr

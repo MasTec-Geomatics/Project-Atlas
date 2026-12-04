@@ -12,33 +12,41 @@ permissions:
 # Settings the API reads at startup. The database is a throwaway service container,
 # so the password is not a secret.
 env:
-  DATABASE_URL:           postgresql+psycopg://atlas:ci-password@localhost:5432/atlas
-  REFERENCE_DATABASE_URL: postgresql+psycopg://atlas:ci-password@localhost:5432/reference
-  REFERENCE_WORK_DIR:     /tmp/atlas-reference
-  API_HOST:               127.0.0.1
-  API_PORT:               "8000"
-  APP_ENV:                development
-  LOG_LEVEL:              ""
-  LOG_DIR:                /tmp/atlas-logs
+  DATABASE_HOST: localhost
+  DATABASE_PORT: "5432"
+  DATABASE_USER: atlas
+  DATABASE_PASSWORD: ci-password-not-a-secret
+  DATABASE_NAME: atlas
+  REFERENCE_DATABASE_HOST: localhost
+  REFERENCE_DATABASE_PORT: "5432"
+  REFERENCE_DATABASE_USER: atlas
+  REFERENCE_DATABASE_PASSWORD: ci-password-not-a-secret
+  REFERENCE_DATABASE_NAME: reference
+  REFERENCE_WORK_DIR: /tmp/atlas-reference
+  API_HOST: 127.0.0.1
+  API_PORT: "8000"
+  APP_ENV: development
+  LOG_LEVEL: ""
+  LOG_DIR: /tmp/atlas-logs
 
 jobs:
   api:
-    name:    API
+    name: API
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image:   docker.io/postgis/postgis:18-3.6
+        image: docker.io/postgis/postgis:18-3.6
         env:
-          POSTGRES_USER:     atlas
-          POSTGRES_PASSWORD: ci-password
-          POSTGRES_DB:       atlas
+          POSTGRES_USER: atlas
+          POSTGRES_PASSWORD: ci-password-not-a-secret
+          POSTGRES_DB: atlas
         ports:
           - 5432:5432
         options: >-
-                 --health-cmd "pg_isready -U atlas"
-                 --health-interval 5s
-                 --health-timeout 5s
-                 --health-retries 10
+          --health-cmd "pg_isready -U atlas"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: api
@@ -46,37 +54,37 @@ jobs:
       - uses: actions/checkout@v7.0.1
 
       - name: Install GDAL
-        run:  |
-              sudo apt-get update
-              sudo apt-get install --yes gdal-bin
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gdal-bin
 
       - name: Create the reference roles and database
         env:
-          PGPASSWORD: ci-password
-        run:  psql --host localhost --username atlas --dbname postgres --set ON_ERROR_STOP=1 --file ../deploy/local/reference-setup.sql
+          PGPASSWORD: ci-password-not-a-secret
+        run: psql --host localhost --username atlas --dbname postgres --set ON_ERROR_STOP=1 --file ../deploy/local/reference-setup.sql
 
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           working-directory: api
-          enable-cache:      true
+          enable-cache: true
 
       - name: Install dependencies
-        run:  uv sync --locked
+        run: uv sync --locked
 
       - name: Ruff check
-        run:  uv run ruff check .
+        run: uv run ruff check .
 
       - name: Ruff format
-        run:  uv run ruff format --check .
+        run: uv run ruff format --check .
 
       - name: mypy
-        run:  uv run mypy
+        run: uv run mypy
 
       - name: pytest
-        run:  uv run pytest
+        run: uv run pytest
 
   web:
-    name:    Web
+    name: Web
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -87,24 +95,24 @@ jobs:
       - uses: voidzero-dev/setup-vp@v1.22.0
         with:
           working-directory: web
-          version-file:      package.json
-          node-version:      "26"
-          cache:             true
+          version-file: package.json
+          node-version: "26"
+          cache: true
 
       - name: Lint
-        run:  vp lint
+        run: vp lint
 
       - name: Format
-        run:  vp fmt --check
+        run: vp fmt --check
 
       - name: Test
-        run:  vp test
+        run: vp test
 
       - name: Build
-        run:  vp run build
+        run: vp run build
 
   generated:
-    name:    Generated files
+    name: Generated files
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -112,37 +120,37 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           working-directory: api
-          enable-cache:      true
+          enable-cache: true
 
-      - name:              Install API dependencies
+      - name: Install API dependencies
         working-directory: api
-        run:               uv sync --locked
+        run: uv sync --locked
 
-      - name:              Start the API
+      - name: Start the API
         working-directory: api
-        run:               nohup uv run fastapi run --host 127.0.0.1 --port 8000 > "$RUNNER_TEMP/api.log" 2>&1 &
+        run: nohup uv run fastapi run --host 127.0.0.1 --port 8000 > "$RUNNER_TEMP/api.log" 2>&1 &
 
       - uses: voidzero-dev/setup-vp@v1.22.0
         with:
           working-directory: web
-          version-file:      package.json
-          node-version:      "26"
-          cache:             true
+          version-file: package.json
+          node-version: "26"
+          cache: true
 
       - name: Wait for the API
-        run:  curl --silent --fail --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8000/api/health
+        run: curl --silent --fail --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8000/api/health
 
-      - name:              Regenerate the API client
+      - name: Regenerate the API client
         working-directory: web
-        run:               vp run api:generate
+        run: vp run api:generate
 
-      - name:              Regenerate the route tree
+      - name: Regenerate the route tree
         working-directory: web
-        run:               vp build
+        run: vp build
 
       - name: Check the generated files are committed
-        run:  git diff --exit-code -- web/src/api/generated.ts web/src/routeTree.gen.ts
+        run: git diff --exit-code -- web/src/api/generated.ts web/src/routeTree.gen.ts
 
       - name: Show the API log
-        if:   failure()
-        run:  cat "$RUNNER_TEMP/api.log"
+        if: failure()
+        run: cat "$RUNNER_TEMP/api.log"

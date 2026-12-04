@@ -28,7 +28,7 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = metadata
-database_url = str(settings.reference_database_url)
+database_url = settings.reference_database_url
 
 
 def include_object(
@@ -80,8 +80,8 @@ def run_migrations_online() -> None:
     """Run the migrations against the reference database.
 
     Uses the connection in ``config.attributes["connection"]`` when one is given, so the
-    tests can migrate the reference test database. Otherwise connects to
-    ``REFERENCE_DATABASE_URL``.
+    tests can migrate the reference test database. Otherwise connects to the reference
+    database in the settings.
     """
     connection = config.attributes.get("connection")
     if connection is None:

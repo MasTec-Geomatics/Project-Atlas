@@ -133,7 +133,7 @@ def test_unknown_app_env_stops_startup(tmp_path: Path) -> None:
     result = start_api(tmp_path, APP_ENV="staging")
 
     assert result.returncode != 0
-    assert "APP_ENV" in result.stderr
+    assert "app_env" in result.stderr
 
 
 def test_development_logs_debug_to_stderr(tmp_path: Path) -> None:

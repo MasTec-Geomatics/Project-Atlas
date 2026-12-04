@@ -16,7 +16,7 @@ NAMING_CONVENTION = {
 }
 
 # atlas database
-engine = create_engine(str(settings.database_url), pool_pre_ping=True)
+engine = create_engine(settings.database_url, pool_pre_ping=True)
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
@@ -32,7 +32,7 @@ def get_session() -> Iterator[Session]:
 
 
 # reference database (ADR 0017)
-reference_engine = create_engine(str(settings.reference_database_url), pool_pre_ping=True)
+reference_engine = create_engine(settings.reference_database_url, pool_pre_ping=True)
 
 ReferenceSessionLocal = sessionmaker(bind=reference_engine, autoflush=False, expire_on_commit=False)
 
