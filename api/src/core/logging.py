@@ -1,18 +1,19 @@
 import atexit
 import copy
+import importlib.util
 import io
 import logging
 import logging.config
 import logging.handlers
 import os
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
 import structlog
 import structlog.tracebacks
-from structlog.typing import EventDict, Processor, WrappedLogger
+from structlog.typing import EventDict, ExceptionRenderer, Processor, WrappedLogger
 
 from src.core.config import AppEnv, LogLevel
 
@@ -51,6 +52,11 @@ class StructlogQueueHandler(logging.handlers.QueueHandler):
     The standard ``QueueHandler.prepare`` formats each record and replaces its message with
     the result. Records from structlog carry the event as a dict that the handlers behind
     the queue format, so this keeps the record as it is and leaves formatting to them.
+
+    Standard-library records (Uvicorn, SQLAlchemy, httpx) are formatted on the queue's
+    background thread, which can't see the values bound with ``structlog.contextvars`` on
+    the thread that logged them. Those values are copied onto the record here, while still
+    on that thread, and ``ExtraAdder`` adds them to the event.
     """
 
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
@@ -60,9 +66,15 @@ class StructlogQueueHandler(logging.handlers.QueueHandler):
             record: The record being logged.
 
         Returns:
-            A shallow copy of the record, so later changes to it don't reach the queue.
+            A shallow copy of the record, so later changes to it don't reach the queue. A
+            standard-library record also carries the bound contextvars, except any whose
+            name the record already uses.
         """
-        return copy.copy(record)
+        record = copy.copy(record)
+        if not isinstance(record.msg, dict):
+            for key, value in structlog.contextvars.get_contextvars().items():
+                record.__dict__.setdefault(key, value)
+        return record
 
 
 def use_colors(stream: TextIO) -> bool:
@@ -97,6 +109,51 @@ def stderr_timestamp(iso_timestamp: str) -> str:
     """
     moment = datetime.fromisoformat(iso_timestamp)
     return moment.strftime("%Y-%m-%d %H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
+def stamp_record_time(
+    _logger: WrappedLogger, _method_name: str, event_dict: EventDict
+) -> EventDict:
+    """Stamp a standard-library record with the time it was logged.
+
+    These records are formatted on the queue's background thread, so the current time
+    there is when the record is written, which can be later. ``LogRecord.created`` is when
+    the record was logged. The format matches ``TimeStamper(fmt="iso", utc=True)``.
+
+    Args:
+        _logger: The wrapped logger, unused.
+        _method_name: The logging method's name, unused.
+        event_dict: The event being formatted, with its record under ``_record``.
+
+    Returns:
+        The event, with ``timestamp`` set from the record.
+    """
+    record = event_dict.get("_record")
+    if isinstance(record, logging.LogRecord):
+        moment = datetime.fromtimestamp(record.created, tz=UTC)
+        event_dict["timestamp"] = moment.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return event_dict
+
+
+def traceback_formatter(colors: bool) -> ExceptionRenderer:
+    """Pick the traceback formatter for stderr, never showing local variable values.
+
+    Rich's formatter shows local variables by default, and those can hold passwords or
+    other secrets, so they're turned off. Without Rich, the plain formatter is used, which
+    doesn't show them.
+
+    Args:
+        colors: Whether the traceback gets color codes.
+
+    Returns:
+        A function that writes a traceback to a stream.
+    """
+    if importlib.util.find_spec("rich") is None:
+        return structlog.dev.plain_traceback
+    return structlog.dev.RichTracebackFormatter(
+        color_system="truecolor" if colors else None,
+        show_locals=False,
+    )
 
 
 def capture_exc_info(_logger: WrappedLogger, _method_name: str, event_dict: EventDict) -> EventDict:
@@ -138,10 +195,7 @@ class LoguruStyleRenderer:
             colors: Whether to add color codes.
         """
         self.colors = colors
-        if colors:
-            self._format_exception = structlog.dev.default_exception_formatter
-        else:
-            self._format_exception = structlog.dev.default_monochrome_exception_formatter
+        self._format_exception = traceback_formatter(colors)
 
     def paint(self, color: str, text: str) -> str:
         """Wrap text in a color code when colors are on.
@@ -189,9 +243,10 @@ class LoguruStyleRenderer:
             line += f" {self.paint(DIM, extras)}"
 
         exc_info = event_dict.get("exc_info")
-        if isinstance(exc_info, tuple) and exc_info[0] is not None:
+        if isinstance(exc_info, tuple) and isinstance(exc_info[1], BaseException):
+            error = exc_info[1]
             traceback = io.StringIO()
-            self._format_exception(traceback, exc_info)
+            self._format_exception(traceback, (type(error), error, error.__traceback__))
             line += "\n" + traceback.getvalue().rstrip()
         return line
 
@@ -214,19 +269,31 @@ def configure_logging(app_env: AppEnv, root_level: LogLevel, log_dir: Path) -> N
     """
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    shared_processors: list[Processor] = [
+    add_call_site = structlog.processors.CallsiteParameterAdder(
+        [
+            structlog.processors.CallsiteParameter.FUNC_NAME,
+            structlog.processors.CallsiteParameter.LINENO,
+        ]
+    )
+
+    # structlog events: these run on the thread that logged, before the queue.
+    structlog_processors: list[Processor] = [
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
         structlog.stdlib.add_logger_name,
-        structlog.stdlib.ExtraAdder(),
         structlog.processors.TimeStamper(fmt="iso", utc=True),
-        structlog.processors.CallsiteParameterAdder(
-            [
-                structlog.processors.CallsiteParameter.FUNC_NAME,
-                structlog.processors.CallsiteParameter.LINENO,
-            ]
-        ),
+        add_call_site,
         capture_exc_info,
+    ]
+
+    # Standard-library records: these run on the queue's background thread, so the time
+    # and the bound contextvars come from the record instead of from that thread.
+    library_processors: list[Processor] = [
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.ExtraAdder(),
+        stamp_record_time,
+        add_call_site,
     ]
 
     logging.config.dictConfig(
@@ -236,7 +303,7 @@ def configure_logging(app_env: AppEnv, root_level: LogLevel, log_dir: Path) -> N
             "formatters": {
                 "stderr": {
                     "()": structlog.stdlib.ProcessorFormatter,
-                    "foreign_pre_chain": shared_processors,
+                    "foreign_pre_chain": library_processors,
                     "processors": [
                         structlog.stdlib.ProcessorFormatter.remove_processors_meta,
                         LoguruStyleRenderer(colors=use_colors(sys.stderr)),
@@ -244,7 +311,7 @@ def configure_logging(app_env: AppEnv, root_level: LogLevel, log_dir: Path) -> N
                 },
                 "json": {
                     "()": structlog.stdlib.ProcessorFormatter,
-                    "foreign_pre_chain": shared_processors,
+                    "foreign_pre_chain": library_processors,
                     "processors": [
                         structlog.stdlib.ProcessorFormatter.remove_processors_meta,
                         # Tracebacks as structured data, without local variable values,
@@ -298,7 +365,7 @@ def configure_logging(app_env: AppEnv, root_level: LogLevel, log_dir: Path) -> N
     structlog.stdlib.recreate_defaults(log_level=None)
     structlog.configure(
         processors=[
-            *shared_processors,
+            *structlog_processors,
             structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
         ],
         cache_logger_on_first_use=True,
