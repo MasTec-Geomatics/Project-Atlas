@@ -9,7 +9,7 @@ classifiers = [
 ]
 dependencies = [
     "alembic>=1.20.1",
-    "fastapi[standard]>=0.165",
+    "fastapi[standard]>=0.165.1",
     "fastapi-swagger-ui-theme>=0.1",
     "geoalchemy2>=0.21",
     "httpx>=0.28.1",
@@ -48,7 +48,10 @@ lint.select = [
     "UP", # modern syntax for 3.14
     "W",
 ]
-lint.per-file-ignores."tests/**" = ["S101"]  # assert is how pytest works
+lint.per-file-ignores."tests/**" = [
+    "S101", # assert is how pytest works
+    "S603",
+]
 
 [tool.mypy]
 files = ["main.py", "src", "tests"]

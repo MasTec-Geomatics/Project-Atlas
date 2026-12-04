@@ -17,8 +17,9 @@ env:
   REFERENCE_WORK_DIR:     /tmp/atlas-reference
   API_HOST:               127.0.0.1
   API_PORT:               "8000"
-  LOG_LEVEL:              INFO
-  LOG_JSON:               "false"
+  APP_ENV:                development
+  LOG_LEVEL:              ""
+  LOG_DIR:                /tmp/atlas-logs
 
 jobs:
   api:
@@ -54,7 +55,7 @@ jobs:
           PGPASSWORD: ci-password
         run:  psql --host localhost --username atlas --dbname postgres --set ON_ERROR_STOP=1 --file ../deploy/local/reference-setup.sql
 
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           working-directory: api
           enable-cache:      true
@@ -108,7 +109,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           working-directory: api
           enable-cache:      true

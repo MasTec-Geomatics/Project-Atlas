@@ -14,7 +14,7 @@ from src.reference.api import get_reference_engine
 from src.reference.api import router as reference_router
 from src.reference.load import fail_interrupted_runs
 
-configure_logging(settings.log_level, settings.log_json)
+configure_logging(settings.app_env, settings.root_log_level, settings.log_dir)
 
 log = structlog.get_logger(__name__)
 
