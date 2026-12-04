@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,9 +35,47 @@ def main():
 main()
 """
 
+# Raises inside a function whose local variable holds a secret, then logs the exception.
+LOCAL_VALUE = "local-value-7f3a9c"
+SECRET_CODE = f"""
+import structlog
 
-def start_api(log_dir: Path, **env: str) -> subprocess.CompletedProcess[str]:
-    """Start the API in a new Python process with these environment values and log once per level.
+import src.app
+
+def connect():
+    password = "{LOCAL_VALUE}"
+    raise ConnectionError("database unreachable")
+
+try:
+    connect()
+except ConnectionError:
+    structlog.get_logger("tests.child").exception("connect_failed")
+"""
+
+# Slows the file handler down, then logs a standard-library record while a value is bound
+# with structlog.contextvars. Prints the time just before logging so the test can compare.
+LIBRARY_CODE = """
+import logging
+import time
+
+import structlog
+
+import src.app
+
+file_handler = logging.getHandlerByName("file_json")
+write = file_handler.emit
+file_handler.emit = lambda record: (time.sleep(1), write(record))
+
+structlog.contextvars.bind_contextvars(request_id="req-123")
+print(time.time(), flush=True)
+logging.getLogger("tests.library").warning("library_event")
+"""
+
+
+def start_api(
+    log_dir: Path, code: str = CHILD_CODE, **env: str
+) -> subprocess.CompletedProcess[str]:
+    """Start the API in a new Python process with these environment values and run the code.
 
     ``LOG_LEVEL`` is set to an empty string unless the test gives it, so a value from
     ``.env`` or CI can't override the level that ``APP_ENV`` picks. ``NO_COLOR`` is removed
@@ -44,16 +83,17 @@ def start_api(log_dir: Path, **env: str) -> subprocess.CompletedProcess[str]:
 
     Args:
         log_dir: Folder for the JSON log file.
+        code: The Python code to run after the API's logging is set up.
         **env: Environment values to set for this run, such as ``APP_ENV``.
 
     Returns:
-        The finished process, with its stderr captured as text.
+        The finished process, with its stdout and stderr captured as text.
     """
     child_env = os.environ | {"LOG_DIR": str(log_dir), "LOG_LEVEL": ""} | env
     if "FORCE_COLOR" in env:
         child_env.pop("NO_COLOR", None)
     return subprocess.run(
-        [sys.executable, "-c", CHILD_CODE],
+        [sys.executable, "-c", code],
         cwd=API_DIR,
         env=child_env,
         capture_output=True,
@@ -181,3 +221,43 @@ def test_stderr_is_color_coded(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     line = next(line for line in result.stderr.splitlines() if "warning_event" in line)
     assert ANSI_ESCAPE.search(line), line
+
+
+def test_stderr_traceback_hides_local_values(tmp_path: Path) -> None:
+    """A traceback on stderr doesn't show the values of local variables, colored or not."""
+    for colors in ({"FORCE_COLOR": "1"}, {"NO_COLOR": "1"}):
+        result = start_api(tmp_path, SECRET_CODE, APP_ENV="production", **colors)
+
+        assert result.returncode == 0, result.stderr
+        assert "connect_failed" in result.stderr
+        assert "ConnectionError" in result.stderr
+        assert LOCAL_VALUE not in result.stderr
+
+
+def test_file_traceback_hides_local_values(tmp_path: Path) -> None:
+    """A traceback in the JSON log file doesn't hold the values of local variables."""
+    result = start_api(tmp_path, SECRET_CODE, APP_ENV="production")
+
+    assert result.returncode == 0, result.stderr
+    assert "connect_failed" in file_events(tmp_path)
+    assert LOCAL_VALUE not in (tmp_path / LOG_FILE_NAME).read_text()
+
+
+def test_library_record_keeps_the_time_it_was_logged(tmp_path: Path) -> None:
+    """A standard-library record's timestamp is when it was logged, not when it was written."""
+    result = start_api(tmp_path, LIBRARY_CODE, APP_ENV="development")
+
+    assert result.returncode == 0, result.stderr
+    logged_at = float(result.stdout.split()[0])
+    record = next(r for r in file_records(tmp_path) if r["event"] == "library_event")
+    written_at = datetime.fromisoformat(record["timestamp"]).timestamp()
+    assert abs(written_at - logged_at) < 0.5
+
+
+def test_library_record_carries_bound_contextvars(tmp_path: Path) -> None:
+    """A standard-library record carries values bound with ``structlog.contextvars``."""
+    result = start_api(tmp_path, LIBRARY_CODE, APP_ENV="development")
+
+    assert result.returncode == 0, result.stderr
+    record = next(r for r in file_records(tmp_path) if r["event"] == "library_event")
+    assert record["request_id"] == "req-123"
