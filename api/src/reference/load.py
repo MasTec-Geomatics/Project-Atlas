@@ -54,6 +54,8 @@ import structlog
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from geoalchemy2 import Geometry
+from psycopg.conninfo import make_conninfo
+from pydantic import SecretStr
 from sqlalchemy import (
     BigInteger,
     Column,
@@ -699,7 +701,7 @@ def find_dataset(
     Args:
         downloaded: The kept download.
         work_dir: Temporary folder to unzip or link into.
-        suffixes: Dataset suffixes to look for in a zip, in order, such as ``[".gpkg"]``.
+        suffixes: Dataset suffixes to look for in a zip, in order, such as ``.shp``.
         url: The download link.
         on_progress: Called as the zip is unzipped, with the bytes unzipped and the total.
 
@@ -797,8 +799,12 @@ def stage(
         LoadError: ``ogr2ogr`` is missing or failed.
     """
     url = engine.url
-    connection = (
-        f"PG:host={url.host} port={url.port or 5432} dbname={url.database} user={url.username}"
+    database_password = url.password
+    # make_conninfo quotes any value with spaces, such as a certificate path, the way libpq
+    # reads it. The password stays out of it and goes in PGPASSWORD instead.
+    tls = {name: value for name, value in url.query.items() if isinstance(value, str)}
+    connection = "PG:" + make_conninfo(
+        host=url.host, port=url.port or 5432, dbname=url.database, user=url.username, **tls
     )
     source_layer = [] if load.source_layer is None else [load.source_layer]
     inside = [] if extent is None else ["-spat", *map(str, extent), "-spat_srs", "EPSG:4326"]
@@ -831,7 +837,7 @@ def stage(
             *osm,
             *inside,
         ],
-        password=url.password,
+        password=None if database_password is None else SecretStr(database_password),
         on_progress=on_progress,
     )
 
@@ -875,7 +881,7 @@ def run_gdal(
     tool: str,
     arguments: list[str],
     *,
-    password: str | None = None,
+    password: SecretStr | None = None,
     on_progress: Counted | None = None,
 ) -> str:
     """Run a GDAL command-line tool and return what it printed.
@@ -886,7 +892,8 @@ def run_gdal(
         tool: ``ogr2ogr`` or ``ogrinfo``.
         arguments: Everything after the tool name on the command line.
         password: PostgreSQL password, passed in the environment so it never shows in
-            the process list.
+            the process list. It stays a ``SecretStr`` until that line, so it prints as
+            ``**********`` anywhere else.
         on_progress: Called with the percent done, read from the tool's own ``-progress``
             output (``0...10...20``) as it prints it.
 
@@ -902,7 +909,7 @@ def run_gdal(
 
     environment = {
         **os.environ,
-        "PGPASSWORD": password or "",
+        "PGPASSWORD": password.get_secret_value() if password else "",
         "GDAL_HTTP_MAX_RETRY": HTTP_RETRIES,
         "GDAL_HTTP_RETRY_DELAY": HTTP_RETRY_DELAY,
     }
@@ -1153,7 +1160,8 @@ def swap(engine: Engine, layer: str, state: str, staged: Sequence[tuple[Load, st
         ]
         if any(load.clip_to_state for load, _ in staged) and not has_outline(connection, state):
             raise LoadError(
-                f"{layer} is cut at the state line. Load boundaries.states for {state} first."
+                f"{layer} is cut at the state line. "
+                f"Load {STATES.schema}.{STATES.name} for {state} first."
             )
         table = add_columns(connection, layer_table(connection, layer), staged_tables)
 

@@ -11,7 +11,7 @@ config = context.config
 
 config.set_main_option(
     "sqlalchemy.url",
-    settings.database_url.encoded_string().replace("%", "%%"),
+    settings.database_url.render_as_string(hide_password=False).replace("%", "%%"),
 )
 
 # Interpret the config file for Python logging.

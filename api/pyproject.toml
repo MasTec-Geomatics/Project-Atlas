@@ -15,10 +15,10 @@ dependencies = [
     "httpx>=0.28.1",
     "psycopg>=3.3.9",
     "pydantic>=2.14.4",
-    "python-dotenv>=1.2.4",
     "sqlalchemy>=2.1.9",
     "structlog>=26.1",
     "uvicorn>=0.55.0",
+    "pydantic-settings>=2.16.4",
 ]
 
 [dependency-groups]

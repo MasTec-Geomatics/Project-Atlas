@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import (
     Engine,
     Executable,
@@ -821,7 +822,7 @@ def test_clipped_load_stages_only_the_state_area(
         tool: str,
         arguments: list[str],
         *,
-        password: str | None = None,
+        password: SecretStr | None = None,
         on_progress: load.Counted | None = None,
     ) -> str:
         commands.append(arguments)
@@ -861,7 +862,7 @@ def test_restart_fails_interrupted_loads(clean_engine: Engine) -> None:
 
 
 def test_check_link_reports_its_progress(server: tuple[Path, str]) -> None:
-    """Checking a link reports the download, then the unzip, then reading the fields."""
+    """Checking a link reports downloading, then unzipping, then reading the fields."""
     folder, base_url = server
     write_zip(folder, "tl_2026_us_state", STATES)
     archive = folder / "tl_2026_us_state.zip"
