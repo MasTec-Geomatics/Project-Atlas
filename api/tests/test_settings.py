@@ -52,6 +52,18 @@ print(json.dumps({
 }))
 """
 
+# Prints the TLS options each database URL carries, as JSON.
+URL_QUERY_CODE = """
+import json
+
+from src.core.config import settings
+
+print(json.dumps({
+    "atlas": dict(settings.database_url.query),
+    "reference": dict(settings.reference_database_url.query),
+}))
+"""
+
 # Prints the settings object and the built URLs, and logs the settings object.
 PRINT_SETTINGS_CODE = """
 import structlog
@@ -147,3 +159,50 @@ def test_empty_password_stops_startup(tmp_path: Path) -> None:
 
     assert result.returncode != 0
     assert "database_password" in result.stderr
+
+
+def test_short_password_never_appears_in_the_error(tmp_path: Path) -> None:
+    """A password shorter than the minimum stops startup without printing the password."""
+    for setting in ("DATABASE_PASSWORD", "REFERENCE_DATABASE_PASSWORD"):
+        short = "short-pw-7f3a"
+        result = read_settings(URL_PARTS_CODE, tmp_path, **{setting: short})
+
+        assert result.returncode != 0
+        assert setting.lower() in result.stderr
+        assert short not in result.stderr
+
+
+def test_database_urls_default_to_prefer_tls(tmp_path: Path) -> None:
+    """With no TLS settings, each database URL asks for TLS when the server offers it."""
+    result = read_settings(URL_QUERY_CODE, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "atlas": {"sslmode": "prefer"},
+        "reference": {"sslmode": "prefer"},
+    }
+
+
+def test_database_urls_carry_tls_settings(tmp_path: Path) -> None:
+    """Each database's TLS mode and root certificate go into its URL."""
+    result = read_settings(
+        URL_QUERY_CODE,
+        tmp_path,
+        DATABASE_SSLMODE="verify-full",
+        DATABASE_SSLROOTCERT="/etc/atlas/atlas-ca.crt",
+        REFERENCE_DATABASE_SSLMODE="require",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "atlas": {"sslmode": "verify-full", "sslrootcert": "/etc/atlas/atlas-ca.crt"},
+        "reference": {"sslmode": "require"},
+    }
+
+
+def test_unknown_tls_mode_stops_startup(tmp_path: Path) -> None:
+    """A TLS mode PostgreSQL doesn't have stops the API from starting."""
+    result = read_settings(URL_QUERY_CODE, tmp_path, DATABASE_SSLMODE="always")
+
+    assert result.returncode != 0
+    assert "database_sslmode" in result.stderr
