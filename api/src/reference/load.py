@@ -799,8 +799,9 @@ def stage(
     """
     url = engine.url
     database_password = url.password
+    tls = "".join(f" {name}={value}" for name, value in url.query.items() if isinstance(value, str))
     connection = (
-        f"PG:host={url.host} port={url.port or 5432} dbname={url.database} user={url.username}"
+        f"PG:host={url.host} port={url.port or 5432} dbname={url.database} user={url.username}{tls}"
     )
     source_layer = [] if load.source_layer is None else [load.source_layer]
     inside = [] if extent is None else ["-spat", *map(str, extent), "-spat_srs", "EPSG:4326"]

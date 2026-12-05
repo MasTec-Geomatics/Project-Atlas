@@ -200,6 +200,19 @@ def test_database_urls_carry_tls_settings(tmp_path: Path) -> None:
     }
 
 
+def test_empty_root_certificate_means_none(tmp_path: Path) -> None:
+    """An empty root certificate setting leaves ``sslrootcert`` out of the URL."""
+    result = read_settings(
+        URL_QUERY_CODE, tmp_path, DATABASE_SSLROOTCERT="", REFERENCE_DATABASE_SSLROOTCERT=""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "atlas": {"sslmode": "prefer"},
+        "reference": {"sslmode": "prefer"},
+    }
+
+
 def test_unknown_tls_mode_stops_startup(tmp_path: Path) -> None:
     """A TLS mode PostgreSQL doesn't have stops the API from starting."""
     result = read_settings(URL_QUERY_CODE, tmp_path, DATABASE_SSLMODE="always")
