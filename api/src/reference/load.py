@@ -54,6 +54,7 @@ import structlog
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from geoalchemy2 import Geometry
+from psycopg.conninfo import make_conninfo
 from pydantic import SecretStr
 from sqlalchemy import (
     BigInteger,
@@ -799,9 +800,11 @@ def stage(
     """
     url = engine.url
     database_password = url.password
-    tls = "".join(f" {name}={value}" for name, value in url.query.items() if isinstance(value, str))
-    connection = (
-        f"PG:host={url.host} port={url.port or 5432} dbname={url.database} user={url.username}{tls}"
+    # make_conninfo quotes any value with spaces, such as a certificate path, the way libpq
+    # reads it. The password stays out of it and goes in PGPASSWORD instead.
+    tls = {name: value for name, value in url.query.items() if isinstance(value, str)}
+    connection = "PG:" + make_conninfo(
+        host=url.host, port=url.port or 5432, dbname=url.database, user=url.username, **tls
     )
     source_layer = [] if load.source_layer is None else [load.source_layer]
     inside = [] if extent is None else ["-spat", *map(str, extent), "-spat_srs", "EPSG:4326"]

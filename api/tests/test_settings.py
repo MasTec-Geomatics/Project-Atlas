@@ -28,6 +28,11 @@ DATABASE_ENV = {
     "REFERENCE_DATABASE_USER": "reference_app",
     "REFERENCE_DATABASE_PASSWORD": REFERENCE_CREDENTIAL,
     "REFERENCE_DATABASE_NAME": "reference",
+    # Fixed here so TLS settings in the shell or .env can't change what the tests see.
+    "DATABASE_SSLMODE": "prefer",
+    "DATABASE_SSLROOTCERT": "",
+    "REFERENCE_DATABASE_SSLMODE": "prefer",
+    "REFERENCE_DATABASE_SSLROOTCERT": "",
 }
 
 # Prints the parts of both database URLs the settings build, as JSON.
