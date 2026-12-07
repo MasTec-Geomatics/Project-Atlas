@@ -1,0 +1,29 @@
+# ---- Build: install packages and build the app into dist/ ----
+FROM docker.io/oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS build
+
+# vp and tsc are started with Node (your CI builds with Node 26),
+# so Node's program is copied in from Node's official image
+COPY --from=docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 /usr/local/bin/node /usr/local/bin/node
+
+WORKDIR /app
+
+# Packages first, so code changes don't reinstall them
+COPY web/package.json web/bun.lock ./
+RUN bun install --frozen-lockfile
+
+# Then the app code, and build it
+COPY web/ ./
+RUN bun run build
+
+# ---- Run: only the built app and the server ----
+FROM docker.io/oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18
+
+WORKDIR /app
+
+COPY --from=build /app/dist ./dist
+COPY web/server.ts ./
+
+# Bun's image includes a regular user named bun; don't run as root
+USER bun
+
+CMD ["bun", "server.ts"]

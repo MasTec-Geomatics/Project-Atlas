@@ -1,0 +1,18 @@
+# Version control
+.git
+.jj
+
+# Local environment and secrets
+.env
+.env.*
+
+# Python
+**/.venv
+**/__pycache__
+**/.mypy_cache
+**/.ruff_cache
+**/.pytest_cache
+
+# Web
+**/node_modules
+**/dist

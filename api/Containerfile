@@ -1,0 +1,38 @@
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+# uv, copied from uv's official image
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /bin/
+
+# GDAL command-line tools (ogr2ogr) for the loader; ca-certificates for HTTPS downloads
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends gdal-bin ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Regular user the API runs as, so it doesn't run as root
+RUN useradd --create-home --uid 10001 atlas
+
+# Compile .pyc files at build time, copy (not link) from uv's cache,
+# skip dev dependencies, and keep uv's Python outside /root
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_NO_DEV=1 \
+    UV_PYTHON_INSTALL_DIR=/opt/python
+
+WORKDIR /app
+
+# Dependencies first, so code changes don't reinstall them.
+# uv installs Python 3.15 from .python-version here.
+COPY api/pyproject.toml api/uv.lock api/.python-version ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-install-project
+
+# Then the app code
+COPY api/ ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked
+
+# Everything above is installed as root; the API itself runs as atlas
+USER atlas
+
+# main.py starts Uvicorn with API_HOST and API_PORT from the settings
+CMD ["/app/.venv/bin/python", "main.py"]
