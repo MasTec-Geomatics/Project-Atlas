@@ -24,10 +24,11 @@ db-reference:
     podman exec -i postgres-postgis psql -U atlas -d postgres < deploy/local/reference-setup.sql
 
 # Set up the reference database on the DigitalOcean cluster as doadmin, using the local pod's psql (safe to rerun)
+# The password goes into psql's environment by name only, so it never appears in the process list.
 db-reference-do:
     podman cp "$REFERENCE_DATABASE_SSLROOTCERT" postgres-postgis:/tmp/do-ca.crt
-    podman exec -i -e PGPASSWORD="$DOADMIN_PASSWORD" postgres-postgis psql "host=$REFERENCE_DATABASE_HOST port=$REFERENCE_DATABASE_PORT user=doadmin dbname=defaultdb sslmode=verify-full sslrootcert=/tmp/do-ca.crt" < deploy/local/reference-setup.sql
-    podman exec -i -e PGPASSWORD="$DOADMIN_PASSWORD" postgres-postgis psql "host=$REFERENCE_DATABASE_HOST port=$REFERENCE_DATABASE_PORT user=doadmin dbname=reference sslmode=verify-full sslrootcert=/tmp/do-ca.crt" < deploy/digitalocean/reference-api-user.sql
+    PGPASSWORD="$DOADMIN_PASSWORD" podman exec -i -e PGPASSWORD postgres-postgis psql --set ON_ERROR_STOP=1 "host=$REFERENCE_DATABASE_HOST port=$REFERENCE_DATABASE_PORT user=doadmin dbname=defaultdb sslmode=verify-full sslrootcert=/tmp/do-ca.crt" < deploy/local/reference-setup.sql
+    PGPASSWORD="$DOADMIN_PASSWORD" podman exec -i -e PGPASSWORD postgres-postgis psql --set ON_ERROR_STOP=1 "host=$REFERENCE_DATABASE_HOST port=$REFERENCE_DATABASE_PORT user=doadmin dbname=reference sslmode=verify-full sslrootcert=/tmp/do-ca.crt" < deploy/digitalocean/reference-api-user.sql
 
 # Apply atlas database migrations
 db-migrate:
