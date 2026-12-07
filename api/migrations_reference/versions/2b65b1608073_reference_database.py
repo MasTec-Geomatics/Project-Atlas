@@ -200,11 +200,6 @@ SOURCES = [
         f"{CENSUS_TIGER}/PLACE/tl_2026_{{fips}}_place.zip",
         "ESRI Shapefile",
     ),
-    texas("boundaries.city_limits_txdot", f"{TXDOT}/TxDOT_City_Boundaries/FeatureServer/0"),
-    texas(
-        "boundaries.city_limits_txgio",
-        f"{TXGIO}/City_Boundaries/Texas_City_Boundaries/MapServer/0",
-    ),
     # Hydrology and flood
     file_source(
         "hydro.wetlands",
