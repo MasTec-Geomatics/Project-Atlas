@@ -1,16 +1,15 @@
 import { stat } from "node:fs/promises";
 import { join, normalize, sep } from "node:path";
 
-/** Folder with the built app (`vp build` output). */
 const DIST_DIR = join(import.meta.dirname, "dist");
-
-/** where the API listens. Containers in the same pod share localhost. */
 const API_URL = process.env.API_URL ?? "http://localhost:8000";
-
-/** Port this server listens on. */
 const PORT = Number(process.env.PORT ?? "3000");
 
-/** True when `path` is an existing file (not a folder). */
+/**
+ * Check whether a path points to a regular file.
+ * @param path - Absolute path to check.
+ * @returns True if the path exists and is a file.
+ */
 async function isFile(path: string): Promise<boolean> {
   try {
     return (await stat(path)).isFile();
@@ -19,12 +18,21 @@ async function isFile(path: string): Promise<boolean> {
   }
 }
 
-/** True for `/api` and anything under it. */
+/**
+ * Check whether a request path belongs to the API.
+ * @param pathname - The URL path of the request.
+ * @returns True for `/api` and anything under `/api/`.
+ */
 function isApiPath(pathname: string): boolean {
   return pathname === "/api" || pathname.startsWith("/api/");
 }
 
-/** Send the request on to the API and return its response unchanged. */
+/**
+ * Forward a request to the API and return its response unchanged.
+ * @param request - The incoming request.
+ * @param url - The parsed URL of the incoming request.
+ * @returns The API's response, or a 502 if the API can't be reached.
+ */
 async function forwardToApi(request: Request, url: URL): Promise<Response> {
   try {
     return await fetch(new URL(url.pathname + url.search, API_URL), {
@@ -40,21 +48,20 @@ async function forwardToApi(request: Request, url: URL): Promise<Response> {
 
 Bun.serve({
   port: PORT,
-  async fetch(request) {
+  async fetch(request, server) {
     const url = new URL(request.url);
 
     if (isApiPath(url.pathname)) {
+      // API responses can stream for longer than Bun's 10-second idle timeout, so turn it off for this request.
+      server.timeout(request, 0);
       return forwardToApi(request, url);
     }
 
-    // A built file, such as /assets/index-abc123.js
     const filePath = normalize(join(DIST_DIR, url.pathname));
     if (filePath.startsWith(DIST_DIR + sep) && (await isFile(filePath))) {
       return new Response(Bun.file(filePath));
     }
 
-    // Anything else is a page route, such as /admin/reference,
-    // which the React router handles in the browser
     return new Response(Bun.file(join(DIST_DIR, "index.html")));
   },
 });
