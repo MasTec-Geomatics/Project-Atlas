@@ -50,10 +50,10 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -171,10 +171,6 @@ STATES_LAYER = f"{STATES.schema}.{STATES.name}"
 
 # Provider servers with their own limit on loads at once, by host name.
 HOST_LOAD_LIMITS = settings.reference_host_load_limits
-
-# One per running load, shared by every request, so loads at once never pass the overall
-# limit.
-LOAD_SLOTS = threading.BoundedSemaphore(settings.reference_max_loads)
 
 
 class LoadError(Exception):
@@ -343,7 +339,7 @@ def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
     errors: dict[int, str] = {}
     for group in (outlines, others):
         futures = [
-            HOSTS.submit(load_hosts(loads), partial(run_plan, engine, loads)) for loads in group
+            SCHEDULER.submit(load_hosts(loads), partial(run_plan, engine, loads)) for loads in group
         ]
         for loads, future in zip(group, futures, strict=True):
             error = future_error(future)
@@ -393,86 +389,84 @@ def host_limit(host: str) -> int:
     return HOST_LOAD_LIMITS.get(host, settings.reference_loads_per_host)
 
 
-# How many loads read from each provider server at once.
-host_slots: dict[str, threading.BoundedSemaphore] = {}
-host_slots_lock = threading.Lock()
-
-
-def host_slot(host: str) -> threading.BoundedSemaphore:
-    """Return the limit on loads reading from a provider server at once."""
-    with host_slots_lock:
-        if host not in host_slots:
-            host_slots[host] = threading.BoundedSemaphore(host_limit(host))
-        return host_slots[host]
-
-
 # A queued load: every server it reads from, the work to run, and its future.
 QueuedLoad = tuple[Sequence[str], Callable[[], None], Future[None]]
 
 
-class HostQueues:
-    """Start each load once a load slot and a slot on every server it reads are free.
+class LoadScheduler:
+    """Start each load once the total limit and every server it reads from have room.
 
-    Loads queue by their first server, in name order. Each server has up to its limit of
-    lanes: threads that take its next load, take a slot on each server the load reads
-    from, then one of the ``LOAD_SLOTS``, run it, and repeat until the queue is empty.
-    Slots are always taken in that order, so no two loads wait on each other. A server
-    at its limit only has its own lanes waiting, so loads for other servers start as soon
-    as a load slot is free.
+    Loads wait in one queue, in the order they were asked for. Whenever a load is queued
+    or one finishes, the queue is read from the front, and each load that fits is started
+    on its own thread. A load whose server is at its limit is skipped, so it doesn't hold
+    up loads for other servers. Only running loads have a thread, so there are never more
+    than ``reference_max_loads`` load threads, however many loads are queued.
     """
 
     def __init__(self) -> None:
-        self._queues: dict[str, deque[QueuedLoad]] = defaultdict(deque)
-        self._lanes: dict[str, int] = defaultdict(int)
+        self._queue: list[QueuedLoad] = []
+        self._running = 0
+        self._running_on: dict[str, int] = defaultdict(int)
         self._lock = threading.Lock()
 
     def submit(self, hosts: Sequence[str], work: Callable[[], None]) -> Future[None]:
-        """Queue work under its first host and return its future, starting a lane if there's room.
+        """Queue a load and return its future, starting it now if there's room.
 
         Args:
-            hosts: Every provider server the work reads from, in name order.
+            hosts: Every provider server the load reads from.
             work: The load to run.
 
         Returns:
-            The future that holds the work's result or error.
+            The future that holds the load's result or error.
         """
         future: Future[None] = Future()
-        host = hosts[0]
         with self._lock:
-            self._queues[host].append((hosts, work, future))
-            if self._lanes[host] >= host_limit(host):
-                return future
-            self._lanes[host] += 1
-        # A daemon thread, so stopping the API doesn't wait hours for a load. A load
-        # stopped that way is recorded as failed when the API starts again.
-        threading.Thread(
-            target=self._lane, args=(host,), name=f"reference-load-{host}", daemon=True
-        ).start()
+            self._queue.append((hosts, work, future))
+            self._start_what_fits()
         return future
 
-    def _lane(self, host: str) -> None:
-        """Run the host's queued loads one at a time until its queue is empty."""
-        while True:
-            with self._lock:
-                if not self._queues[host]:
-                    self._lanes[host] -= 1
-                    return
-                hosts, work, future = self._queues[host].popleft()
+    def _fits(self, hosts: Sequence[str]) -> bool:
+        """Return whether a load on these servers can start now."""
+        return all(self._running_on[host] < host_limit(host) for host in hosts)
+
+    def _start_what_fits(self) -> None:
+        """Start every queued load that has room, in queue order. Holds ``_lock``."""
+        waiting: list[QueuedLoad] = []
+        for queued in self._queue:
+            hosts, _, future = queued
+            if self._running >= settings.reference_max_loads or not self._fits(hosts):
+                waiting.append(queued)
+                continue
             if not future.set_running_or_notify_cancel():
                 continue
-            with ExitStack() as slots:
-                for each_host in hosts:
-                    slots.enter_context(host_slot(each_host))
-                slots.enter_context(LOAD_SLOTS)
-                try:
-                    work()
-                except BaseException as error:
-                    future.set_exception(error)
-                else:
-                    future.set_result(None)
+            self._running += 1
+            for host in hosts:
+                self._running_on[host] += 1
+            # A daemon thread, so stopping the API doesn't wait for a load. A load stopped
+            # that way is recorded as failed when the API starts again.
+            threading.Thread(target=self._run, args=(queued,), daemon=True).start()
+        self._queue = waiting
+
+    def _run(self, queued: QueuedLoad) -> None:
+        """Run one load, then free its room and start whatever now fits."""
+        hosts, work, future = queued
+        try:
+            work()
+        except BaseException as error:
+            future.set_exception(error)
+        else:
+            future.set_result(None)
+        finally:
+            with self._lock:
+                self._running -= 1
+                for host in hosts:
+                    self._running_on[host] -= 1
+                    if not self._running_on[host]:
+                        del self._running_on[host]
+                self._start_what_fits()
 
 
-HOSTS = HostQueues()
+SCHEDULER = LoadScheduler()
 
 
 class KeyLocks:
