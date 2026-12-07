@@ -290,3 +290,47 @@ def test_new_users_of_a_link_wait_while_its_download_is_deleted(
 
     assert registered.wait(WAIT)
     assert registered_during_delete == [False]
+
+
+def test_a_busy_host_does_not_hold_up_other_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loads waiting on a host at its limit don't keep another host's loads from starting.
+
+    One request queues more loads for a limit-1 host than the whole pool has room for. A
+    later request for a different host still starts while the first host is busy.
+    """
+    monkeypatch.setitem(vars(load), "HOST_LOAD_LIMITS", {"slow.test": 1})
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    other_started = threading.Event()
+
+    def stand_in(_engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+        if loads[0].url.startswith("https://slow.test/"):
+            slow_started.set()
+            release_slow.wait(WAIT)
+        else:
+            other_started.set()
+        return []
+
+    monkeypatch.setitem(vars(load), "run_layer", stand_in)
+    slow_plans = [
+        plan(f"land.layer_{number}", "TX", "slow.test")
+        for number in range(settings.reference_max_loads + 1)
+    ]
+    slow_request = threading.Thread(target=run_loads, args=(ENGINE, slow_plans))
+    other_request = threading.Thread(
+        target=run_loads, args=(ENGINE, [plan("hydro.dams", "TX", "fast.test")])
+    )
+
+    slow_request.start()
+    try:
+        assert slow_started.wait(WAIT)
+        time.sleep(0.2)
+        other_request.start()
+        started_while_busy = other_started.wait(2.0)
+    finally:
+        release_slow.set()
+        slow_request.join()
+        if other_request.ident is not None:
+            other_request.join()
+
+    assert started_while_busy
