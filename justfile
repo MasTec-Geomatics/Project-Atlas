@@ -1,3 +1,5 @@
+set dotenv-load
+
 # List the available recipes
 default:
     @just --list
@@ -20,6 +22,12 @@ db-delete:
 # Create the reference roles and database (safe to rerun)
 db-reference:
     podman exec -i postgres-postgis psql -U atlas -d postgres < deploy/local/reference-setup.sql
+
+# Set up the reference database on the DigitalOcean cluster as doadmin, using the local pod's psql (safe to rerun)
+db-reference-do:
+    podman cp "$REFERENCE_DATABASE_SSLROOTCERT" postgres-postgis:/tmp/do-ca.crt
+    podman exec -i -e PGPASSWORD="$DOADMIN_PASSWORD" postgres-postgis psql "host=$REFERENCE_DATABASE_HOST port=$REFERENCE_DATABASE_PORT user=doadmin dbname=defaultdb sslmode=verify-full sslrootcert=/tmp/do-ca.crt" < deploy/local/reference-setup.sql
+    podman exec -i -e PGPASSWORD="$DOADMIN_PASSWORD" postgres-postgis psql "host=$REFERENCE_DATABASE_HOST port=$REFERENCE_DATABASE_PORT user=doadmin dbname=reference sslmode=verify-full sslrootcert=/tmp/do-ca.crt" < deploy/digitalocean/reference-api-user.sql
 
 # Apply atlas database migrations
 db-migrate:
