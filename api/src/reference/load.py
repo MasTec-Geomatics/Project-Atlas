@@ -44,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -52,7 +53,8 @@ import zipfile
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -104,8 +106,13 @@ log = structlog.get_logger(__name__)
 
 STAGING_SCHEMA = "staging"
 
-# Connect and read timeouts. Read is per chunk, so large downloads are not cut off.
+# Connect and read timeouts. Read is per chunk, so large downloads are not cut off. A
+# server that keeps sending a little at a time is stopped by the load's deadline instead.
 DOWNLOAD_TIMEOUT = httpx.Timeout(60.0)
+
+# When the running load has to finish, from ``time.monotonic()``. Set by ``run_layer`` for
+# its thread. Downloads and GDAL tools outside a load get their own deadline.
+LOAD_DEADLINE: ContextVar[float | None] = ContextVar("load_deadline", default=None)
 
 # Downloads kept between Check link and the load, so a file is downloaded once.
 DOWNLOADS_DIR = settings.reference_work_dir / "downloads"
@@ -555,6 +562,20 @@ def readable_error(error: BaseException) -> str:
     return str(error) or repr(error)
 
 
+def deadline() -> float:
+    """Return when the running load has to finish, or a new deadline outside a load."""
+    return LOAD_DEADLINE.get() or time.monotonic() + settings.reference_load_timeout
+
+
+def too_long_message() -> str:
+    """Return the message for a load stopped at its deadline."""
+    hours = settings.reference_load_timeout / 3600
+    return (
+        f"The load took longer than {hours:g} hours and was stopped. "
+        f"The provider's server may be stalled; try the load again later."
+    )
+
+
 class LayerRun:
     """One running load of a layer for a state: what it staged and downloaded so far.
 
@@ -622,6 +643,9 @@ class LayerRun:
 def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
     """Download and stage each source of one layer and state, then swap them in together.
 
+    Downloads and GDAL tools are stopped once the load has run for
+    ``reference_load_timeout`` seconds, so a stalled provider can't hold a load slot.
+
     Args:
         engine: Engine for the reference database.
         loads: The layer and state's loads, one per source.
@@ -630,9 +654,19 @@ def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
         The link and download key of each file downloaded, for deleting them later.
 
     Raises:
-        LoadError: A download, staging, or the swap failed. The run is recorded as
-            ``failed``, and the layer's rows are unchanged.
+        LoadError: A download, staging, or the swap failed, or the load ran past its
+            deadline. The run is recorded as ``failed``, and the layer's rows are
+            unchanged.
     """
+    token = LOAD_DEADLINE.set(time.monotonic() + settings.reference_load_timeout)
+    try:
+        return run_layer_until_deadline(engine, loads)
+    finally:
+        LOAD_DEADLINE.reset(token)
+
+
+def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+    """Run ``run_layer``'s steps, with ``LOAD_DEADLINE`` already set for this load."""
     layer, state = loads[0].layer, loads[0].state
     try:
         run_id = start_run(engine, layer, state)
@@ -914,8 +948,11 @@ def write_download(response: httpx.Response, path: Path, on_progress: Counted | 
     length = response.headers.get("content-length")
     total = int(length) if length is not None and length.isdigit() else None
     reported_at = time.monotonic()
+    ends = deadline()
     with path.open("wb") as file:
         for chunk in response.iter_raw():
+            if time.monotonic() > ends:
+                raise LoadError(too_long_message())
             file.write(chunk)
             if on_progress is not None and time.monotonic() - reported_at >= PROGRESS_INTERVAL:
                 on_progress(response.num_bytes_downloaded, total)
@@ -1097,6 +1134,12 @@ def stage(
 HTTP_RETRIES = "3"
 HTTP_RETRY_DELAY = "10"
 
+# GDAL cancels a web request that can't connect in this many seconds, or that averages
+# under GDAL_LOW_SPEED_LIMIT bytes a second over GDAL_LOW_SPEED_TIME seconds.
+GDAL_CONNECT_TIMEOUT = "60"
+GDAL_LOW_SPEED_TIME = "300"
+GDAL_LOW_SPEED_LIMIT = "1"
+
 # GDAL error lines that are never the reason a load failed.
 GDAL_NOISE = ("cannot open shared object file",)
 
@@ -1162,29 +1205,49 @@ def run_gdal(
         "PGPASSWORD": password.get_secret_value() if password else "",
         "GDAL_HTTP_MAX_RETRY": HTTP_RETRIES,
         "GDAL_HTTP_RETRY_DELAY": HTTP_RETRY_DELAY,
+        "GDAL_HTTP_CONNECTTIMEOUT": GDAL_CONNECT_TIMEOUT,
+        "GDAL_HTTP_LOW_SPEED_TIME": GDAL_LOW_SPEED_TIME,
+        "GDAL_HTTP_LOW_SPEED_LIMIT": GDAL_LOW_SPEED_LIMIT,
     }
-    if on_progress is None:
-        result = subprocess.run(  # noqa: S603
-            [executable, *arguments], env=environment, capture_output=True, text=True
-        )
-        if result.returncode != 0:
-            raise LoadError(explain_gdal_error(result.stderr))
-        return result.stdout
+    seconds_left = deadline() - time.monotonic()
+    if seconds_left <= 0:
+        raise LoadError(too_long_message())
+    progress = [] if on_progress is None else ["-progress"]
 
-    # Errors go to a file, so a tool that prints many warnings can't fill the pipe and
-    # stop while its progress is being read.
-    with tempfile.TemporaryFile() as errors:
+    # Output goes to files, so a tool that prints a lot can't fill a pipe and stop.
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         process: subprocess.Popen[bytes] = subprocess.Popen(  # noqa: S603
-            [executable, *arguments, "-progress"],
+            [executable, *arguments, *progress],
             env=environment,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.PIPE if on_progress is not None else output,
             stderr=errors,
             bufsize=0,
+            start_new_session=True,
         )
-        printed = read_progress(process.stdout, on_progress) if process.stdout else ""
-        exit_code = process.wait()
+        # Stops the tool, and anything it started, at the load's deadline. Its output then
+        # ends, so reading its progress stops too.
+        timed_out = threading.Event()
+
+        def stop() -> None:
+            timed_out.set()
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+
+        stopper = threading.Timer(seconds_left, stop)
+        stopper.start()
+        try:
+            if on_progress is not None and process.stdout is not None:
+                printed = read_progress(process.stdout, on_progress)
+            exit_code = process.wait()
+        finally:
+            stopper.cancel()
+        if on_progress is None:
+            output.seek(0)
+            printed = output.read().decode(errors="replace")
         errors.seek(0)
         error_text = errors.read().decode(errors="replace")
+    if timed_out.is_set():
+        raise LoadError(too_long_message())
     if exit_code != 0:
         raise LoadError(explain_gdal_error(error_text))
     return printed

@@ -81,6 +81,10 @@ Several loads run at once, across every load request:
   using it finishes, unless one of them failed.
 - **State outlines first:** `boundaries.states` loads finish before any other load in the request starts, because loads
   cut at the state line read the outlines.
+- **A deadline for every load:** a load still running after `REFERENCE_LOAD_TIMEOUT` seconds (default 6 hours) is
+  stopped and recorded as `failed`, so a provider that stalls or sends a byte now and then can't hold a load slot
+  forever. GDAL also cancels a web request that can't connect within a minute or averages under 1 byte a second for 5
+  minutes.
 - **One swap per layer at a time:** two states of the same layer can stage at once, but their swaps take turns, so they
   don't both create the table or add the same column.
 

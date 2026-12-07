@@ -538,21 +538,16 @@ def test_measured_geometry_loads_flat(clean_engine: Engine, server: tuple[Path, 
     assert dimensions == [2, 2]
 
 
-def test_service_requests_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_service_requests_are_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """GDAL retries a request the provider's server answers with a temporary error."""
-    environments: list[dict[str, str]] = []
+    tool = tmp_path / "ogrinfo"
+    tool.write_text('#!/bin/sh\necho "$GDAL_HTTP_MAX_RETRY $GDAL_HTTP_RETRY_DELAY"\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
-    def fake_run(*_args: Any, env: dict[str, str], **_kwargs: Any) -> Any:
-        environments.append(env)
-        return load.subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    printed = load.run_gdal("ogrinfo", ["--version"])
 
-    monkeypatch.setattr(load.subprocess, "run", fake_run)
-
-    load.run_gdal("ogrinfo", ["--version"])
-
-    [environment] = environments
-    assert environment["GDAL_HTTP_MAX_RETRY"] == load.HTTP_RETRIES
-    assert environment["GDAL_HTTP_RETRY_DELAY"] == load.HTTP_RETRY_DELAY
+    assert printed.split() == [load.HTTP_RETRIES, load.HTTP_RETRY_DELAY]
 
 
 def test_failed_download_fails_the_load(clean_engine: Engine, server: tuple[Path, str]) -> None:

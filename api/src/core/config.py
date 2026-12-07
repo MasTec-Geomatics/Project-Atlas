@@ -74,6 +74,9 @@ class Settings(BaseSettings):
         reference_host_load_limits: Provider servers with their own limit, by host name,
             such as ``{"mft.rrc.texas.gov": 1}``. Set as JSON in the environment. Every
             limit is at least 1, so a host can't be shut out by mistake.
+        reference_load_timeout: Seconds a load may take, from its start to its swap. A
+            load still running then is stopped and recorded as failed, so a stalled
+            provider can't hold one of the load slots forever.
         api_host: Address the API listens on.
         api_port: Port the API listens on.
         log_level: Overrides the level ``app_env`` picks; empty means no override.
@@ -107,6 +110,7 @@ class Settings(BaseSettings):
     reference_max_loads: PositiveInt = 4
     reference_loads_per_host: PositiveInt = 3
     reference_host_load_limits: dict[str, PositiveInt] = {"mft.rrc.texas.gov": 1}
+    reference_load_timeout: PositiveInt = 6 * 60 * 60
     api_host: str
     api_port: int
     log_level: LogLevel | None = None
