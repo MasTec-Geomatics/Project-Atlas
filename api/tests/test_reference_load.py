@@ -18,6 +18,7 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServe
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import (
@@ -34,12 +35,13 @@ from sqlalchemy import (
 )
 from sqlalchemy import column as sql_column
 from sqlalchemy import table as sql_table
-from sqlalchemy.exc import DataError
+from sqlalchemy.exc import DataError, OperationalError
 from sqlalchemy.schema import DropView
 
 from src.reference import load
 from src.reference.load import (
     LoadError,
+    LoadsFailedError,
     check_link,
     explain_gdal_error,
     fill,
@@ -48,6 +50,7 @@ from src.reference.load import (
     run_loads,
 )
 from src.reference.models.public import LoadRun, Source, SourceCheck
+from tests.logs import RecordingLogger
 
 # Schemas that hold layer tables.
 LAYER_SCHEMAS = ("boundaries", "hydro", "energy", "storage")
@@ -471,17 +474,15 @@ def test_one_download_for_states_sharing_a_file(
         keep={"STUSPS": ["{state}"]},
     )
     downloads: list[str] = []
-    real_download = load.download
+    real_write_download = load.write_download
 
-    def counting_download(
-        source_url: str,
-        on_progress: load.Counted | None = None,
-    ) -> tuple[Path, str | None]:
-        if not load.kept_download(source_url).exists():
-            downloads.append(source_url)
-        return real_download(source_url, on_progress)
+    def counting_write_download(
+        response: httpx.Response, path: Path, on_progress: load.Counted | None
+    ) -> None:
+        downloads.append(str(response.url))
+        real_write_download(response, path, on_progress)
 
-    monkeypatch.setitem(vars(load), "download", counting_download)
+    monkeypatch.setitem(vars(load), "write_download", counting_write_download)
 
     load_states(clean_engine, "boundaries.states", ["TX", "LA"])
 
@@ -537,21 +538,16 @@ def test_measured_geometry_loads_flat(clean_engine: Engine, server: tuple[Path, 
     assert dimensions == [2, 2]
 
 
-def test_service_requests_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_service_requests_are_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """GDAL retries a request the provider's server answers with a temporary error."""
-    environments: list[dict[str, str]] = []
+    tool = tmp_path / "ogrinfo"
+    tool.write_text('#!/bin/sh\necho "$GDAL_HTTP_MAX_RETRY $GDAL_HTTP_RETRY_DELAY"\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
-    def fake_run(*_args: Any, env: dict[str, str], **_kwargs: Any) -> Any:
-        environments.append(env)
-        return load.subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    printed = load.run_gdal("ogrinfo", ["--version"])
 
-    monkeypatch.setattr(load.subprocess, "run", fake_run)
-
-    load.run_gdal("ogrinfo", ["--version"])
-
-    [environment] = environments
-    assert environment["GDAL_HTTP_MAX_RETRY"] == load.HTTP_RETRIES
-    assert environment["GDAL_HTTP_RETRY_DELAY"] == load.HTTP_RETRY_DELAY
+    assert printed.split() == [load.HTTP_RETRIES, load.HTTP_RETRY_DELAY]
 
 
 def test_failed_download_fails_the_load(clean_engine: Engine, server: tuple[Path, str]) -> None:
@@ -713,6 +709,138 @@ def test_failed_load_keeps_the_download(clean_engine: Engine, server: tuple[Path
     states = loaded_table("boundaries.states", "name")
     assert rows(clean_engine, select(states.c.name)) == [("Texas",)]
     assert kept_downloads() == []
+
+
+def test_one_layer_loads_two_states_at_once(
+    clean_engine: Engine, server: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two states of a new layer load at the same time from one download, and both land."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_county", COUNTIES)
+    add_source(
+        clean_engine,
+        layer="boundaries.counties",
+        download_url=f"{base_url}/tl_2026_us_county.zip",
+        keep={"STATEFP": ["{fips}"]},
+    )
+    both_swapping = threading.Barrier(2, timeout=10)
+    real_swap = load.swap
+
+    def swap_together(*arguments: Any) -> int:
+        both_swapping.wait()
+        return real_swap(*arguments)
+
+    monkeypatch.setitem(vars(load), "swap", swap_together)
+
+    load_states(clean_engine, "boundaries.counties", ["TX", "LA"])
+
+    counties = loaded_table("boundaries.counties", "state", "name")
+    assert rows(
+        clean_engine, select(counties.c.state, counties.c.name).order_by(counties.c.name)
+    ) == [
+        ("LA", "East Baton Rouge"),
+        ("TX", "Harris"),
+        ("TX", "Travis"),
+    ]
+    assert kept_downloads() == []
+
+
+def test_shared_download_is_kept_when_one_of_its_loads_fails(
+    clean_engine: Engine, server: tuple[Path, str]
+) -> None:
+    """A download two loads share is kept when one of them fails, for the next load."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_state", STATES)
+    url = f"{base_url}/tl_2026_us_state.zip"
+    add_source(
+        clean_engine, layer="boundaries.states", download_url=url, keep={"STUSPS": ["{state}"]}
+    )
+    add_source(
+        clean_engine, layer="boundaries.counties", download_url=url, keep={"USPS": ["{state}"]}
+    )
+
+    with pytest.raises(LoadsFailedError) as raised:
+        run_loads(
+            clean_engine,
+            [
+                plan_loads(clean_engine, "boundaries.states", "TX"),
+                plan_loads(clean_engine, "boundaries.counties", "TX"),
+            ],
+        )
+
+    assert raised.value.failed == ["boundaries.counties:TX"]
+    assert kept_downloads()
+
+
+def database_down(*_arguments: object, **_options: object) -> None:
+    """Raise what SQLAlchemy raises when the database connection has dropped."""
+    raise OperationalError("UPDATE public.load_runs", {}, Exception("SSL error: unexpected eof"))
+
+
+def test_failure_is_logged_when_the_database_is_down(
+    clean_engine: Engine, server: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed load is logged even when its failure can't be recorded in ``load_runs``."""
+    _, base_url = server
+    add_source(clean_engine, layer="boundaries.states", download_url=f"{base_url}/missing.zip")
+    recorder = RecordingLogger()
+    monkeypatch.setitem(vars(load), "log", recorder)
+    monkeypatch.setitem(vars(load), "finish_run", database_down)
+
+    with pytest.raises(LoadError, match="404"):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+
+    assert recorder.events()[-2:] == ["load_failed", "load_failure_not_recorded"]
+    failed = recorder.find("load_failed")
+    assert (failed["layer"], failed["state"], failed["exc_info"]) == (
+        "boundaries.states",
+        "TX",
+        True,
+    )
+
+
+def test_load_that_cannot_start_is_logged(
+    clean_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A load whose run can't be recorded in ``load_runs`` is logged with its layer and state."""
+    add_source(clean_engine, layer="boundaries.states", download_url="https://example.com/s.zip")
+    recorder = RecordingLogger()
+    monkeypatch.setitem(vars(load), "log", recorder)
+    monkeypatch.setitem(vars(load), "start_run", database_down)
+
+    with pytest.raises(LoadError, match=r"boundaries\.states in TX failed"):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+
+    not_started = recorder.find("load_not_started")
+    assert (not_started["layer"], not_started["state"], not_started["exc_info"]) == (
+        "boundaries.states",
+        "TX",
+        True,
+    )
+
+
+def test_failed_loads_are_listed(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """The error after a run lists only the layer and state pairs that failed."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_state", STATES)
+    add_source(clean_engine, layer="hydro.wetlands", download_url=f"{base_url}/missing.zip")
+    add_source(
+        clean_engine,
+        layer="boundaries.states",
+        download_url=f"{base_url}/tl_2026_us_state.zip",
+        keep={"STUSPS": ["{state}"]},
+    )
+
+    with pytest.raises(LoadsFailedError) as raised:
+        run_loads(
+            clean_engine,
+            [
+                plan_loads(clean_engine, "boundaries.states", "TX"),
+                plan_loads(clean_engine, "hydro.wetlands", "TX"),
+            ],
+        )
+
+    assert raised.value.failed == ["hydro.wetlands:TX"]
 
 
 def current_run(engine: Engine) -> list[tuple[object, ...]]:

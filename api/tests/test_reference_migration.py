@@ -34,7 +34,7 @@ LAYER_SCHEMAS = [schema for schema in SCHEMAS if schema != "staging"]
 LOAD_RUN_STATUSES = ["running", "succeeded", "failed"]
 
 # How many sources the migration adds, and how many of them are RRC county shares.
-SOURCE_COUNT = 114
+SOURCE_COUNT = 112
 RRC_SHARE_COUNT = 21
 
 # The current USGS 3DHP release, the source of flowlines and waterbodies.
@@ -151,6 +151,26 @@ def test_every_source_is_added(reference_engine: Engine) -> None:
     assert disabled == 0
 
 
+def test_boundaries_have_only_federal_sources(reference_engine: Engine) -> None:
+    """Boundaries come only from the federal Census files, with no state copies of them.
+
+    The TxDOT and TxGIO city limits held the same cities as ``boundaries.places``.
+    """
+    remigrate(reference_engine)
+    with reference_engine.connect() as connection:
+        boundaries = connection.execute(
+            select(Source.layer, Source.state)
+            .where(Source.layer.startswith("boundaries."))
+            .order_by(Source.layer)
+        ).all()
+
+    assert boundaries == [
+        ("boundaries.counties", None),
+        ("boundaries.places", None),
+        ("boundaries.states", None),
+    ]
+
+
 def test_rrc_sources_are_county_shares(reference_engine: Engine) -> None:
     """Each RRC source reads one file per county from an RRC share."""
     remigrate(reference_engine)
@@ -180,6 +200,7 @@ def test_service_links_keep_their_placeholders(reference_engine: Engine) -> None
     assert link == (
         "https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer/28/query?"
         "where=DFIRM_ID%20LIKE%20%27{fips}%25%27&outFields=%2A&f=json"
+        "&orderByFields=OBJECTID&resultRecordCount=100"
     )
 
 
@@ -226,9 +247,23 @@ def test_twdb_well_links_leave_out_their_date(
     assert date_field not in link
 
 
-@pytest.mark.parametrize("layer", ["soils.geology_rock_units", "soils.geology_unit_names"])
+@pytest.mark.parametrize(
+    "layer",
+    [
+        "soils.geology_rock_units",
+        "soils.geology_unit_names",
+        "hydro.flood_fema",
+        "hydro.flood_ble",
+        "environment.critical_habitat",
+        "environment.critical_habitat_proposed",
+    ],
+)
 def test_large_polygon_links_ask_for_small_pages(reference_engine: Engine, layer: str) -> None:
-    """Statewide geology polygons are huge, so they're read 100 at a time, in id order."""
+    """Large polygon layers time out on a full page, so they're read 100 at a time, in id order.
+
+    One page of 100 is about 6.5 MB of FEMA flood zones, 50 MB of BLE, and 115 MB of
+    critical habitat.
+    """
     remigrate(reference_engine)
     link = source_link(reference_engine, layer) or ""
 

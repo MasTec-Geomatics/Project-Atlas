@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, PositiveInt, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -68,6 +68,15 @@ class Settings(BaseSettings):
         reference_database_sslmode: TLS mode for the reference database.
         reference_database_sslrootcert: CA certificate that signs its server's certificate.
         reference_work_dir: Folder where reference loads download and unzip source files.
+        reference_max_loads: How many reference loads run at once, across every request.
+        reference_loads_per_host: How many reference loads run at once against one
+            provider's server, unless ``reference_host_load_limits`` sets its own.
+        reference_host_load_limits: Provider servers with their own limit, by host name,
+            such as ``{"mft.rrc.texas.gov": 1}``. Set as JSON in the environment. Every
+            limit is at least 1, so a host can't be shut out by mistake.
+        reference_load_timeout: Seconds a load may take, from its start to its swap. A
+            load still running then is stopped and recorded as failed, so a stalled
+            provider can't hold one of the load slots forever.
         api_host: Address the API listens on.
         api_port: Port the API listens on.
         log_level: Overrides the level ``app_env`` picks; empty means no override.
@@ -98,6 +107,10 @@ class Settings(BaseSettings):
     reference_database_sslmode: SslMode = "prefer"
     reference_database_sslrootcert: Path | None = None
     reference_work_dir: Path
+    reference_max_loads: PositiveInt = 4
+    reference_loads_per_host: PositiveInt = 3
+    reference_host_load_limits: dict[str, PositiveInt] = {"mft.rrc.texas.gov": 1}
+    reference_load_timeout: PositiveInt = 6 * 60 * 60
     api_host: str
     api_port: int
     log_level: LogLevel | None = None

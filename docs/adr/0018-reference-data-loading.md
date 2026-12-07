@@ -66,6 +66,29 @@ through these steps together, so the file is downloaded and staged once:
 
 If the download or staging fails, every state that uses that link is recorded as `failed`.
 
+### Loads at the Same Time
+
+Several loads run at once, across every load request:
+
+- **Overall limit:** at most `REFERENCE_MAX_LOADS` loads run at once (default 4), across every request. Each running
+  load holds a database connection while it copies, and the cluster's connections are shared with the API and QGIS.
+- **Provider limit:** at most `REFERENCE_LOADS_PER_HOST` loads run at once against one provider's server (default 3).
+  `REFERENCE_HOST_LOAD_LIMITS` sets a server's own limit, at least 1; the RRC (`mft.rrc.texas.gov`) gets 1, because it refuses
+  connections when it gets more. A load starts only when both limits have room, so a server at its limit doesn't hold
+  up loads for other servers. Only running loads have a thread, so there are never more load threads than
+  `REFERENCE_MAX_LOADS`, however many loads are queued.
+- **One download per link:** loads that share a link, such as five states' counties from one national file, wait while
+  the first one downloads it, then all read the same kept file at once. The download is deleted after the last load
+  using it finishes, unless one of them failed.
+- **State outlines first:** `boundaries.states` loads finish before any other load in the request starts, because loads
+  cut at the state line read the outlines.
+- **A deadline for every load:** a load still running after `REFERENCE_LOAD_TIMEOUT` seconds (default 6 hours) is
+  stopped and recorded as `failed`, so a provider that stalls or sends a byte now and then can't hold a load slot
+  forever. GDAL also cancels a web request that can't connect within a minute or averages under 1 byte a second for 5
+  minutes.
+- **One swap per layer at a time:** two states of the same layer can stage at once, but their swaps take turns, so they
+  don't both create the table or add the same column.
+
 ### Checking a Link
 
 `POST /api/v1/reference/sources/check` opens a link with `ogrinfo` before it's saved. It returns the format, the layers

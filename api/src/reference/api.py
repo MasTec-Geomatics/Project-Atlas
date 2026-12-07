@@ -34,6 +34,7 @@ from src.reference.load import (
     CheckedLink,
     Load,
     LoadError,
+    LoadsFailedError,
     check_link,
     check_sources,
     is_layer_name,
@@ -370,11 +371,10 @@ def run_background_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> Non
     """
     try:
         run_loads(engine, plans)
+    except LoadsFailedError as error:
+        log.warning("background_load_failed", failed=error.failed, total=len(plans))
     except LoadError, httpx.HTTPError, OSError, SQLAlchemyError:
-        log.warning(
-            "background_load_failed",
-            loads=[f"{loads[0].layer}:{loads[0].state}" for loads in plans],
-        )
+        log.exception("background_load_failed", total=len(plans))
 
 
 def check_layer_and_state(layer: str, state: str | None) -> None:

@@ -26,8 +26,14 @@ Each load goes through the same steps:
    the previous data until that transaction commits.
 4. Record the run in ``public.load_runs``, with its stage (downloading, unzipping,
    copying, swapping) and how far along the stage is, for the admin page.
-5. Delete the kept downloads once no other load in the same request needs them. After a
-   failed load they stay, for the next load to use.
+5. Delete the kept downloads once no running load needs them. After a failed load they
+   stay, for the next load to use.
+
+Several loads run at once, across every request: up to ``reference_max_loads`` in
+total, and up to each provider server's limit. A server at its limit doesn't hold up
+loads for other servers. Loads that
+share a link download it once. ``boundaries.states`` loads run first, because loads cut
+at the state line read the outlines.
 
 A change check asks each loaded layer's sources whether their files changed since the
 last load, without downloading them, and records the answer in ``public.source_checks``.
@@ -38,11 +44,17 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 import zipfile
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future
+from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -94,8 +106,13 @@ log = structlog.get_logger(__name__)
 
 STAGING_SCHEMA = "staging"
 
-# Connect and read timeouts. Read is per chunk, so large downloads are not cut off.
+# Connect and read timeouts. Read is per chunk, so large downloads are not cut off. A
+# server that keeps sending a little at a time is stopped by the load's deadline instead.
 DOWNLOAD_TIMEOUT = httpx.Timeout(60.0)
+
+# When the running load has to finish, from ``time.monotonic()``. Set by ``run_layer`` for
+# its thread. Downloads and GDAL tools outside a load get their own deadline.
+LOAD_DEADLINE: ContextVar[float | None] = ContextVar("load_deadline", default=None)
 
 # Downloads kept between Check link and the load, so a file is downloaded once.
 DOWNLOADS_DIR = settings.reference_work_dir / "downloads"
@@ -149,9 +166,27 @@ COUNTY = "{county}"
 # A layer name is ``schema.table`` in lowercase, outside the schemas Atlas manages.
 LAYER_NAME = re.compile(r"^(?!public\.|staging\.)[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
 
+# The layer other loads read state outlines from, so its loads run first.
+STATES_LAYER = f"{STATES.schema}.{STATES.name}"
+
+# Provider servers with their own limit on loads at once, by host name.
+HOST_LOAD_LIMITS = settings.reference_host_load_limits
+
 
 class LoadError(Exception):
     """A load failed for a reason the maintainer has to look at."""
+
+
+class LoadsFailedError(LoadError):
+    """One or more loads in a run failed.
+
+    Attributes:
+        failed: Each failed load as ``layer:state``, such as ``hydro.wetlands:TX``.
+    """
+
+    def __init__(self, message: str, failed: Sequence[str]) -> None:
+        super().__init__(message)
+        self.failed = list(failed)
 
 
 @dataclass(frozen=True)
@@ -280,31 +315,228 @@ def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
 
 
 def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
-    """Run each layer and state's loads, downloading each link only once.
+    """Run each layer and state's loads, several at once, downloading each link only once.
 
-    A download is deleted once no later load in ``plans`` uses its link.
+    ``boundaries.states`` loads run first, because loads cut at the state line read the
+    state outlines. The rest then run up to ``reference_max_loads`` at once across every
+    request, and up to each provider server's limit at once. A load starts only when both
+    are free, so a server at its limit doesn't hold up loads for other servers. Loads
+    that share a link wait while the first one downloads
+    it, then read the same kept file. A link's download is deleted once every load using
+    it has finished, unless one of them failed.
 
     Args:
         engine: Engine for the reference database.
         plans: The loads for each layer and state, from ``plan_loads``.
 
     Raises:
-        LoadError: One or more loads failed. Each is recorded as ``failed``, and the
-            loads after it still run.
+        LoadsFailedError: One or more loads failed. Each is recorded as ``failed``, and
+            the other loads still run. The failed loads are listed in the order asked.
     """
-    failed: list[str] = []
-    for index, loads in enumerate(plans):
-        try:
-            downloaded = run_layer(engine, loads)
-        except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
-            failed.append(f"{loads[0].layer} in {loads[0].state} failed: {readable_error(error)}")
-            continue
-        later = {load.url for remaining in plans[index + 1 :] for load in remaining}
-        for url, key in downloaded:
-            if url not in later:
-                delete_download(key)
+    outlines = [loads for loads in plans if loads[0].layer == STATES_LAYER]
+    others = [loads for loads in plans if loads[0].layer != STATES_LAYER]
+    LINKS.add(plans)
+    errors: dict[int, str] = {}
+    for group in (outlines, others):
+        futures = [
+            SCHEDULER.submit(load_hosts(loads), partial(run_plan, engine, loads)) for loads in group
+        ]
+        for loads, future in zip(group, futures, strict=True):
+            error = future_error(future)
+            if error is not None:
+                errors[id(loads)] = f"{loads[0].layer} in {loads[0].state} failed: {error}"
+
+    failed = [loads for loads in plans if id(loads) in errors]
     if failed:
-        raise LoadError("; ".join(failed))
+        raise LoadsFailedError(
+            "; ".join(errors[id(loads)] for loads in failed),
+            [f"{loads[0].layer}:{loads[0].state}" for loads in failed],
+        )
+
+
+def future_error(future: Future[None]) -> str | None:
+    """Wait for a load and return why it failed, or ``None`` when it succeeded."""
+    error = future.exception()
+    return None if error is None else readable_error(error)
+
+
+def run_plan(engine: Engine, loads: Sequence[Load]) -> None:
+    """Run one layer and state's loads, then release the links it used.
+
+    Args:
+        engine: Engine for the reference database.
+        loads: The layer and state's loads, one per source.
+
+    Raises:
+        LoadError: The load failed, or anything else ``run_layer`` raised.
+    """
+    succeeded = False
+    downloaded: list[tuple[str, str]] = []
+    try:
+        downloaded = run_layer(engine, loads)
+        succeeded = True
+    finally:
+        LINKS.finish(loads, downloaded, succeeded=succeeded)
+
+
+def load_hosts(loads: Sequence[Load]) -> list[str]:
+    """Return the provider servers a layer and state's loads read from, in name order."""
+    return sorted({urlparse(load.url).hostname or "" for load in loads})
+
+
+def host_limit(host: str) -> int:
+    """Return how many loads run at once against a provider server."""
+    return HOST_LOAD_LIMITS.get(host, settings.reference_loads_per_host)
+
+
+# A queued load: every server it reads from, the work to run, and its future.
+QueuedLoad = tuple[Sequence[str], Callable[[], None], Future[None]]
+
+
+class LoadScheduler:
+    """Start each load once the total limit and every server it reads from have room.
+
+    Loads wait in one queue, in the order they were asked for. Whenever a load is queued
+    or one finishes, the queue is read from the front, and each load that fits is started
+    on its own thread. A load whose server is at its limit is skipped, so it doesn't hold
+    up loads for other servers. Only running loads have a thread, so there are never more
+    than ``reference_max_loads`` load threads, however many loads are queued.
+    """
+
+    def __init__(self) -> None:
+        self._queue: list[QueuedLoad] = []
+        self._running = 0
+        self._running_on: dict[str, int] = defaultdict(int)
+        self._lock = threading.Lock()
+
+    def submit(self, hosts: Sequence[str], work: Callable[[], None]) -> Future[None]:
+        """Queue a load and return its future, starting it now if there's room.
+
+        Args:
+            hosts: Every provider server the load reads from.
+            work: The load to run.
+
+        Returns:
+            The future that holds the load's result or error.
+        """
+        future: Future[None] = Future()
+        with self._lock:
+            self._queue.append((hosts, work, future))
+            self._start_what_fits()
+        return future
+
+    def _fits(self, hosts: Sequence[str]) -> bool:
+        """Return whether a load on these servers can start now."""
+        return all(self._running_on[host] < host_limit(host) for host in hosts)
+
+    def _start_what_fits(self) -> None:
+        """Start every queued load that has room, in queue order. Holds ``_lock``."""
+        waiting: list[QueuedLoad] = []
+        for queued in self._queue:
+            hosts, _, future = queued
+            if self._running >= settings.reference_max_loads or not self._fits(hosts):
+                waiting.append(queued)
+                continue
+            if not future.set_running_or_notify_cancel():
+                continue
+            self._running += 1
+            for host in hosts:
+                self._running_on[host] += 1
+            # A daemon thread, so stopping the API doesn't wait for a load. A load stopped
+            # that way is recorded as failed when the API starts again.
+            threading.Thread(target=self._run, args=(queued,), daemon=True).start()
+        self._queue = waiting
+
+    def _run(self, queued: QueuedLoad) -> None:
+        """Run one load, then free its room and start whatever now fits."""
+        hosts, work, future = queued
+        try:
+            work()
+        except BaseException as error:
+            future.set_exception(error)
+        else:
+            future.set_result(None)
+        finally:
+            with self._lock:
+                self._running -= 1
+                for host in hosts:
+                    self._running_on[host] -= 1
+                    if not self._running_on[host]:
+                        del self._running_on[host]
+                self._start_what_fits()
+
+
+SCHEDULER = LoadScheduler()
+
+
+class KeyLocks:
+    """One lock per key, created the first time the key is asked for."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, threading.Lock] = {}
+        self._lock = threading.Lock()
+
+    def __call__(self, key: str) -> threading.Lock:
+        """Return the key's lock."""
+        with self._lock:
+            return self._locks.setdefault(key, threading.Lock())
+
+
+# One download at a time for each kept file, so a link shared by several loads is
+# downloaded once.
+download_lock = KeyLocks()
+
+
+class LinkUsers:
+    """Count the running loads that use each link, across every request.
+
+    A link's kept downloads are deleted when its last load finishes, unless one of the
+    loads using it failed; then they stay for the next load to use.
+    """
+
+    def __init__(self) -> None:
+        self._users: dict[str, int] = defaultdict(int)
+        self._keys: dict[str, set[str]] = defaultdict(set)
+        self._failed: set[str] = set()
+        self._lock = threading.Lock()
+
+    def add(self, plans: Sequence[Sequence[Load]]) -> None:
+        """Count each layer and state pair as a user of its links."""
+        with self._lock:
+            for loads in plans:
+                for url in {load.url for load in loads}:
+                    self._users[url] += 1
+
+    def finish(
+        self, loads: Sequence[Load], downloaded: Sequence[tuple[str, str]], *, succeeded: bool
+    ) -> None:
+        """Record that a layer and state finished, and delete downloads no load needs.
+
+        Args:
+            loads: The layer and state's loads.
+            downloaded: The link and download key of each file it downloaded.
+            succeeded: Whether the load succeeded.
+        """
+        # Deleted while holding the lock, so a request can't count itself as a user and
+        # find the kept file between the last-user check and the delete.
+        with self._lock:
+            for url, key in downloaded:
+                self._keys[url].add(key)
+            for url in {load.url for load in loads}:
+                if not succeeded:
+                    self._failed.add(url)
+                self._users[url] -= 1
+                if self._users[url] > 0:
+                    continue
+                keys = self._keys.pop(url, set())
+                if url not in self._failed:
+                    for key in keys:
+                        delete_download(key)
+                self._failed.discard(url)
+                del self._users[url]
+
+
+LINKS = LinkUsers()
 
 
 def readable_error(error: BaseException) -> str:
@@ -322,6 +554,20 @@ def readable_error(error: BaseException) -> str:
     if isinstance(error, DBAPIError) and error.orig is not None:
         return str(error.orig).splitlines()[0]
     return str(error) or repr(error)
+
+
+def deadline() -> float:
+    """Return when the running load has to finish, or a new deadline outside a load."""
+    return LOAD_DEADLINE.get() or time.monotonic() + settings.reference_load_timeout
+
+
+def too_long_message() -> str:
+    """Return the message for a load stopped at its deadline."""
+    hours = settings.reference_load_timeout / 3600
+    return (
+        f"The load took longer than {hours:g} hours and was stopped. "
+        f"The provider's server may be stalled; try the load again later."
+    )
 
 
 class LayerRun:
@@ -374,7 +620,8 @@ class LayerRun:
             dataset_path: The dataset path or service address.
         """
         set_stage(self.engine, [self.run_id], "copying")
-        staged_name = f"{source.layer.replace('.', '_')}_{source.state.lower()}_{len(self.staged)}"
+        layer_name = source.layer.replace(".", "_")
+        staged_name = f"{layer_name}_{source.state.lower()}_{self.run_id}_{len(self.staged)}"
         extent = state_extent(self.engine, [source.state]) if source.clip_to_state else None
         self.staged.append((source, staged_name))
         stage(
@@ -390,6 +637,9 @@ class LayerRun:
 def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
     """Download and stage each source of one layer and state, then swap them in together.
 
+    Downloads and GDAL tools are stopped once the load has run for
+    ``reference_load_timeout`` seconds, so a stalled provider can't hold a load slot.
+
     Args:
         engine: Engine for the reference database.
         loads: The layer and state's loads, one per source.
@@ -398,11 +648,26 @@ def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
         The link and download key of each file downloaded, for deleting them later.
 
     Raises:
-        LoadError: A download, staging, or the swap failed. The run is recorded as
-            ``failed``, and the layer's rows are unchanged.
+        LoadError: A download, staging, or the swap failed, or the load ran past its
+            deadline. The run is recorded as ``failed``, and the layer's rows are
+            unchanged.
     """
+    token = LOAD_DEADLINE.set(time.monotonic() + settings.reference_load_timeout)
+    try:
+        return run_layer_until_deadline(engine, loads)
+    finally:
+        LOAD_DEADLINE.reset(token)
+
+
+def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+    """Run ``run_layer``'s steps, with ``LOAD_DEADLINE`` already set for this load."""
     layer, state = loads[0].layer, loads[0].state
-    run = LayerRun(engine, start_run(engine, layer, state))
+    try:
+        run_id = start_run(engine, layer, state)
+    except SQLAlchemyError:
+        log.exception("load_not_started", layer=layer, state=state)
+        raise
+    run = LayerRun(engine, run_id)
     run_log = log.bind(layer=layer, state=state, run_id=run.run_id)
     run_log.info("load_started", sources=len(loads))
     try:
@@ -429,11 +694,18 @@ def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
         run_log.info("load_succeeded", rows_loaded=rows_loaded, source_version=source_version)
     except BaseException as error:
         # BaseException so Ctrl+C is recorded too, instead of leaving a 'running' row.
-        finish_run(engine, run.run_id, status="failed", error=readable_error(error))
+        # Logged first: when the database is down, recording the failure fails too.
         run_log.exception("load_failed")
+        try:
+            finish_run(engine, run.run_id, status="failed", error=readable_error(error))
+        except SQLAlchemyError:
+            run_log.exception("load_failure_not_recorded")
         raise
     finally:
-        drop_staged(engine, {name for _, name in run.staged})
+        try:
+            drop_staged(engine, {name for _, name in run.staged})
+        except SQLAlchemyError:
+            run_log.exception("staging_tables_not_dropped")
     return run.downloaded
 
 
@@ -532,23 +804,24 @@ def download_share_file(
     Returns:
         Path to the kept file.
     """
-    kept = kept_download(key)
-    if kept.exists():
-        if on_progress is not None:
-            size = kept.stat().st_size
-            on_progress(size, size)
-        return kept
+    with download_lock(key):
+        kept = kept_download(key)
+        if kept.exists():
+            if on_progress is not None:
+                size = kept.stat().st_size
+                on_progress(size, size)
+            return kept
 
-    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    unfinished = kept.with_suffix(".part")
-    try:
-        with stream_file(share, name) as response:
-            write_download(response, unfinished, on_progress)
-    except BaseException:
-        unfinished.unlink(missing_ok=True)
-        raise
-    unfinished.rename(kept)
-    return kept
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        unfinished = kept.with_suffix(".part")
+        try:
+            with stream_file(share, name) as response:
+                write_download(response, unfinished, on_progress)
+        except BaseException:
+            unfinished.unlink(missing_ok=True)
+            raise
+        unfinished.rename(kept)
+        return kept
 
 
 def find_layer(
@@ -626,30 +899,35 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
     Raises:
         LoadError: The link did not return the file.
     """
-    kept = kept_download(url)
-    version_file = kept.with_suffix(".version")
-    if kept.exists():
-        if on_progress is not None:
-            size = kept.stat().st_size
-            on_progress(size, size)
-        version = version_file.read_text() if version_file.exists() else ""
-        return kept, version or None
+    with download_lock(url):
+        kept = kept_download(url)
+        version_file = kept.with_suffix(".version")
+        if kept.exists():
+            if on_progress is not None:
+                size = kept.stat().st_size
+                on_progress(size, size)
+            version = version_file.read_text() if version_file.exists() else ""
+            return kept, version or None
 
-    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    unfinished = kept.with_suffix(".part")
-    try:
-        with httpx.stream("GET", url, follow_redirects=True, timeout=DOWNLOAD_TIMEOUT) as response:
-            if response.is_error:
-                raise LoadError(f"Download failed: HTTP {response.status_code} from {url}")
-            source_version = response.headers.get("last-modified") or response.headers.get("etag")
-            write_download(response, unfinished, on_progress)
-    except BaseException:
-        unfinished.unlink(missing_ok=True)
-        raise
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        unfinished = kept.with_suffix(".part")
+        try:
+            with httpx.stream(
+                "GET", url, follow_redirects=True, timeout=DOWNLOAD_TIMEOUT
+            ) as response:
+                if response.is_error:
+                    raise LoadError(f"Download failed: HTTP {response.status_code} from {url}")
+                source_version = response.headers.get("last-modified") or response.headers.get(
+                    "etag"
+                )
+                write_download(response, unfinished, on_progress)
+        except BaseException:
+            unfinished.unlink(missing_ok=True)
+            raise
 
-    version_file.write_text(source_version or "")
-    unfinished.rename(kept)
-    return kept, source_version
+        version_file.write_text(source_version or "")
+        unfinished.rename(kept)
+        return kept, source_version
 
 
 def write_download(response: httpx.Response, path: Path, on_progress: Counted | None) -> None:
@@ -664,8 +942,11 @@ def write_download(response: httpx.Response, path: Path, on_progress: Counted | 
     length = response.headers.get("content-length")
     total = int(length) if length is not None and length.isdigit() else None
     reported_at = time.monotonic()
+    ends = deadline()
     with path.open("wb") as file:
         for chunk in response.iter_raw():
+            if time.monotonic() > ends:
+                raise LoadError(too_long_message())
             file.write(chunk)
             if on_progress is not None and time.monotonic() - reported_at >= PROGRESS_INTERVAL:
                 on_progress(response.num_bytes_downloaded, total)
@@ -847,6 +1128,12 @@ def stage(
 HTTP_RETRIES = "3"
 HTTP_RETRY_DELAY = "10"
 
+# GDAL cancels a web request that can't connect in this many seconds, or that averages
+# under GDAL_LOW_SPEED_LIMIT bytes a second over GDAL_LOW_SPEED_TIME seconds.
+GDAL_CONNECT_TIMEOUT = "60"
+GDAL_LOW_SPEED_TIME = "300"
+GDAL_LOW_SPEED_LIMIT = "1"
+
 # GDAL error lines that are never the reason a load failed.
 GDAL_NOISE = ("cannot open shared object file",)
 
@@ -912,29 +1199,49 @@ def run_gdal(
         "PGPASSWORD": password.get_secret_value() if password else "",
         "GDAL_HTTP_MAX_RETRY": HTTP_RETRIES,
         "GDAL_HTTP_RETRY_DELAY": HTTP_RETRY_DELAY,
+        "GDAL_HTTP_CONNECTTIMEOUT": GDAL_CONNECT_TIMEOUT,
+        "GDAL_HTTP_LOW_SPEED_TIME": GDAL_LOW_SPEED_TIME,
+        "GDAL_HTTP_LOW_SPEED_LIMIT": GDAL_LOW_SPEED_LIMIT,
     }
-    if on_progress is None:
-        result = subprocess.run(  # noqa: S603
-            [executable, *arguments], env=environment, capture_output=True, text=True
-        )
-        if result.returncode != 0:
-            raise LoadError(explain_gdal_error(result.stderr))
-        return result.stdout
+    seconds_left = deadline() - time.monotonic()
+    if seconds_left <= 0:
+        raise LoadError(too_long_message())
+    progress = [] if on_progress is None else ["-progress"]
 
-    # Errors go to a file, so a tool that prints many warnings can't fill the pipe and
-    # stop while its progress is being read.
-    with tempfile.TemporaryFile() as errors:
+    # Output goes to files, so a tool that prints a lot can't fill a pipe and stop.
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         process: subprocess.Popen[bytes] = subprocess.Popen(  # noqa: S603
-            [executable, *arguments, "-progress"],
+            [executable, *arguments, *progress],
             env=environment,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.PIPE if on_progress is not None else output,
             stderr=errors,
             bufsize=0,
+            start_new_session=True,
         )
-        printed = read_progress(process.stdout, on_progress) if process.stdout else ""
-        exit_code = process.wait()
+        # Stops the tool, and anything it started, at the load's deadline. Its output then
+        # ends, so reading its progress stops too.
+        timed_out = threading.Event()
+
+        def stop() -> None:
+            timed_out.set()
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+
+        stopper = threading.Timer(seconds_left, stop)
+        stopper.start()
+        try:
+            if on_progress is not None and process.stdout is not None:
+                printed = read_progress(process.stdout, on_progress)
+            exit_code = process.wait()
+        finally:
+            stopper.cancel()
+        if on_progress is None:
+            output.seek(0)
+            printed = output.read().decode(errors="replace")
         errors.seek(0)
         error_text = errors.read().decode(errors="replace")
+    if timed_out.is_set():
+        raise LoadError(too_long_message())
     if exit_code != 0:
         raise LoadError(explain_gdal_error(error_text))
     return printed
@@ -1154,6 +1461,9 @@ def swap(engine: Engine, layer: str, state: str, staged: Sequence[tuple[Load, st
             loaded.
     """
     with engine.begin() as connection:
+        # One swap of a layer at a time, so two states loading at once don't both create
+        # the table or add the same column. Released when the transaction ends.
+        connection.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
         staged_tables = [
             Table(name, MetaData(), schema=STAGING_SCHEMA, autoload_with=connection)
             for _, name in staged
