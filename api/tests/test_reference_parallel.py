@@ -1,0 +1,262 @@
+"""Tests for running loads at the same time (ADR 0018).
+
+Most tests replace ``run_layer`` with a stand-in that only records when each load starts
+and ends, so they check the order and overlap of loads without downloading anything.
+"""
+
+import threading
+import time
+from collections.abc import Callable, Sequence
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import Engine, create_engine
+
+from src.core.config import settings
+from src.reference import load
+from src.reference.load import Load, LoadsFailedError, run_loads
+
+# Long enough for every load that should overlap to start, short enough to fail fast.
+WAIT = 10.0
+
+# An engine that never connects; the stand-in for run_layer never uses it.
+ENGINE = create_engine("postgresql+psycopg://nobody@localhost/nothing")
+
+
+def plan(layer: str, state: str, host: str, file_name: str = "data.zip") -> list[Load]:
+    """Return one layer and state's loads: one file source on ``host``."""
+    return [
+        Load(
+            layer=layer,
+            state=state,
+            url=f"https://{host}/{file_name}",
+            access_type="file",
+            format="ESRI Shapefile",
+            source_layer=None,
+            keep={},
+            clip_to_state=False,
+        )
+    ]
+
+
+class Timeline:
+    """Record when each load starts and ends, and how many run at once.
+
+    Attributes:
+        events: ``("start" or "end", layer, state)`` in the order they happened.
+        most_at_once: The most loads running at the same time, overall and per host.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str, str]] = []
+        self.most_at_once: dict[str, int] = {}
+        self._running: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def _count(self, keys: Sequence[str], change: int) -> None:
+        for key in keys:
+            self._running[key] = self._running.get(key, 0) + change
+            self.most_at_once[key] = max(self.most_at_once.get(key, 0), self._running[key])
+
+    def start(self, loads: Sequence[Load]) -> None:
+        """Record that a load started."""
+        host = loads[0].url.split("/")[2]
+        with self._lock:
+            self.events.append(("start", loads[0].layer, loads[0].state))
+            self._count(["all", host], 1)
+
+    def end(self, loads: Sequence[Load]) -> None:
+        """Record that a load ended."""
+        host = loads[0].url.split("/")[2]
+        with self._lock:
+            self.events.append(("end", loads[0].layer, loads[0].state))
+            self._count(["all", host], -1)
+
+
+@pytest.fixture
+def timeline(monkeypatch: pytest.MonkeyPatch) -> tuple[Timeline, list[Callable[[], object]]]:
+    """Replace ``run_layer`` with a stand-in that records each load and runs ``during``.
+
+    Returns:
+        The timeline, and a list of steps each load runs while it's "running". Tests add
+        steps to it, such as waiting at a barrier.
+    """
+    recorded = Timeline()
+    during: list[Callable[[], object]] = []
+
+    def stand_in(_engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+        recorded.start(loads)
+        try:
+            for step in during:
+                step()
+        finally:
+            recorded.end(loads)
+        return []
+
+    monkeypatch.setitem(vars(load), "run_layer", stand_in)
+    return recorded, during
+
+
+def test_loads_from_different_links_run_together(
+    timeline: tuple[Timeline, list[Callable[[], object]]],
+) -> None:
+    """Loads from different links on different hosts run at the same time."""
+    recorded, during = timeline
+    both_running = threading.Barrier(2, timeout=WAIT)
+    during.append(both_running.wait)
+
+    run_loads(ENGINE, [plan("hydro.dams", "TX", "a.test"), plan("hydro.dams", "LA", "b.test")])
+
+    assert recorded.most_at_once["all"] == 2
+
+
+def test_host_limits(
+    timeline: tuple[Timeline, list[Callable[[], object]]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host with its own limit never has more loads running than that limit."""
+    recorded, during = timeline
+    monkeypatch.setattr(settings, "reference_host_load_limits", {"one.test": 1, "two.test": 2})
+    during.append(partial(time.sleep, 0.1))
+
+    run_loads(
+        ENGINE,
+        [
+            *(plan(f"land.layer_{number}", "TX", "one.test") for number in range(3)),
+            *(plan(f"hydro.layer_{number}", "TX", "two.test") for number in range(4)),
+        ],
+    )
+
+    assert recorded.most_at_once["one.test"] == 1
+    assert recorded.most_at_once["two.test"] == 2
+
+
+def test_total_limit_holds_across_requests(
+    timeline: tuple[Timeline, list[Callable[[], object]]],
+) -> None:
+    """Two requests at once never run more loads together than the total limit."""
+    recorded, during = timeline
+    limit = settings.reference_max_loads
+    at_the_limit = threading.Barrier(limit, timeout=WAIT)
+    during.append(at_the_limit.wait)
+
+    def request(state: str) -> None:
+        run_loads(
+            ENGINE, [plan("hydro.dams", state, f"{state}-{number}.test") for number in range(limit)]
+        )
+
+    threads = [threading.Thread(target=request, args=(state,)) for state in ("TX", "LA")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert recorded.most_at_once["all"] == limit
+    assert len([event for event in recorded.events if event[0] == "end"]) == 2 * limit
+
+
+def test_state_outlines_load_first(
+    timeline: tuple[Timeline, list[Callable[[], object]]],
+) -> None:
+    """Every ``boundaries.states`` load ends before any other load in the request starts."""
+    recorded, _ = timeline
+
+    run_loads(
+        ENGINE,
+        [
+            plan("boundaries.counties", "TX", "census.test", "county.zip"),
+            plan("boundaries.states", "TX", "census.test", "state.zip"),
+            plan("hydro.dams", "TX", "bts.test"),
+            plan("boundaries.states", "LA", "census.test", "state.zip"),
+        ],
+    )
+
+    last_outline = max(
+        index
+        for index, (kind, layer, _) in enumerate(recorded.events)
+        if kind == "end" and layer == "boundaries.states"
+    )
+    first_other = min(
+        index
+        for index, (kind, layer, _) in enumerate(recorded.events)
+        if kind == "start" and layer != "boundaries.states"
+    )
+    assert last_outline < first_other
+
+
+def test_failed_loads_still_listed_in_request_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When loads run together, the error lists every failed load in the order asked."""
+
+    def failing(_engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+        if loads[0].state != "TX":
+            raise load.LoadError("source is down")
+        return []
+
+    monkeypatch.setitem(vars(load), "run_layer", failing)
+
+    with pytest.raises(LoadsFailedError) as raised:
+        run_loads(
+            ENGINE,
+            [
+                plan("hydro.dams", "OK", "a.test"),
+                plan("hydro.dams", "TX", "b.test"),
+                plan("hydro.dams", "LA", "c.test"),
+            ],
+        )
+
+    assert raised.value.failed == ["hydro.dams:OK", "hydro.dams:LA"]
+
+
+class CountingHandler(SimpleHTTPRequestHandler):
+    """Serve files and count the GET requests, slowly enough for requests to overlap."""
+
+    requests = 0
+    count_lock = threading.Lock()
+
+    def do_GET(self) -> None:
+        """Count the request, wait a little, then serve the file."""
+        with CountingHandler.count_lock:
+            CountingHandler.requests += 1
+        time.sleep(0.2)
+        super().do_GET()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Keep the test output quiet."""
+
+
+def test_shared_link_downloads_once(tmp_path: Path) -> None:
+    """Five loads asking for the same link at once download it once and share the file."""
+    (tmp_path / "county.zip").write_bytes(b"county data")
+    CountingHandler.requests = 0
+    http_server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), partial(CountingHandler, directory=str(tmp_path))
+    )
+    serving = threading.Thread(target=http_server.serve_forever, daemon=True)
+    serving.start()
+    url = f"http://127.0.0.1:{http_server.server_port}/county.zip"
+    paths: list[Path] = []
+    paths_lock = threading.Lock()
+
+    def download() -> None:
+        path, _ = load.download(url)
+        with paths_lock:
+            paths.append(path)
+
+    try:
+        threads = [threading.Thread(target=download) for _ in range(5)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        http_server.shutdown()
+        http_server.server_close()
+        load.delete_download(url)
+
+    assert CountingHandler.requests == 1
+    assert len(set(paths)) == 1
+    assert len(paths) == 5

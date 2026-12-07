@@ -717,6 +717,67 @@ def test_failed_load_keeps_the_download(clean_engine: Engine, server: tuple[Path
     assert kept_downloads() == []
 
 
+def test_one_layer_loads_two_states_at_once(
+    clean_engine: Engine, server: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two states of a new layer load at the same time from one download, and both land."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_county", COUNTIES)
+    add_source(
+        clean_engine,
+        layer="boundaries.counties",
+        download_url=f"{base_url}/tl_2026_us_county.zip",
+        keep={"STATEFP": ["{fips}"]},
+    )
+    both_swapping = threading.Barrier(2, timeout=10)
+    real_swap = load.swap
+
+    def swap_together(*arguments: Any) -> int:
+        both_swapping.wait()
+        return real_swap(*arguments)
+
+    monkeypatch.setitem(vars(load), "swap", swap_together)
+
+    load_states(clean_engine, "boundaries.counties", ["TX", "LA"])
+
+    counties = loaded_table("boundaries.counties", "state", "name")
+    assert rows(
+        clean_engine, select(counties.c.state, counties.c.name).order_by(counties.c.name)
+    ) == [
+        ("LA", "East Baton Rouge"),
+        ("TX", "Harris"),
+        ("TX", "Travis"),
+    ]
+    assert kept_downloads() == []
+
+
+def test_shared_download_is_kept_when_one_of_its_loads_fails(
+    clean_engine: Engine, server: tuple[Path, str]
+) -> None:
+    """A download two loads share is kept when one of them fails, for the next load."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_state", STATES)
+    url = f"{base_url}/tl_2026_us_state.zip"
+    add_source(
+        clean_engine, layer="boundaries.states", download_url=url, keep={"STUSPS": ["{state}"]}
+    )
+    add_source(
+        clean_engine, layer="boundaries.counties", download_url=url, keep={"USPS": ["{state}"]}
+    )
+
+    with pytest.raises(LoadsFailedError) as raised:
+        run_loads(
+            clean_engine,
+            [
+                plan_loads(clean_engine, "boundaries.states", "TX"),
+                plan_loads(clean_engine, "boundaries.counties", "TX"),
+            ],
+        )
+
+    assert raised.value.failed == ["boundaries.counties:TX"]
+    assert kept_downloads()
+
+
 def database_down(*_arguments: object, **_options: object) -> None:
     """Raise what SQLAlchemy raises when the database connection has dropped."""
     raise OperationalError("UPDATE public.load_runs", {}, Exception("SSL error: unexpected eof"))
