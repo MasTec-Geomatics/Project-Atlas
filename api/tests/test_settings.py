@@ -236,6 +236,7 @@ print(json.dumps({
     "max": settings.reference_max_loads,
     "per_host": settings.reference_loads_per_host,
     "hosts": settings.reference_host_load_limits,
+    "timeout": settings.reference_load_timeout,
 }))
 """
 
@@ -255,6 +256,7 @@ def test_host_load_limits_are_read_as_json(tmp_path: Path) -> None:
         "max": 6,
         "per_host": 2,
         "hosts": {"mft.rrc.texas.gov": 1, "www2.census.gov": 5},
+        "timeout": 21600,
     }
 
 
@@ -266,3 +268,11 @@ def test_host_load_limit_below_one_stops_startup(tmp_path: Path) -> None:
 
     assert result.returncode != 0
     assert "reference_host_load_limits" in result.stderr
+
+
+def test_load_timeout_of_zero_stops_startup(tmp_path: Path) -> None:
+    """A load deadline of 0 seconds would fail every load, so it stops the API from starting."""
+    result = read_settings(LOAD_LIMITS_CODE, tmp_path, REFERENCE_LOAD_TIMEOUT="0")
+
+    assert result.returncode != 0
+    assert "reference_load_timeout" in result.stderr
