@@ -17,8 +17,9 @@ from sqlalchemy import Engine, insert
 
 from src.app import app
 from src.reference import api
-from src.reference.load import Load, LoadError
+from src.reference.load import Load, LoadError, LoadsFailedError
 from src.reference.models.public import LoadRun, Source
+from tests.logs import RecordingLogger
 
 client = TestClient(app)
 
@@ -175,6 +176,33 @@ def test_failed_load_does_not_break_the_response(
     response = client.post(URL, json=[{"layer": "hydro.wetlands", "state": "TX"}])
 
     assert response.status_code == 202
+
+
+def test_failed_background_loads_are_listed(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The background warning names only the loads that failed, and how many there were."""
+    add_source(api_engine, "hydro.wetlands")
+    add_source(api_engine, "boundaries.counties")
+    recorder = RecordingLogger()
+    monkeypatch.setitem(vars(api), "log", recorder)
+
+    def one_failed(_engine: Engine, _plans: Sequence[Sequence[Load]]) -> None:
+        raise LoadsFailedError("hydro.wetlands in TX failed: source is down", ["hydro.wetlands:TX"])
+
+    monkeypatch.setitem(vars(api), "run_loads", one_failed)
+
+    client.post(
+        URL,
+        json=[
+            {"layer": "hydro.wetlands", "state": "TX"},
+            {"layer": "boundaries.counties", "state": "TX"},
+        ],
+    )
+
+    warning = recorder.find("background_load_failed")
+    assert (warning["failed"], warning["total"]) == (["hydro.wetlands:TX"], 2)
+    assert "loads" not in warning
 
 
 def add_run(engine: Engine, layer: str, state: str, status: str, started: datetime) -> None:

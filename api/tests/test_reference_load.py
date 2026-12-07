@@ -34,12 +34,13 @@ from sqlalchemy import (
 )
 from sqlalchemy import column as sql_column
 from sqlalchemy import table as sql_table
-from sqlalchemy.exc import DataError
+from sqlalchemy.exc import DataError, OperationalError
 from sqlalchemy.schema import DropView
 
 from src.reference import load
 from src.reference.load import (
     LoadError,
+    LoadsFailedError,
     check_link,
     explain_gdal_error,
     fill,
@@ -48,6 +49,7 @@ from src.reference.load import (
     run_loads,
 )
 from src.reference.models.public import LoadRun, Source, SourceCheck
+from tests.logs import RecordingLogger
 
 # Schemas that hold layer tables.
 LAYER_SCHEMAS = ("boundaries", "hydro", "energy", "storage")
@@ -713,6 +715,77 @@ def test_failed_load_keeps_the_download(clean_engine: Engine, server: tuple[Path
     states = loaded_table("boundaries.states", "name")
     assert rows(clean_engine, select(states.c.name)) == [("Texas",)]
     assert kept_downloads() == []
+
+
+def database_down(*_arguments: object, **_options: object) -> None:
+    """Raise what SQLAlchemy raises when the database connection has dropped."""
+    raise OperationalError("UPDATE public.load_runs", {}, Exception("SSL error: unexpected eof"))
+
+
+def test_failure_is_logged_when_the_database_is_down(
+    clean_engine: Engine, server: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed load is logged even when its failure can't be recorded in ``load_runs``."""
+    _, base_url = server
+    add_source(clean_engine, layer="boundaries.states", download_url=f"{base_url}/missing.zip")
+    recorder = RecordingLogger()
+    monkeypatch.setitem(vars(load), "log", recorder)
+    monkeypatch.setitem(vars(load), "finish_run", database_down)
+
+    with pytest.raises(LoadError, match="404"):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+
+    assert recorder.events()[-2:] == ["load_failed", "load_failure_not_recorded"]
+    failed = recorder.find("load_failed")
+    assert (failed["layer"], failed["state"], failed["exc_info"]) == (
+        "boundaries.states",
+        "TX",
+        True,
+    )
+
+
+def test_load_that_cannot_start_is_logged(
+    clean_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A load whose run can't be recorded in ``load_runs`` is logged with its layer and state."""
+    add_source(clean_engine, layer="boundaries.states", download_url="https://example.com/s.zip")
+    recorder = RecordingLogger()
+    monkeypatch.setitem(vars(load), "log", recorder)
+    monkeypatch.setitem(vars(load), "start_run", database_down)
+
+    with pytest.raises(LoadError, match=r"boundaries\.states in TX failed"):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+
+    not_started = recorder.find("load_not_started")
+    assert (not_started["layer"], not_started["state"], not_started["exc_info"]) == (
+        "boundaries.states",
+        "TX",
+        True,
+    )
+
+
+def test_failed_loads_are_listed(clean_engine: Engine, server: tuple[Path, str]) -> None:
+    """The error after a run lists only the layer and state pairs that failed."""
+    folder, base_url = server
+    write_zip(folder, "tl_2026_us_state", STATES)
+    add_source(clean_engine, layer="hydro.wetlands", download_url=f"{base_url}/missing.zip")
+    add_source(
+        clean_engine,
+        layer="boundaries.states",
+        download_url=f"{base_url}/tl_2026_us_state.zip",
+        keep={"STUSPS": ["{state}"]},
+    )
+
+    with pytest.raises(LoadsFailedError) as raised:
+        run_loads(
+            clean_engine,
+            [
+                plan_loads(clean_engine, "boundaries.states", "TX"),
+                plan_loads(clean_engine, "hydro.wetlands", "TX"),
+            ],
+        )
+
+    assert raised.value.failed == ["hydro.wetlands:TX"]
 
 
 def current_run(engine: Engine) -> list[tuple[object, ...]]:
