@@ -81,7 +81,8 @@ RRC_WELLS = "https://mft.rrc.texas.gov/link/d551fb20-442e-4b67-84fa-ac3f23ecabb4
 RRC_SURVEY = "https://mft.rrc.texas.gov/link/7bee2b33-4d7c-45a6-b3bc-61215f214c3c"
 RRC_BASE = "https://mft.rrc.texas.gov/link/8b375643-f251-40d0-936d-b16f21f38ded"
 
-# Features read at a time from layers whose features are too large for a full page.
+# Features read at a time from layers whose features are too large for a full page, such
+# as statewide geology, flood zones, and critical habitat.
 SMALL_PAGE = 100
 
 # TWDB's well services fail any query that asks for their date field, so each lists
@@ -218,8 +219,10 @@ SOURCES = [
     file_source(
         "hydro.waterbodies", USGS_3DHP, "GPKG", source_layer="waterbody", clip_to_state=True
     ),
-    service_source("hydro.flood_fema", query(f"{FEMA}/28", "DFIRM_ID LIKE '{fips}%'")),
-    texas("hydro.flood_ble", f"{EBFE}/8"),
+    service_source(
+        "hydro.flood_fema", query(f"{FEMA}/28", "DFIRM_ID LIKE '{fips}%'", page_by="OBJECTID")
+    ),
+    texas("hydro.flood_ble", f"{EBFE}/8", page_by="OBJECTID"),
     texas("hydro.stream_segments", f"{TCEQ}/2"),
     texas("hydro.stream_segment_areas", f"{TCEQ}/1"),
     texas("hydro.assessment_units", f"{TCEQ}/3"),
@@ -264,9 +267,15 @@ SOURCES = [
         clip_to_state=True,
     ),
     # Environment
-    service_source("environment.critical_habitat", query(f"{USFWS_HABITAT}/0"), clip_to_state=True),
     service_source(
-        "environment.critical_habitat_proposed", query(f"{USFWS_HABITAT}/2"), clip_to_state=True
+        "environment.critical_habitat",
+        query(f"{USFWS_HABITAT}/0", page_by="OBJECTID"),
+        clip_to_state=True,
+    ),
+    service_source(
+        "environment.critical_habitat_proposed",
+        query(f"{USFWS_HABITAT}/2", page_by="OBJECTID"),
+        clip_to_state=True,
     ),
     service_source(
         "environment.superfund_sites",
