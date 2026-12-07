@@ -334,3 +334,36 @@ def test_a_busy_host_does_not_hold_up_other_hosts(monkeypatch: pytest.MonkeyPatc
             other_request.join()
 
     assert started_while_busy
+
+
+def test_every_source_host_keeps_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A load with sources on two servers counts against both servers' limits.
+
+    One load reads from ``mixed-a.test`` and ``mixed-b.test``; another reads only from
+    ``mixed-b.test``, whose limit is 1. They never read from ``mixed-b.test`` at once.
+    """
+    monkeypatch.setitem(vars(load), "HOST_LOAD_LIMITS", {"mixed-b.test": 1})
+    running_on_b = 0
+    most_on_b = 0
+    count_lock = threading.Lock()
+
+    def stand_in(_engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+        nonlocal running_on_b, most_on_b
+        on_b = any(source.url.startswith("https://mixed-b.test/") for source in loads)
+        with count_lock:
+            running_on_b += on_b
+            most_on_b = max(most_on_b, running_on_b)
+        time.sleep(0.2)
+        with count_lock:
+            running_on_b -= on_b
+        return []
+
+    monkeypatch.setitem(vars(load), "run_layer", stand_in)
+    both_hosts = [
+        *plan("hydro.dams", "TX", "mixed-a.test", "dams.zip"),
+        *plan("hydro.dams", "TX", "mixed-b.test", "more-dams.zip"),
+    ]
+
+    run_loads(ENGINE, [both_hosts, plan("hydro.wetlands", "TX", "mixed-b.test")])
+
+    assert most_on_b == 1
