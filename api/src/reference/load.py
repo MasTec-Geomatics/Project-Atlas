@@ -465,7 +465,8 @@ class LinkUsers:
             downloaded: The link and download key of each file it downloaded.
             succeeded: Whether the load succeeded.
         """
-        unused: list[str] = []
+        # Deleted while holding the lock, so a request can't count itself as a user and
+        # find the kept file between the last-user check and the delete.
         with self._lock:
             for url, key in downloaded:
                 self._keys[url].add(key)
@@ -477,11 +478,10 @@ class LinkUsers:
                     continue
                 keys = self._keys.pop(url, set())
                 if url not in self._failed:
-                    unused.extend(keys)
+                    for key in keys:
+                        delete_download(key)
                 self._failed.discard(url)
                 del self._users[url]
-        for key in unused:
-            delete_download(key)
 
 
 LINKS = LinkUsers()
