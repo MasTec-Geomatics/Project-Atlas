@@ -260,3 +260,33 @@ def test_shared_link_downloads_once(tmp_path: Path) -> None:
     assert CountingHandler.requests == 1
     assert len(set(paths)) == 1
     assert len(paths) == 5
+
+
+def test_new_users_of_a_link_wait_while_its_download_is_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request can't take a link's kept file while the last load is deleting it.
+
+    Otherwise the new request finds the file, and the earlier one deletes it under it.
+    """
+    links = load.LinkUsers()
+    finishing = plan("boundaries.counties", "TX", "census.test", "county.zip")
+    url = finishing[0].url
+    links.add([finishing])
+    registered = threading.Event()
+    registered_during_delete: list[bool] = []
+
+    def register_again() -> None:
+        links.add([plan("boundaries.counties", "LA", "census.test", "county.zip")])
+        registered.set()
+
+    def deleting(_key: str) -> None:
+        threading.Thread(target=register_again).start()
+        registered_during_delete.append(registered.wait(0.5))
+
+    monkeypatch.setitem(vars(load), "delete_download", deleting)
+
+    links.finish(finishing, [(url, url)], succeeded=True)
+
+    assert registered.wait(WAIT)
+    assert registered_during_delete == [False]
