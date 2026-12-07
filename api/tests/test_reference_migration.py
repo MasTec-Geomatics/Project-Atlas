@@ -34,7 +34,7 @@ LAYER_SCHEMAS = [schema for schema in SCHEMAS if schema != "staging"]
 LOAD_RUN_STATUSES = ["running", "succeeded", "failed"]
 
 # How many sources the migration adds, and how many of them are RRC county shares.
-SOURCE_COUNT = 114
+SOURCE_COUNT = 112
 RRC_SHARE_COUNT = 21
 
 # The current USGS 3DHP release, the source of flowlines and waterbodies.
@@ -149,6 +149,26 @@ def test_every_source_is_added(reference_engine: Engine) -> None:
 
     assert count == SOURCE_COUNT
     assert disabled == 0
+
+
+def test_boundaries_have_only_federal_sources(reference_engine: Engine) -> None:
+    """Boundaries come only from the federal Census files, with no state copies of them.
+
+    The TxDOT and TxGIO city limits held the same cities as ``boundaries.places``.
+    """
+    remigrate(reference_engine)
+    with reference_engine.connect() as connection:
+        boundaries = connection.execute(
+            select(Source.layer, Source.state)
+            .where(Source.layer.startswith("boundaries."))
+            .order_by(Source.layer)
+        ).all()
+
+    assert boundaries == [
+        ("boundaries.counties", None),
+        ("boundaries.places", None),
+        ("boundaries.states", None),
+    ]
 
 
 def test_rrc_sources_are_county_shares(reference_engine: Engine) -> None:
