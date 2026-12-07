@@ -367,3 +367,36 @@ def test_every_source_host_keeps_its_limit(monkeypatch: pytest.MonkeyPatch) -> N
     run_loads(ENGINE, [both_hosts, plan("hydro.wetlands", "TX", "mixed-b.test")])
 
     assert most_on_b == 1
+
+
+def test_load_threads_stay_within_the_total_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A request naming many servers never runs more threads than the total load limit.
+
+    Each pair reads from its own server, so a thread per server would mean one thread
+    per pair.
+    """
+    release = threading.Event()
+    running = threading.Semaphore(0)
+
+    def stand_in(_engine: Engine, _loads: Sequence[Load]) -> list[tuple[str, str]]:
+        running.release()
+        release.wait(WAIT)
+        return []
+
+    monkeypatch.setitem(vars(load), "run_layer", stand_in)
+    limit = settings.reference_max_loads
+    plans = [plan("hydro.dams", "TX", f"server-{number}.test") for number in range(50)]
+    threads_before = threading.active_count()
+    request = threading.Thread(target=run_loads, args=(ENGINE, plans))
+
+    request.start()
+    try:
+        for _ in range(limit):
+            assert running.acquire(timeout=WAIT)
+        time.sleep(0.2)
+        load_threads = threading.active_count() - threads_before - 1
+    finally:
+        release.set()
+        request.join()
+
+    assert load_threads == limit
