@@ -118,7 +118,7 @@ def test_host_limits(
 ) -> None:
     """A host with its own limit never has more loads running than that limit."""
     recorded, during = timeline
-    monkeypatch.setattr(settings, "reference_host_load_limits", {"one.test": 1, "two.test": 2})
+    monkeypatch.setitem(vars(load), "HOST_LOAD_LIMITS", {"one.test": 1, "two.test": 2})
     during.append(partial(time.sleep, 0.1))
 
     run_loads(

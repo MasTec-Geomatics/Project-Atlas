@@ -18,6 +18,7 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServe
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import (
@@ -473,17 +474,15 @@ def test_one_download_for_states_sharing_a_file(
         keep={"STUSPS": ["{state}"]},
     )
     downloads: list[str] = []
-    real_download = load.download
+    real_write_download = load.write_download
 
-    def counting_download(
-        source_url: str,
-        on_progress: load.Counted | None = None,
-    ) -> tuple[Path, str | None]:
-        if not load.kept_download(source_url).exists():
-            downloads.append(source_url)
-        return real_download(source_url, on_progress)
+    def counting_write_download(
+        response: httpx.Response, path: Path, on_progress: load.Counted | None
+    ) -> None:
+        downloads.append(str(response.url))
+        real_write_download(response, path, on_progress)
 
-    monkeypatch.setitem(vars(load), "download", counting_download)
+    monkeypatch.setitem(vars(load), "write_download", counting_write_download)
 
     load_states(clean_engine, "boundaries.states", ["TX", "LA"])
 

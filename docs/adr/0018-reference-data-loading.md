@@ -66,6 +66,23 @@ through these steps together, so the file is downloaded and staged once:
 
 If the download or staging fails, every state that uses that link is recorded as `failed`.
 
+### Loads at the Same Time
+
+Several loads run at once, in one pool shared by every load request:
+
+- **Overall limit:** at most `REFERENCE_MAX_LOADS` loads run at once (default 4), across every request. Each running
+  load holds a database connection while it copies, and the cluster's connections are shared with the API and QGIS.
+- **Provider limit:** at most `REFERENCE_LOADS_PER_HOST` loads run at once against one provider's server (default 3).
+  `REFERENCE_HOST_LOAD_LIMITS` sets a server's own limit; the RRC (`mft.rrc.texas.gov`) gets 1, because it refuses
+  connections when it gets more.
+- **One download per link:** loads that share a link, such as five states' counties from one national file, wait while
+  the first one downloads it, then all read the same kept file at once. The download is deleted after the last load
+  using it finishes, unless one of them failed.
+- **State outlines first:** `boundaries.states` loads finish before any other load in the request starts, because loads
+  cut at the state line read the outlines.
+- **One swap per layer at a time:** two states of the same layer can stage at once, but their swaps take turns, so they
+  don't both create the table or add the same column.
+
 ### Checking a Link
 
 `POST /api/v1/reference/sources/check` opens a link with `ogrinfo` before it's saved. It returns the format, the layers
