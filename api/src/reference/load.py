@@ -154,6 +154,18 @@ class LoadError(Exception):
     """A load failed for a reason the maintainer has to look at."""
 
 
+class LoadsFailedError(LoadError):
+    """One or more loads in a run failed.
+
+    Attributes:
+        failed: Each failed load as ``layer:state``, such as ``hydro.wetlands:TX``.
+    """
+
+    def __init__(self, message: str, failed: Sequence[str]) -> None:
+        super().__init__(message)
+        self.failed = list(failed)
+
+
 @dataclass(frozen=True)
 class Load:
     """One source of one layer for one state, filled in for that state.
@@ -289,22 +301,25 @@ def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
         plans: The loads for each layer and state, from ``plan_loads``.
 
     Raises:
-        LoadError: One or more loads failed. Each is recorded as ``failed``, and the
-            loads after it still run.
+        LoadsFailedError: One or more loads failed. Each is recorded as ``failed``, and
+            the loads after it still run.
     """
+    messages: list[str] = []
     failed: list[str] = []
     for index, loads in enumerate(plans):
         try:
             downloaded = run_layer(engine, loads)
         except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
-            failed.append(f"{loads[0].layer} in {loads[0].state} failed: {readable_error(error)}")
+            layer, state = loads[0].layer, loads[0].state
+            messages.append(f"{layer} in {state} failed: {readable_error(error)}")
+            failed.append(f"{layer}:{state}")
             continue
         later = {load.url for remaining in plans[index + 1 :] for load in remaining}
         for url, key in downloaded:
             if url not in later:
                 delete_download(key)
     if failed:
-        raise LoadError("; ".join(failed))
+        raise LoadsFailedError("; ".join(messages), failed)
 
 
 def readable_error(error: BaseException) -> str:
@@ -402,7 +417,12 @@ def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
             ``failed``, and the layer's rows are unchanged.
     """
     layer, state = loads[0].layer, loads[0].state
-    run = LayerRun(engine, start_run(engine, layer, state))
+    try:
+        run_id = start_run(engine, layer, state)
+    except SQLAlchemyError:
+        log.exception("load_not_started", layer=layer, state=state)
+        raise
+    run = LayerRun(engine, run_id)
     run_log = log.bind(layer=layer, state=state, run_id=run.run_id)
     run_log.info("load_started", sources=len(loads))
     try:
@@ -429,11 +449,18 @@ def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
         run_log.info("load_succeeded", rows_loaded=rows_loaded, source_version=source_version)
     except BaseException as error:
         # BaseException so Ctrl+C is recorded too, instead of leaving a 'running' row.
-        finish_run(engine, run.run_id, status="failed", error=readable_error(error))
+        # Logged first: when the database is down, recording the failure fails too.
         run_log.exception("load_failed")
+        try:
+            finish_run(engine, run.run_id, status="failed", error=readable_error(error))
+        except SQLAlchemyError:
+            run_log.exception("load_failure_not_recorded")
         raise
     finally:
-        drop_staged(engine, {name for _, name in run.staged})
+        try:
+            drop_staged(engine, {name for _, name in run.staged})
+        except SQLAlchemyError:
+            run_log.exception("staging_tables_not_dropped")
     return run.downloaded
 
 
