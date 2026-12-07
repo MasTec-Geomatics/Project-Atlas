@@ -1,0 +1,32 @@
+FROM docker.io/library/debian:trixie-slim
+
+# uv, copied from uv's official image
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+# GDAL command-line tools (ogr2ogr) for the loader; ca-certificates for HTTPS downloads
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends gdal-bin ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Compile .pyc files at build time, copy (not link) from uv's cache,
+# skip dev dependencies, and keep uv's Python outside /root
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_NO_DEV=1 \
+    UV_PYTHON_INSTALL_DIR=/opt/python
+
+WORKDIR /app
+
+# Dependencies first, so code changes don't reinstall them.
+# uv installs Python 3.15 from .python-version here.
+COPY api/pyproject.toml api/uv.lock api/.python-version ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-install-project
+
+# Then the app code
+COPY api/ ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked
+
+# main.py starts Uvicorn with API_HOST and API_PORT from the settings
+CMD ["/app/.venv/bin/python", "main.py"]
