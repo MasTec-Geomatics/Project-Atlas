@@ -29,8 +29,9 @@ Each load goes through the same steps:
 5. Delete the kept downloads once no running load needs them. After a failed load they
    stay, for the next load to use.
 
-Several loads run at once, in one pool shared by every request: up to
-``reference_max_loads`` in total, and up to each provider server's limit. Loads that
+Several loads run at once, across every request: up to ``reference_max_loads`` in
+total, and up to each provider server's limit. A server at its limit doesn't hold up
+loads for other servers. Loads that
 share a link download it once. ``boundaries.states`` loads run first, because loads cut
 at the state line read the outlines.
 
@@ -48,10 +49,9 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -164,10 +164,9 @@ STATES_LAYER = f"{STATES.schema}.{STATES.name}"
 # Provider servers with their own limit on loads at once, by host name.
 HOST_LOAD_LIMITS = settings.reference_host_load_limits
 
-# Runs every load, for every request, so loads at once never pass the overall limit.
-LOAD_POOL = ThreadPoolExecutor(
-    max_workers=settings.reference_max_loads, thread_name_prefix="reference-load"
-)
+# One per running load, shared by every request, so loads at once never pass the overall
+# limit.
+LOAD_SLOTS = threading.BoundedSemaphore(settings.reference_max_loads)
 
 
 class LoadError(Exception):
@@ -315,9 +314,10 @@ def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
     """Run each layer and state's loads, several at once, downloading each link only once.
 
     ``boundaries.states`` loads run first, because loads cut at the state line read the
-    state outlines. The rest then run in the shared pool, up to
-    ``reference_max_loads`` at once across every request, and up to each provider
-    server's limit at once. Loads that share a link wait while the first one downloads
+    state outlines. The rest then run up to ``reference_max_loads`` at once across every
+    request, and up to each provider server's limit at once. A load starts only when both
+    are free, so a server at its limit doesn't hold up loads for other servers. Loads
+    that share a link wait while the first one downloads
     it, then read the same kept file. A link's download is deleted once every load using
     it has finished, unless one of them failed.
 
@@ -333,8 +333,10 @@ def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
     others = [loads for loads in plans if loads[0].layer != STATES_LAYER]
     LINKS.add(plans)
     errors: dict[int, str] = {}
-    for group in (outlines, by_host_in_turn(others)):
-        futures = [LOAD_POOL.submit(run_plan, engine, loads) for loads in group]
+    for group in (outlines, others):
+        futures = [
+            HOSTS.submit(load_host(loads), partial(run_plan, engine, loads)) for loads in group
+        ]
         for loads, future in zip(group, futures, strict=True):
             error = future_error(future)
             if error is not None:
@@ -355,7 +357,7 @@ def future_error(future: Future[None]) -> str | None:
 
 
 def run_plan(engine: Engine, loads: Sequence[Load]) -> None:
-    """Run one layer and state's loads in the pool, within its provider servers' limits.
+    """Run one layer and state's loads, then release the links it used.
 
     Args:
         engine: Engine for the reference database.
@@ -367,72 +369,101 @@ def run_plan(engine: Engine, loads: Sequence[Load]) -> None:
     succeeded = False
     downloaded: list[tuple[str, str]] = []
     try:
-        with ExitStack() as slots:
-            for host in load_hosts(loads):
-                slots.enter_context(host_slot(host))
-            downloaded = run_layer(engine, loads)
+        downloaded = run_layer(engine, loads)
         succeeded = True
     finally:
         LINKS.finish(loads, downloaded, succeeded=succeeded)
 
 
-def load_hosts(loads: Sequence[Load]) -> list[str]:
-    """Return the provider servers a layer and state's loads read from, in name order."""
-    return sorted({urlparse(load.url).hostname or "" for load in loads})
+def load_host(loads: Sequence[Load]) -> str:
+    """Return the provider server a layer and state's loads count against.
 
-
-def by_host_in_turn(plans: Sequence[Sequence[Load]]) -> list[Sequence[Load]]:
-    """Order layer and state pairs one host at a time, in turn, keeping each host's order.
-
-    The pool takes loads in this order, so its workers don't all wait on the same server
-    while loads for other servers could run.
-
-    Args:
-        plans: The loads for each layer and state.
-
-    Returns:
-        The same pairs, taking the next pair of each host in turn.
+    That's the first source's host in name order. Every source of a layer and state is on
+    one server today.
     """
-    by_host: dict[str, list[Sequence[Load]]] = defaultdict(list)
-    for loads in plans:
-        by_host[load_hosts(loads)[0]].append(loads)
-    queues = list(by_host.values())
-    ordered: list[Sequence[Load]] = []
-    for turn in range(max((len(queue) for queue in queues), default=0)):
-        ordered.extend(queue[turn] for queue in queues if turn < len(queue))
-    return ordered
+    return min(urlparse(load.url).hostname or "" for load in loads)
 
 
-class Slots:
-    """One lock or limit per name, created the first time the name is asked for.
+def host_limit(host: str) -> int:
+    """Return how many loads run at once against a provider server."""
+    return HOST_LOAD_LIMITS.get(host, settings.reference_loads_per_host)
 
-    Attributes:
-        create: Makes the lock or limit for a name.
+
+class HostQueues:
+    """Start each load once both a load slot and a slot on its provider's server are free.
+
+    Each host has its own queue, and up to its limit of lanes: threads that take the
+    host's next load, wait for one of the ``LOAD_SLOTS``, run it, and repeat until the
+    queue is empty. A host at its limit only has its own lanes waiting, so loads for
+    other hosts start as soon as a load slot is free.
     """
 
-    def __init__(self, create: Callable[[str], threading.Semaphore | threading.Lock]) -> None:
-        self.create = create
-        self._slots: dict[str, threading.Semaphore | threading.Lock] = {}
+    def __init__(self) -> None:
+        self._queues: dict[str, deque[tuple[Callable[[], None], Future[None]]]] = defaultdict(deque)
+        self._lanes: dict[str, int] = defaultdict(int)
         self._lock = threading.Lock()
 
-    def __call__(self, name: str) -> threading.Semaphore | threading.Lock:
-        """Return the name's lock or limit."""
+    def submit(self, host: str, work: Callable[[], None]) -> Future[None]:
+        """Queue work for a host and return its future, starting a lane if there's room.
+
+        Args:
+            host: The provider server the work counts against.
+            work: The load to run.
+
+        Returns:
+            The future that holds the work's result or error.
+        """
+        future: Future[None] = Future()
         with self._lock:
-            if name not in self._slots:
-                self._slots[name] = self.create(name)
-            return self._slots[name]
+            self._queues[host].append((work, future))
+            if self._lanes[host] >= host_limit(host):
+                return future
+            self._lanes[host] += 1
+        # A daemon thread, so stopping the API doesn't wait hours for a load. A load
+        # stopped that way is recorded as failed when the API starts again.
+        threading.Thread(
+            target=self._lane, args=(host,), name=f"reference-load-{host}", daemon=True
+        ).start()
+        return future
+
+    def _lane(self, host: str) -> None:
+        """Run the host's queued loads one at a time until its queue is empty."""
+        while True:
+            with self._lock:
+                if not self._queues[host]:
+                    self._lanes[host] -= 1
+                    return
+                work, future = self._queues[host].popleft()
+            if not future.set_running_or_notify_cancel():
+                continue
+            with LOAD_SLOTS:
+                try:
+                    work()
+                except BaseException as error:
+                    future.set_exception(error)
+                else:
+                    future.set_result(None)
 
 
-# How many loads run at once against each provider server.
-host_slot = Slots(
-    lambda host: threading.BoundedSemaphore(
-        HOST_LOAD_LIMITS.get(host, settings.reference_loads_per_host)
-    )
-)
+HOSTS = HostQueues()
+
+
+class KeyLocks:
+    """One lock per key, created the first time the key is asked for."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, threading.Lock] = {}
+        self._lock = threading.Lock()
+
+    def __call__(self, key: str) -> threading.Lock:
+        """Return the key's lock."""
+        with self._lock:
+            return self._locks.setdefault(key, threading.Lock())
+
 
 # One download at a time for each kept file, so a link shared by several loads is
 # downloaded once.
-download_lock = Slots(lambda _key: threading.Lock())
+download_lock = KeyLocks()
 
 
 class LinkUsers:

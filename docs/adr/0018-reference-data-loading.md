@@ -68,13 +68,14 @@ If the download or staging fails, every state that uses that link is recorded as
 
 ### Loads at the Same Time
 
-Several loads run at once, in one pool shared by every load request:
+Several loads run at once, across every load request:
 
 - **Overall limit:** at most `REFERENCE_MAX_LOADS` loads run at once (default 4), across every request. Each running
   load holds a database connection while it copies, and the cluster's connections are shared with the API and QGIS.
 - **Provider limit:** at most `REFERENCE_LOADS_PER_HOST` loads run at once against one provider's server (default 3).
-  `REFERENCE_HOST_LOAD_LIMITS` sets a server's own limit; the RRC (`mft.rrc.texas.gov`) gets 1, because it refuses
-  connections when it gets more.
+  `REFERENCE_HOST_LOAD_LIMITS` sets a server's own limit, at least 1; the RRC (`mft.rrc.texas.gov`) gets 1, because it refuses
+  connections when it gets more. A load starts only when both limits have room, so a server at its limit doesn't hold
+  up loads for other servers.
 - **One download per link:** loads that share a link, such as five states' counties from one national file, wait while
   the first one downloads it, then all read the same kept file at once. The download is deleted after the last load
   using it finishes, unless one of them failed.
