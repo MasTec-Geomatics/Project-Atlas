@@ -52,6 +52,7 @@ import zipfile
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -335,7 +336,7 @@ def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
     errors: dict[int, str] = {}
     for group in (outlines, others):
         futures = [
-            HOSTS.submit(load_host(loads), partial(run_plan, engine, loads)) for loads in group
+            HOSTS.submit(load_hosts(loads), partial(run_plan, engine, loads)) for loads in group
         ]
         for loads, future in zip(group, futures, strict=True):
             error = future_error(future)
@@ -375,13 +376,9 @@ def run_plan(engine: Engine, loads: Sequence[Load]) -> None:
         LINKS.finish(loads, downloaded, succeeded=succeeded)
 
 
-def load_host(loads: Sequence[Load]) -> str:
-    """Return the provider server a layer and state's loads count against.
-
-    That's the first source's host in name order. Every source of a layer and state is on
-    one server today.
-    """
-    return min(urlparse(load.url).hostname or "" for load in loads)
+def load_hosts(loads: Sequence[Load]) -> list[str]:
+    """Return the provider servers a layer and state's loads read from, in name order."""
+    return sorted({urlparse(load.url).hostname or "" for load in loads})
 
 
 def host_limit(host: str) -> int:
@@ -389,33 +386,53 @@ def host_limit(host: str) -> int:
     return HOST_LOAD_LIMITS.get(host, settings.reference_loads_per_host)
 
 
-class HostQueues:
-    """Start each load once both a load slot and a slot on its provider's server are free.
+# How many loads read from each provider server at once.
+host_slots: dict[str, threading.BoundedSemaphore] = {}
+host_slots_lock = threading.Lock()
 
-    Each host has its own queue, and up to its limit of lanes: threads that take the
-    host's next load, wait for one of the ``LOAD_SLOTS``, run it, and repeat until the
-    queue is empty. A host at its limit only has its own lanes waiting, so loads for
-    other hosts start as soon as a load slot is free.
+
+def host_slot(host: str) -> threading.BoundedSemaphore:
+    """Return the limit on loads reading from a provider server at once."""
+    with host_slots_lock:
+        if host not in host_slots:
+            host_slots[host] = threading.BoundedSemaphore(host_limit(host))
+        return host_slots[host]
+
+
+# A queued load: every server it reads from, the work to run, and its future.
+QueuedLoad = tuple[Sequence[str], Callable[[], None], Future[None]]
+
+
+class HostQueues:
+    """Start each load once a load slot and a slot on every server it reads are free.
+
+    Loads queue by their first server, in name order. Each server has up to its limit of
+    lanes: threads that take its next load, take a slot on each server the load reads
+    from, then one of the ``LOAD_SLOTS``, run it, and repeat until the queue is empty.
+    Slots are always taken in that order, so no two loads wait on each other. A server
+    at its limit only has its own lanes waiting, so loads for other servers start as soon
+    as a load slot is free.
     """
 
     def __init__(self) -> None:
-        self._queues: dict[str, deque[tuple[Callable[[], None], Future[None]]]] = defaultdict(deque)
+        self._queues: dict[str, deque[QueuedLoad]] = defaultdict(deque)
         self._lanes: dict[str, int] = defaultdict(int)
         self._lock = threading.Lock()
 
-    def submit(self, host: str, work: Callable[[], None]) -> Future[None]:
-        """Queue work for a host and return its future, starting a lane if there's room.
+    def submit(self, hosts: Sequence[str], work: Callable[[], None]) -> Future[None]:
+        """Queue work under its first host and return its future, starting a lane if there's room.
 
         Args:
-            host: The provider server the work counts against.
+            hosts: Every provider server the work reads from, in name order.
             work: The load to run.
 
         Returns:
             The future that holds the work's result or error.
         """
         future: Future[None] = Future()
+        host = hosts[0]
         with self._lock:
-            self._queues[host].append((work, future))
+            self._queues[host].append((hosts, work, future))
             if self._lanes[host] >= host_limit(host):
                 return future
             self._lanes[host] += 1
@@ -433,10 +450,13 @@ class HostQueues:
                 if not self._queues[host]:
                     self._lanes[host] -= 1
                     return
-                work, future = self._queues[host].popleft()
+                hosts, work, future = self._queues[host].popleft()
             if not future.set_running_or_notify_cancel():
                 continue
-            with LOAD_SLOTS:
+            with ExitStack() as slots:
+                for each_host in hosts:
+                    slots.enter_context(host_slot(each_host))
+                slots.enter_context(LOAD_SLOTS)
                 try:
                     work()
                 except BaseException as error:
