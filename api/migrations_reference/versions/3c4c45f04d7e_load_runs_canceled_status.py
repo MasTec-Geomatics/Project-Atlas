@@ -1,6 +1,7 @@
-"""load runs canceled status
+"""load runs queued and canceled statuses
 
-Adds ``canceled`` to the statuses a load can end with, for the Cancel button.
+Adds ``queued``, for a load waiting its turn, and ``canceled``, for the Cancel button, to
+the statuses a load can have.
 
 Revision ID: 3c4c45f04d7e
 Revises: 2b65b1608073
@@ -25,14 +26,16 @@ def upgrade() -> None:
     op.create_check_constraint(
         op.f("ck_load_runs_status"),
         "load_runs",
-        "status IN ('running', 'succeeded', 'failed', 'canceled')",
+        "status IN ('queued', 'running', 'succeeded', 'failed', 'canceled')",
         schema="public",
     )
 
 
 def downgrade() -> None:
-    """Downgrade schema. Canceled loads are recorded as failed, the closest older status."""
-    op.execute("UPDATE public.load_runs SET status = 'failed' WHERE status = 'canceled'")
+    """Downgrade schema. Queued and canceled loads are recorded as failed."""
+    op.execute(
+        "UPDATE public.load_runs SET status = 'failed' WHERE status IN ('queued', 'canceled')"
+    )
     op.drop_constraint(op.f("ck_load_runs_status"), "load_runs", schema="public", type_="check")
     op.create_check_constraint(
         op.f("ck_load_runs_status"),
