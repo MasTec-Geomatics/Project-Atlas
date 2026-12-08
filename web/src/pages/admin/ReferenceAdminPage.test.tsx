@@ -72,13 +72,14 @@ async function loadWetlandsForNC(user = userEvent.setup()) {
 }
 
 /**
- * Fill every load slot with a load from the slow server, which runs until its deadline.
+ * Fill every load slot the provider server has with a load from the slow server, which
+ * runs until its 10-second deadline.
  *
- * The API runs up to 3 loads at once on one server, and all 4 of these are on the provider
- * server, so a load asked for after them waits its turn.
+ * The API runs up to 3 loads at once on one server (src/test/globalSetup.ts), so a load
+ * from the provider server asked for after these waits until they stop.
  */
 async function fillEveryLoadSlot(): Promise<void> {
-  const busy = ["AL", "AR", "AZ", "CA"];
+  const busy = ["AL", "AR", "AZ"];
   for (const state of busy) {
     await addSource({
       layer: "hydro.wetlands",
