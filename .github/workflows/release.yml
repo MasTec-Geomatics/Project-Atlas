@@ -44,3 +44,5 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # The tag's version (0.1.1 for v0.1.1), shown on the web homepage
+          build-args: APP_VERSION=${{ steps.meta.outputs.version }}

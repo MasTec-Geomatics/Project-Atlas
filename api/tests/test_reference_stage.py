@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 from psycopg.conninfo import conninfo_to_dict
-from sqlalchemy import URL, Engine, create_engine, func, select
+from sqlalchemy import URL, Engine, create_engine, func, inspect, select
 
 from src.reference import load
 from src.reference.load import LOAD_DEADLINE, Load, LoadError
@@ -65,6 +65,30 @@ def test_stage_copies_the_dataset_into_its_staging_table(
     finally:
         with clean_engine.begin() as connection:
             connection.exec_driver_sql("DROP TABLE staging.hydro_wetlands_tx_staged")
+
+
+def test_stage_leaves_no_gdal_metadata_schema(clean_engine: Engine, provider: Provider) -> None:
+    """Staging adds no ``ogr_system_tables`` schema to the database.
+
+    GDAL keeps layer metadata in that schema, created with ``CREATE SCHEMA IF NOT EXISTS``
+    when it logs in as a superuser, as the test database's login does. Two loads staging at
+    the same moment can both run that statement, and one of them fails.
+    """
+    write_zip(provider.folder, "wetlands", WETLANDS)
+    dataset = f"/vsizip/{provider.folder / 'wetlands.zip'}"
+
+    load.stage(
+        clean_engine,
+        wetlands_load(f"{provider.url}/wetlands.zip"),
+        dataset,
+        "hydro_wetlands_tx_metadata",
+    )
+
+    try:
+        assert "ogr_system_tables" not in inspect(clean_engine).get_schema_names()
+    finally:
+        with clean_engine.begin() as connection:
+            connection.exec_driver_sql("DROP TABLE staging.hydro_wetlands_tx_metadata")
 
 
 def ogr2ogr_arguments(staged_name: str) -> list[str]:

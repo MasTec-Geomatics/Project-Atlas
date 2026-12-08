@@ -1,11 +1,5 @@
 set dotenv-load
 
-# Testcontainers starts the test databases through Podman's API socket. Ryuk, its
-# clean-up container, doesn't work with rootless Podman, so it's off; each test run
-# removes its own containers when it ends.
-export DOCKER_HOST := "unix://" + env_var("XDG_RUNTIME_DIR") + "/podman/podman.sock"
-export TESTCONTAINERS_RYUK_DISABLED := "true"
-
 # List the available recipes
 default:
     @just --list

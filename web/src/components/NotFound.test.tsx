@@ -34,6 +34,6 @@ describe("a URL with no page", () => {
 
     await user.click(await screen.findByRole("link", { name: "homepage" }));
 
-    expect(await screen.findByRole("heading", { name: "Atlas" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Project Atlas" })).toBeInTheDocument();
   });
 });
