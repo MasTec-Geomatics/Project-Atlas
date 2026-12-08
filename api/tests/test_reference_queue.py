@@ -1,0 +1,124 @@
+"""Tests for loads waiting their turn.
+
+- ``POST /api/v1/reference/loads`` records each load as ``queued``, so every load has a run
+  id from the start, and the **Cancel** button works on a load that hasn't started yet.
+- ``POST /api/v1/reference/loads/{run_id}/cancel`` on a queued load records it as
+  ``canceled`` right away, and the load never starts.
+- When the API starts, loads still queued are recorded as failed, the same as running ones.
+
+The loads read from the nginx provider server's ``/slow/`` address, which sends one byte a
+second (tests/nginx.conf), and only one load runs at a time, so the second load waits.
+"""
+
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine
+
+from src.app import app
+from src.core.config import settings
+from src.reference import load
+from tests.conftest import Provider
+from tests.test_reference_api import add_run
+from tests.test_reference_load import add_source
+
+client = TestClient(app)
+
+URL = "/api/v1/reference/loads"
+
+# Longer than any test should take, so a load that ignores its cancel fails the test.
+STALL = 30.0
+
+# Far more than the slow server sends in ``STALL`` seconds, at one byte a second.
+LARGE_FILE_SIZE = 10_000
+
+# The two layers each test loads, in the order they're asked for.
+FIRST = "hydro.wetlands"
+SECOND = "hydro.streams"
+
+
+def statuses() -> dict[str, dict[str, Any]]:
+    """Return the last load of each layer, from the loads list."""
+    return {item["layer"]: item for item in client.get(URL).json()}
+
+
+def wait_for(expected: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Wait until each layer's last load has the expected status, and return the loads."""
+    ends = time.monotonic() + STALL / 2
+    while time.monotonic() < ends:
+        loads = statuses()
+        if {layer: item["status"] for layer, item in loads.items()} == expected:
+            return loads
+        time.sleep(0.1)
+    raise AssertionError(f"The loads never reached {expected}; they're {statuses()}")
+
+
+@contextmanager
+def second_load_waiting(
+    api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[dict[str, dict[str, Any]]]:
+    """Press Load for two slow layers, with room for one load, and yield both loads.
+
+    The first load is running and the second is waiting. Leaving the block cancels both
+    and waits for the Load request to finish.
+
+    Yields:
+        Each layer's load from the loads list, by layer name.
+    """
+    monkeypatch.setattr(settings, "reference_max_loads", 1)
+    for layer, file_name in ((FIRST, "first.zip"), (SECOND, "second.zip")):
+        (provider.folder / file_name).write_bytes(b"x" * LARGE_FILE_SIZE)
+        add_source(api_engine, layer=layer, download_url=f"{provider.slow_url}/{file_name}")
+    pairs = [{"layer": FIRST, "state": "TX"}, {"layer": SECOND, "state": "TX"}]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        loading = pool.submit(client.post, URL, json=pairs)
+        try:
+            yield wait_for({FIRST: "running", SECOND: "queued"})
+        finally:
+            for item in statuses().values():
+                client.post(f"{URL}/{item['id']}/cancel")
+            loading.result(timeout=STALL)
+
+
+def test_waiting_load_is_recorded_as_queued(
+    api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A load waiting for room is listed as queued, with its run id, before it starts."""
+    with second_load_waiting(api_engine, provider, monkeypatch) as loads:
+        waiting = loads[SECOND]
+
+        assert waiting["id"] != loads[FIRST]["id"]
+        assert (waiting["stage"], waiting["finished_at"]) == (None, None)
+
+
+def test_cancel_a_queued_load(
+    api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel records a queued load as canceled at once, and the load never starts."""
+    with second_load_waiting(api_engine, provider, monkeypatch) as loads:
+        response = client.post(f"{URL}/{loads[SECOND]['id']}/cancel")
+        canceled = statuses()[SECOND]
+
+    assert response.status_code == 202
+    assert (canceled["status"], canceled["error"]) == ("canceled", None)
+    assert canceled["finished_at"] is not None
+    assert statuses()[SECOND]["status"] == "canceled"
+    assert provider.requests("second.zip") == []
+
+
+def test_api_start_fails_queued_loads(api_engine: Engine) -> None:
+    """A load still queued when the API starts is recorded as failed, like a running one."""
+    add_run(api_engine, FIRST, "TX", "queued", datetime(2026, 12, 1, tzinfo=UTC))
+
+    failed = load.fail_interrupted_runs(api_engine)
+
+    [run] = client.get(URL).json()
+    assert failed == 1
+    assert (run["status"], run["error"]) == ("failed", "The API restarted during this load.")
