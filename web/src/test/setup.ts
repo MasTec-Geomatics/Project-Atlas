@@ -1,7 +1,17 @@
 import "@testing-library/jest-dom/vitest";
 
 import { cleanup, configure } from "@testing-library/react";
-import { afterEach, vi } from "vite-plus/test";
+import { afterEach, inject, vi } from "vite-plus/test";
+
+// The app calls the API at paths such as /api/v1/reference/states, which the web server
+// forwards to the API (web/server.ts). The tests have no web server, so those requests go
+// straight to the real API that the global setup started (src/test/globalSetup.ts).
+const apiUrl = inject("apiUrl");
+const browserFetch = globalThis.fetch;
+globalThis.fetch = (input, init) =>
+  typeof input === "string" && input.startsWith("/api/")
+    ? browserFetch(new URL(input, apiUrl), init)
+    : browserFetch(input, init);
 
 // How long findBy and waitFor wait. The default, 1 second, is too short for the first
 // test in a file on a slower machine, which also loads the page and its libraries.

@@ -1,121 +1,65 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import type { LayerRead, LoadRead, StateRead } from "@/api/generated";
+import {
+  addLoadRun,
+  addSource,
+  addWetlandsAndStates,
+  clearReference,
+  providerUrl,
+  waitForLoadsToFinish,
+} from "@/test/reference";
 import { renderRoute } from "@/test/render";
+
+// Every test talks to the real API, which reads the PostGIS test database and loads files
+// from the provider server (src/test/globalSetup.ts). Each test starts with two layers,
+// Wetlands (hydro.wetlands) and States (boundaries.states), each with a federal source.
 
 const PAGE_URL = "/admin/reference";
 
-const STATES: StateRead[] = [
-  { code: "NC", name: "North Carolina" },
-  { code: "SC", name: "South Carolina" },
-  { code: "TX", name: "Texas" },
-];
+const LOADS_URL = "/api/v1/reference/loads";
 
-const LAYERS: LayerRead[] = [
-  { name: "boundaries.states", title: "States", group: "Boundaries" },
-  { name: "hydro.wetlands", title: "Wetlands", group: "Water" },
-];
+// Long enough for real loads to run to the end.
+const LOADS_RUN_MS = 20_000;
 
-const SUCCEEDED: LoadRead = {
-  layer: "hydro.wetlands",
-  state: "TX",
-  status: "succeeded",
-  stage: null,
-  progress_done: null,
-  progress_total: null,
-  rows_loaded: 2233909,
-  source_version: "2026-10-01",
-  error: null,
-  started_at: "2026-11-17T01:00:00Z",
-  finished_at: "2026-11-17T01:40:00Z",
-};
+// A load that finished long ago, so it isn't shown as a result when the page opens.
+const FINISHED = { started_at: "2026-11-17T01:00:00Z", finished_at: "2026-11-17T01:40:00Z" };
 
-const FAILED: LoadRead = {
-  layer: "boundaries.states",
-  state: "TX",
-  status: "failed",
-  stage: null,
-  progress_done: null,
-  progress_total: null,
-  rows_loaded: null,
-  source_version: null,
-  error: "Download failed with status 404",
-  started_at: "2026-11-17T02:00:00Z",
-  finished_at: "2026-11-17T02:01:00Z",
-};
-
-const RUNNING: LoadRead = {
-  ...SUCCEEDED,
-  status: "running",
-  rows_loaded: null,
-  source_version: null,
-  finished_at: null,
-};
+// A load the database says is running, partway through.
+const RUNNING = { status: "running", started_at: "2026-11-17T01:00:00Z" };
 
 /**
- * Read the JSON body `customFetch` sent.
+ * Watch the requests the page sends. The requests still go to the real API.
  */
-function jsonBody(init?: RequestInit): unknown {
-  if (typeof init?.body !== "string") throw new Error("Expected a JSON string body");
+function watchRequests() {
+  return vi.spyOn(globalThis, "fetch");
+}
+
+type WatchedRequests = ReturnType<typeof watchRequests>;
+
+function loadRequests(requests: WatchedRequests, method: string): RequestInit[] {
+  return requests.mock.calls
+    .filter(([url, init]) => url === LOADS_URL && (init?.method ?? "GET") === method)
+    .map(([, init]) => init ?? {});
+}
+
+/**
+ * Read the JSON body a request sent.
+ */
+function jsonBody(init: RequestInit): unknown {
+  if (typeof init.body !== "string") throw new Error("Expected a JSON string body");
   return JSON.parse(init.body);
 }
 
-interface StubOptions {
-  loads?: LoadRead[];
-  loadsAfterStart?: LoadRead[];
-  startLoads?: () => Response;
-}
-
 /**
- * Stub `fetch` to answer the reference endpoints the page calls.
+ * Type a state's code or name in the States box and pick it.
  *
- * `loads` is the load list when the page opens; `loadsAfterStart`, if given, is the load
- * list once the Load button has been clicked.
- *
- * Returns the stub so tests can check the requests sent.
+ * The option must hold `name` as a whole word, so `SC` picks South Carolina, not Wisconsin.
  */
-function stubApi({ loads = [], loadsAfterStart, startLoads }: StubOptions = {}) {
-  let currentLoads = loads;
-  const fetchStub = vi.fn(async (url: string, init?: RequestInit) => {
-    const method = init?.method ?? "GET";
-
-    if (url === "/api/v1/reference/states") return Response.json(STATES);
-    if (url === "/api/v1/reference/layers") return Response.json(LAYERS);
-    if (url === "/api/v1/reference/loads" && method === "GET") return Response.json(currentLoads);
-    if (url === "/api/v1/reference/loads" && method === "POST") {
-      if (startLoads) return startLoads();
-      currentLoads = loadsAfterStart ?? currentLoads;
-      return Response.json({ loads: jsonBody(init) }, { status: 202 });
-    }
-    return new Response(null, { status: 404 });
-  });
-
-  vi.stubGlobal("fetch", fetchStub);
-  return fetchStub;
-}
-
-function loadRequestCount(fetchStub: ReturnType<typeof stubApi>, method: string): number {
-  return fetchStub.mock.calls.filter(
-    ([url, init]) => url === "/api/v1/reference/loads" && (init?.method ?? "GET") === method,
-  ).length;
-}
-
-/**
- * A finished load of a layer for a state.
- */
-function finishedLoad(layer: string, state: string, status: "succeeded" | "failed"): LoadRead {
-  return status === "succeeded" ? { ...SUCCEEDED, layer, state } : { ...FAILED, layer, state };
-}
-
-function userWithTimers() {
-  return userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-}
-
 async function addState(name: string, user = userEvent.setup()) {
   await user.type(await screen.findByRole("combobox", { name: "States" }), name);
-  await user.click(await screen.findByRole("option", { name: new RegExp(name, "i") }));
+  await user.click(await screen.findByRole("option", { name: new RegExp(`\\b${name}\\b`, "i") }));
 }
 
 /**
@@ -123,13 +67,41 @@ async function addState(name: string, user = userEvent.setup()) {
  */
 async function loadWetlandsForNC(user = userEvent.setup()) {
   await addState("NC", user);
-  await user.click(screen.getByRole("checkbox", { name: "Load Wetlands for NC" }));
+  await user.click(screen.getByRole("checkbox", { name: "Load wetlands for NC" }));
   await user.click(screen.getByRole("button", { name: "Load" }));
 }
 
+/**
+ * Fill every load slot with a load from the slow server, which runs until its deadline.
+ *
+ * The API runs up to 3 loads at once on one server, and all 4 of these are on the provider
+ * server, so a load asked for after them waits its turn.
+ */
+async function fillEveryLoadSlot(): Promise<void> {
+  const busy = ["AL", "AR", "AZ", "CA"];
+  for (const state of busy) {
+    await addSource({
+      layer: "hydro.wetlands",
+      state,
+      download_url: `${providerUrl}/slow/wetlands.zip`,
+    });
+  }
+  const response = await fetch(LOADS_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(busy.map((state) => ({ layer: "hydro.wetlands", state }))),
+  });
+  expect(response.status).toBe(202);
+}
+
+beforeEach(async () => {
+  await waitForLoadsToFinish();
+  await clearReference();
+  await addWetlandsAndStates();
+});
+
 afterEach(() => {
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 /**
@@ -141,52 +113,45 @@ function rowHeaders(name: string) {
 
 describe("/admin/reference load table", () => {
   it("shows only the States box until a state is picked", async () => {
-    const fetchStub = stubApi();
+    const requests = watchRequests();
 
     renderRoute(PAGE_URL);
 
     expect(await screen.findByRole("combobox", { name: "States" })).toBeInTheDocument();
-    await waitFor(() => expect(loadRequestCount(fetchStub, "GET")).toBe(1));
+    await waitFor(() => expect(loadRequests(requests, "GET")).toHaveLength(1));
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
   });
 
   it("links to the sources page", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => Response.json([])),
-    );
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
 
     await user.click(await screen.findByRole("link", { name: "Sources" }));
 
     expect(await screen.findByRole("button", { name: "Add source" })).toBeInTheDocument();
+    expect(await screen.findByText("Not checked for updates yet")).toBeInTheDocument();
   });
 
-  it("shows one table per group, under its readable name", async () => {
-    stubApi();
+  it("shows one table per group, named by its schema", async () => {
     renderRoute(PAGE_URL);
 
     await addState("NC");
 
-    expect(await screen.findByRole("table", { name: "Boundaries" })).toBeInTheDocument();
-    expect(screen.getByRole("table", { name: "Water" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Water" })).toBeInTheDocument();
+    expect(await screen.findByRole("table", { name: "boundaries" })).toBeInTheDocument();
+    expect(screen.getByRole("table", { name: "hydro" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "hydro" })).toBeInTheDocument();
   });
 
-  it("shows one column per layer, by its readable name", async () => {
-    stubApi();
+  it("shows one column per layer, named by its table", async () => {
     renderRoute(PAGE_URL);
 
     await addState("NC");
 
-    for (const layer of LAYERS) {
-      expect(await screen.findByRole("columnheader", { name: layer.title })).toBeInTheDocument();
-    }
+    expect(await screen.findByRole("columnheader", { name: "states" })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "wetlands" })).toBeInTheDocument();
   });
 
   it("adds a row for a state found by its code", async () => {
-    stubApi();
     renderRoute(PAGE_URL);
 
     await addState("NC");
@@ -195,7 +160,6 @@ describe("/admin/reference load table", () => {
   });
 
   it("adds a row for a state found by its full name", async () => {
-    stubApi();
     renderRoute(PAGE_URL);
 
     await addState("South Carolina");
@@ -204,7 +168,7 @@ describe("/admin/reference load table", () => {
   });
 
   it("adds a row for each state with a running load", async () => {
-    stubApi({ loads: [RUNNING] });
+    await addLoadRun({ ...RUNNING, layer: "hydro.wetlands", state: "TX" });
 
     renderRoute(PAGE_URL);
 
@@ -213,18 +177,25 @@ describe("/admin/reference load table", () => {
   });
 
   it("leaves out loads that finished before the page opened", async () => {
-    const fetchStub = stubApi({ loads: [SUCCEEDED, FAILED] });
+    await addLoadRun({ ...FINISHED, layer: "hydro.wetlands", state: "TX", rows_loaded: 2 });
+    await addLoadRun({
+      ...FINISHED,
+      layer: "boundaries.states",
+      state: "TX",
+      status: "failed",
+      error: "Download failed with status 404",
+    });
+    const requests = watchRequests();
 
     renderRoute(PAGE_URL);
 
-    await waitFor(() => expect(loadRequestCount(fetchStub, "GET")).toBe(1));
+    await waitFor(() => expect(loadRequests(requests, "GET")).toHaveLength(1));
     expect(rowHeaders("TX")).toHaveLength(0);
     expect(screen.queryByText("succeeded")).not.toBeInTheDocument();
     expect(screen.queryByText("failed")).not.toBeInTheDocument();
   });
 
   it("shows one All states row, not a row per state, when All states is picked", async () => {
-    stubApi();
     renderRoute(PAGE_URL);
 
     await addState("All states");
@@ -234,7 +205,6 @@ describe("/admin/reference load table", () => {
   });
 
   it("replaces All states with a state picked after it", async () => {
-    stubApi();
     renderRoute(PAGE_URL);
     await addState("All states");
 
@@ -245,7 +215,6 @@ describe("/admin/reference load table", () => {
   });
 
   it("replaces picked states with All states", async () => {
-    stubApi();
     renderRoute(PAGE_URL);
     await addState("NC");
 
@@ -256,7 +225,6 @@ describe("/admin/reference load table", () => {
   });
 
   it("removes every state with the Clear states button", async () => {
-    stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
@@ -268,7 +236,6 @@ describe("/admin/reference load table", () => {
   });
 
   it("removes the last state picked with Backspace", async () => {
-    stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
@@ -281,118 +248,117 @@ describe("/admin/reference load table", () => {
   });
 
   it("drops a removed state's checked boxes", async () => {
-    stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
-    await user.click(screen.getByRole("checkbox", { name: "Load Wetlands for NC" }));
+    await user.click(screen.getByRole("checkbox", { name: "Load wetlands for NC" }));
 
     await user.click(screen.getByRole("button", { name: "Clear states" }));
     await addState("NC", user);
 
-    expect(screen.getByRole("checkbox", { name: "Load Wetlands for NC" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Load wetlands for NC" })).not.toBeChecked();
     expect(screen.getByText("0 loads selected")).toBeInTheDocument();
   });
 
   it("loads a layer for every state from the All states column", async () => {
-    const fetchStub = stubApi();
+    const states = await (await fetch("/api/v1/reference/states")).json();
+    const requests = watchRequests();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("All states");
 
-    await user.click(screen.getByRole("checkbox", { name: "Load Wetlands for All states" }));
+    await user.click(screen.getByRole("checkbox", { name: "Load wetlands for All states" }));
     await user.click(screen.getByRole("button", { name: "Load" }));
 
-    await waitFor(() => expect(loadRequestCount(fetchStub, "POST")).toBe(1));
-    const [, init] = fetchStub.mock.calls.find(([, call]) => call?.method === "POST")!;
-    expect(jsonBody(init)).toEqual(
-      STATES.map(({ code }) => ({ layer: "hydro.wetlands", state: code })),
+    await waitFor(() => expect(loadRequests(requests, "POST")).toHaveLength(1));
+    const [sent] = loadRequests(requests, "POST");
+    expect(jsonBody(sent)).toEqual(
+      states.map(({ code }: { code: string }) => ({ layer: "hydro.wetlands", state: code })),
     );
   });
 
   it("shows how many states are done in the All states column", async () => {
-    stubApi({
-      loadsAfterStart: [
-        finishedLoad("hydro.wetlands", "NC", "succeeded"),
-        { ...RUNNING, state: "SC" },
-      ],
+    // Texas reads from the slow server, so it's still running once the rest are done.
+    await addSource({
+      layer: "hydro.wetlands",
+      state: "TX",
+      download_url: `${providerUrl}/slow/wetlands.zip`,
     });
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("All states");
 
-    await user.click(screen.getByRole("checkbox", { name: "Load Wetlands for All states" }));
+    await user.click(screen.getByRole("checkbox", { name: "Load wetlands for All states" }));
     await user.click(screen.getByRole("button", { name: "Load" }));
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for All states/ });
-    expect(await within(cell).findByText("1 of 3 states done")).toBeInTheDocument();
+    const cell = await screen.findByRole("cell", { name: /wetlands for All states/ });
+    expect(
+      await within(cell).findByText("50 of 51 states done", {}, { timeout: LOADS_RUN_MS }),
+    ).toBeInTheDocument();
     expect(within(cell).getByRole("progressbar")).toBeInTheDocument();
   });
 
   it("lists the states that failed in the All states column", async () => {
-    stubApi({
-      loadsAfterStart: [
-        finishedLoad("hydro.wetlands", "NC", "succeeded"),
-        finishedLoad("hydro.wetlands", "SC", "succeeded"),
-        finishedLoad("hydro.wetlands", "TX", "failed"),
-      ],
+    // Texas's own source links to a file the provider server doesn't have.
+    await addSource({
+      layer: "hydro.wetlands",
+      state: "TX",
+      download_url: `${providerUrl}/missing.zip`,
     });
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("All states");
 
-    await user.click(screen.getByRole("checkbox", { name: "Load Wetlands for All states" }));
+    await user.click(screen.getByRole("checkbox", { name: "Load wetlands for All states" }));
     await user.click(screen.getByRole("button", { name: "Load" }));
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for All states/ });
-    expect(await within(cell).findByText("2 succeeded, 1 failed")).toBeInTheDocument();
-    expect(within(cell).getByText("TX: Download failed with status 404")).toBeInTheDocument();
+    const cell = await screen.findByRole("cell", { name: /wetlands for All states/ });
+    expect(
+      await within(cell).findByText("50 succeeded, 1 failed", {}, { timeout: LOADS_RUN_MS }),
+    ).toBeInTheDocument();
+    expect(within(cell).getByText(/^TX: .*404/)).toBeInTheDocument();
   });
 
   it("checks a layer for every state from its column heading", async () => {
-    stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
     await addState("SC");
 
-    await user.click(screen.getByRole("checkbox", { name: "Wetlands" }));
+    await user.click(screen.getByRole("checkbox", { name: "wetlands" }));
 
-    expect(screen.getByRole("checkbox", { name: "Load Wetlands for NC" })).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "Load Wetlands for SC" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Load wetlands for NC" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Load wetlands for SC" })).toBeChecked();
     expect(screen.getByText("2 loads selected")).toBeInTheDocument();
   });
 
   it("unchecks a layer for every state from its column heading", async () => {
-    stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
     await addState("SC");
-    await user.click(screen.getByRole("checkbox", { name: "Wetlands" }));
+    await user.click(screen.getByRole("checkbox", { name: "wetlands" }));
 
-    await user.click(screen.getByRole("checkbox", { name: "Wetlands" }));
+    await user.click(screen.getByRole("checkbox", { name: "wetlands" }));
 
     expect(screen.getByText("0 loads selected")).toBeInTheDocument();
   });
 
   it("checks every layer in a table for a state from its row heading", async () => {
-    stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
     await addState("SC");
 
-    const water = screen.getByRole("table", { name: "Water" });
-    await user.click(within(water).getByRole("checkbox", { name: "NC" }));
+    const hydro = screen.getByRole("table", { name: "hydro" });
+    await user.click(within(hydro).getByRole("checkbox", { name: "NC" }));
 
-    expect(screen.getByRole("checkbox", { name: "Load Wetlands for NC" })).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "Load Wetlands for SC" })).not.toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "Load States for NC" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Load wetlands for NC" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Load wetlands for SC" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Load states for NC" })).not.toBeChecked();
   });
 
   it("checks every box with Select all", async () => {
-    stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
@@ -404,7 +370,6 @@ describe("/admin/reference load table", () => {
   });
 
   it("unchecks every box with Clear", async () => {
-    stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
@@ -416,7 +381,6 @@ describe("/admin/reference load table", () => {
   });
 
   it("disables the Load button until a box is checked", async () => {
-    stubApi();
     renderRoute(PAGE_URL);
 
     await addState("NC");
@@ -425,44 +389,42 @@ describe("/admin/reference load table", () => {
   });
 
   it("shows how many loads are selected", async () => {
-    stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
 
-    await user.click(screen.getByRole("checkbox", { name: "Load Wetlands for NC" }));
-    await user.click(screen.getByRole("checkbox", { name: "Load States for NC" }));
+    await user.click(screen.getByRole("checkbox", { name: "Load wetlands for NC" }));
+    await user.click(screen.getByRole("checkbox", { name: "Load states for NC" }));
 
     expect(screen.getByText("2 loads selected")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Load" })).toBeEnabled();
   });
 
   it("sends every checked box as one load request", async () => {
-    const fetchStub = stubApi();
+    const requests = watchRequests();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
     await addState("SC");
 
-    await user.click(screen.getByRole("checkbox", { name: "Load Wetlands for NC" }));
-    await user.click(screen.getByRole("checkbox", { name: "Load Wetlands for SC" }));
+    await user.click(screen.getByRole("checkbox", { name: "Load wetlands for NC" }));
+    await user.click(screen.getByRole("checkbox", { name: "Load wetlands for SC" }));
     await user.click(screen.getByRole("button", { name: "Load" }));
 
-    await waitFor(() => expect(loadRequestCount(fetchStub, "POST")).toBe(1));
-    const [, init] = fetchStub.mock.calls.find(([, call]) => call?.method === "POST")!;
-    expect(jsonBody(init)).toEqual([
+    await waitFor(() => expect(loadRequests(requests, "POST")).toHaveLength(1));
+    const [sent] = loadRequests(requests, "POST");
+    expect(jsonBody(sent)).toEqual([
       { layer: "hydro.wetlands", state: "NC" },
       { layer: "hydro.wetlands", state: "SC" },
     ]);
   });
 
   it("clears the checked boxes after the loads start", async () => {
-    stubApi();
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
 
-    const checkbox = screen.getByRole("checkbox", { name: "Load Wetlands for NC" });
+    const checkbox = screen.getByRole("checkbox", { name: "Load wetlands for NC" });
     await user.click(checkbox);
     await user.click(screen.getByRole("button", { name: "Load" }));
 
@@ -470,181 +432,213 @@ describe("/admin/reference load table", () => {
   });
 
   it("shows every problem when the loads can't start", async () => {
-    const problems = ["No enabled source for hydro.wetlands in NC"];
-    stubApi({ startLoads: () => Response.json({ detail: problems }, { status: 422 }) });
+    await clearReference();
+    await addSource({ layer: "hydro.wetlands", state: "TX" });
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("NC");
 
-    await user.click(screen.getByRole("checkbox", { name: "Load Wetlands for NC" }));
+    await user.click(screen.getByRole("checkbox", { name: "Load wetlands for NC" }));
     await user.click(screen.getByRole("button", { name: "Load" }));
 
-    expect(await screen.findByText(problems[0])).toBeInTheDocument();
+    expect(
+      await screen.findByText("No enabled source for hydro.wetlands in NC"),
+    ).toBeInTheDocument();
   });
 
   it("shows a moving progress bar for a running load", async () => {
-    stubApi({ loads: [RUNNING] });
+    await addLoadRun({ ...RUNNING, layer: "hydro.wetlands", state: "TX" });
 
     renderRoute(PAGE_URL);
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
     expect(within(cell).getByRole("progressbar")).toBeInTheDocument();
   });
 
   it("shows how much of a running load has downloaded", async () => {
-    stubApi({
-      loads: [
-        { ...RUNNING, stage: "downloading", progress_done: 356515840, progress_total: 1288490188 },
-      ],
+    await addLoadRun({
+      ...RUNNING,
+      layer: "hydro.wetlands",
+      state: "TX",
+      stage: "downloading",
+      progress_done: 356515840,
+      progress_total: 1288490188,
     });
 
     renderRoute(PAGE_URL);
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
     expect(within(cell).getByText("Downloading: 340.0 MB of 1.2 GB")).toBeInTheDocument();
     expect(within(cell).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "28");
   });
 
   it("shows a running load's download when its size isn't known", async () => {
-    stubApi({ loads: [{ ...RUNNING, stage: "downloading", progress_done: 5242880 }] });
-
-    renderRoute(PAGE_URL);
-
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
-    expect(within(cell).getByText("Downloading: 5.0 MB")).toBeInTheDocument();
-  });
-
-  it("shows when a running load is copying data", async () => {
-    stubApi({ loads: [{ ...RUNNING, stage: "copying" }] });
-
-    renderRoute(PAGE_URL);
-
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
-    expect(within(cell).getByText("Copying data")).toBeInTheDocument();
-  });
-
-  it("shows how much of a running load has unzipped", async () => {
-    stubApi({
-      loads: [
-        { ...RUNNING, stage: "unzipping", progress_done: 356515840, progress_total: 1288490188 },
-      ],
+    await addLoadRun({
+      ...RUNNING,
+      layer: "hydro.wetlands",
+      state: "TX",
+      stage: "downloading",
+      progress_done: 5242880,
     });
 
     renderRoute(PAGE_URL);
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
+    expect(within(cell).getByText("Downloading: 5.0 MB")).toBeInTheDocument();
+  });
+
+  it("shows when a running load is copying data", async () => {
+    await addLoadRun({ ...RUNNING, layer: "hydro.wetlands", state: "TX", stage: "copying" });
+
+    renderRoute(PAGE_URL);
+
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
+    expect(within(cell).getByText("Copying data")).toBeInTheDocument();
+  });
+
+  it("shows how much of a running load has unzipped", async () => {
+    await addLoadRun({
+      ...RUNNING,
+      layer: "hydro.wetlands",
+      state: "TX",
+      stage: "unzipping",
+      progress_done: 356515840,
+      progress_total: 1288490188,
+    });
+
+    renderRoute(PAGE_URL);
+
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
     expect(within(cell).getByText("Unzipping: 340.0 MB of 1.2 GB")).toBeInTheDocument();
     expect(within(cell).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "28");
   });
 
   it("shows how much of a running load has been copied", async () => {
-    stubApi({ loads: [{ ...RUNNING, stage: "copying", progress_done: 40, progress_total: 100 }] });
+    await addLoadRun({
+      ...RUNNING,
+      layer: "hydro.wetlands",
+      state: "TX",
+      stage: "copying",
+      progress_done: 40,
+      progress_total: 100,
+    });
 
     renderRoute(PAGE_URL);
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
     expect(within(cell).getByText("Copying data: 40%")).toBeInTheDocument();
     expect(within(cell).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "40");
   });
 
   it("shows when a running load is swapping data", async () => {
-    stubApi({ loads: [{ ...RUNNING, stage: "swapping" }] });
+    await addLoadRun({ ...RUNNING, layer: "hydro.wetlands", state: "TX", stage: "swapping" });
 
     renderRoute(PAGE_URL);
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
     expect(within(cell).getByText("Swapping data")).toBeInTheDocument();
   });
 
   it("shows waiting for a requested load that hasn't started", async () => {
-    stubApi();
+    await fillEveryLoadSlot();
     renderRoute(PAGE_URL);
 
     await loadWetlandsForNC();
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for NC/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for NC/ });
     expect(await within(cell).findByText("waiting")).toBeInTheDocument();
   });
 
   it("shows the row count after a requested load succeeds", async () => {
-    stubApi({ loadsAfterStart: [finishedLoad("hydro.wetlands", "NC", "succeeded")] });
     renderRoute(PAGE_URL);
 
     await loadWetlandsForNC();
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for NC/ });
-    expect(await within(cell).findByText("succeeded")).toBeInTheDocument();
-    expect(within(cell).getByText("2,233,909 rows")).toBeInTheDocument();
+    const cell = await screen.findByRole("cell", { name: /wetlands for NC/ });
+    expect(
+      await within(cell).findByText("succeeded", {}, { timeout: LOADS_RUN_MS }),
+    ).toBeInTheDocument();
+    expect(within(cell).getByText("2 rows")).toBeInTheDocument();
   });
 
   it("shows the error after a requested load fails", async () => {
-    stubApi({ loadsAfterStart: [finishedLoad("hydro.wetlands", "NC", "failed")] });
+    await addSource({
+      layer: "hydro.wetlands",
+      state: "NC",
+      download_url: `${providerUrl}/missing.zip`,
+    });
     renderRoute(PAGE_URL);
 
     await loadWetlandsForNC();
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for NC/ });
-    expect(await within(cell).findByText("failed")).toBeInTheDocument();
-    expect(within(cell).getByText("Download failed with status 404")).toBeInTheDocument();
+    const cell = await screen.findByRole("cell", { name: /wetlands for NC/ });
+    expect(
+      await within(cell).findByText("failed", {}, { timeout: LOADS_RUN_MS }),
+    ).toBeInTheDocument();
+    expect(within(cell).getByText(/404/)).toBeInTheDocument();
   });
 
   it("clears the page 5 seconds after the last load finishes", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    stubApi({ loadsAfterStart: [finishedLoad("hydro.wetlands", "NC", "succeeded")] });
     renderRoute(PAGE_URL);
-    await loadWetlandsForNC(userWithTimers());
-    await screen.findByText("succeeded");
+    await loadWetlandsForNC();
+    await screen.findByText("succeeded", {}, { timeout: LOADS_RUN_MS });
 
-    await vi.advanceTimersByTimeAsync(5000);
-
-    await waitFor(() => expect(screen.queryByText("succeeded")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText("succeeded")).not.toBeInTheDocument(), {
+      timeout: 7000,
+    });
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
   });
 
   it("keeps asking for load status while a requested load is waiting", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const fetchStub = stubApi();
+    await fillEveryLoadSlot();
+    const requests = watchRequests();
     renderRoute(PAGE_URL);
-    await loadWetlandsForNC(userWithTimers());
+    await loadWetlandsForNC();
     await screen.findByText("waiting");
-    const before = loadRequestCount(fetchStub, "GET");
+    const before = loadRequests(requests, "GET").length;
 
-    await vi.advanceTimersByTimeAsync(3000);
-
-    await waitFor(() => expect(loadRequestCount(fetchStub, "GET")).toBeGreaterThan(before));
+    await waitFor(() => expect(loadRequests(requests, "GET").length).toBeGreaterThan(before), {
+      timeout: 4000,
+    });
   });
 
   it("asks for load status every 3 seconds while a load is running", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const fetchStub = stubApi({ loads: [RUNNING] });
+    await addLoadRun({ ...RUNNING, layer: "hydro.wetlands", state: "TX" });
+    const requests = watchRequests();
     renderRoute(PAGE_URL);
     await screen.findByRole("progressbar");
-    const before = loadRequestCount(fetchStub, "GET");
+    const before = loadRequests(requests, "GET").length;
 
-    await vi.advanceTimersByTimeAsync(3000);
-
-    await waitFor(() => expect(loadRequestCount(fetchStub, "GET")).toBeGreaterThan(before));
+    await waitFor(() => expect(loadRequests(requests, "GET").length).toBeGreaterThan(before), {
+      timeout: 4000,
+    });
   });
 
   it("stops asking for load status when no load is running", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const fetchStub = stubApi({ loads: [SUCCEEDED] });
+    await addLoadRun({ ...FINISHED, layer: "hydro.wetlands", state: "TX", rows_loaded: 2 });
+    const requests = watchRequests();
     renderRoute(PAGE_URL);
-    await waitFor(() => expect(loadRequestCount(fetchStub, "GET")).toBe(1));
+    await waitFor(() => expect(loadRequests(requests, "GET")).toHaveLength(1));
 
-    await vi.advanceTimersByTimeAsync(3000);
+    await new Promise((wait) => setTimeout(wait, 3500));
 
-    expect(loadRequestCount(fetchStub, "GET")).toBe(1);
+    expect(loadRequests(requests, "GET")).toHaveLength(1);
   });
 });
 
-// "Now" for the date tests: 3 days, 10 hours, and 20 minutes after SUCCEEDED finished.
-const NOW = new Date("2026-11-20T12:00:00Z");
+/**
+ * A time this long before now, as the API sends it.
+ */
+function before(milliseconds: number): string {
+  return new Date(Date.now() - milliseconds).toISOString();
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Open the Dates menu and pick a time zone and a style.
  */
-async function pickDates(timeZone: string, style: string, user = userWithTimers()) {
+async function pickDates(timeZone: string, style: string, user = userEvent.setup()) {
   await user.click(await screen.findByRole("button", { name: "Dates" }));
   await user.click(await screen.findByRole("combobox", { name: "Time zone" }));
   await user.click(await screen.findByRole("option", { name: timeZone }));
@@ -653,79 +647,93 @@ async function pickDates(timeZone: string, style: string, user = userWithTimers(
 
 describe("/admin/reference last updated", () => {
   it("shows how long ago each box was last updated", async () => {
-    vi.useFakeTimers({ now: NOW, shouldAdvanceTime: true });
-    stubApi({ loads: [SUCCEEDED] });
+    const finished = before(3 * DAY_MS + 10 * 60 * 60 * 1000);
+    await addLoadRun({
+      layer: "hydro.wetlands",
+      state: "TX",
+      rows_loaded: 2,
+      started_at: finished,
+      finished_at: finished,
+    });
     renderRoute(PAGE_URL);
 
-    await addState("TX", userWithTimers());
+    await addState("TX");
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
     expect(await within(cell).findByText("Updated 3 days ago")).toBeInTheDocument();
   });
 
   it("shows when a box's last load failed", async () => {
-    vi.useFakeTimers({ now: NOW, shouldAdvanceTime: true });
-    stubApi({ loads: [FAILED] });
+    const finished = before(3 * DAY_MS + 10 * 60 * 60 * 1000);
+    await addLoadRun({
+      layer: "boundaries.states",
+      state: "TX",
+      status: "failed",
+      error: "Download failed with status 404",
+      started_at: finished,
+      finished_at: finished,
+    });
     renderRoute(PAGE_URL);
 
-    await addState("TX", userWithTimers());
+    await addState("TX");
 
-    const cell = await screen.findByRole("cell", { name: /States for TX/ });
+    const cell = await screen.findByRole("cell", { name: /states for TX/ });
     expect(await within(cell).findByText("Failed 3 days ago")).toBeInTheDocument();
   });
 
   it("shows when a box has never been loaded", async () => {
-    vi.useFakeTimers({ now: NOW, shouldAdvanceTime: true });
-    stubApi({ loads: [SUCCEEDED] });
+    await addLoadRun({ ...FINISHED, layer: "hydro.wetlands", state: "TX", rows_loaded: 2 });
     renderRoute(PAGE_URL);
 
-    await addState("NC", userWithTimers());
+    await addState("NC");
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for NC/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for NC/ });
     expect(await within(cell).findByText("Never loaded")).toBeInTheDocument();
   });
 
   it("shows the date and local time once a load is 7 days old", async () => {
-    vi.useFakeTimers({ now: NOW, shouldAdvanceTime: true });
-    stubApi({ loads: [{ ...SUCCEEDED, finished_at: "2026-10-20T12:00:00Z" }] });
+    await addLoadRun({
+      layer: "hydro.wetlands",
+      state: "TX",
+      rows_loaded: 2,
+      started_at: "2026-10-20T11:00:00Z",
+      finished_at: "2026-10-20T12:00:00Z",
+    });
     renderRoute(PAGE_URL);
 
-    await addState("TX", userWithTimers());
+    await addState("TX");
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
     expect(await within(cell).findByText("Updated 2026-10-20 08:00")).toBeInTheDocument();
   });
 
   it("shows UTC times with a Z when UTC is picked", async () => {
-    vi.useFakeTimers({ now: NOW, shouldAdvanceTime: true });
-    stubApi({ loads: [SUCCEEDED] });
-    const user = userWithTimers();
+    await addLoadRun({ ...FINISHED, layer: "hydro.wetlands", state: "TX", rows_loaded: 2 });
+    const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("TX", user);
 
     await pickDates("UTC", "Full date", user);
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
     expect(await within(cell).findByText("Updated 2026-11-17 01:40Z")).toBeInTheDocument();
   });
 
   it("shows times in any time zone picked", async () => {
-    vi.useFakeTimers({ now: NOW, shouldAdvanceTime: true });
-    stubApi({ loads: [SUCCEEDED] });
-    const user = userWithTimers();
+    await addLoadRun({ ...FINISHED, layer: "hydro.wetlands", state: "TX", rows_loaded: 2 });
+    const user = userEvent.setup();
     renderRoute(PAGE_URL);
     await addState("TX", user);
 
     await pickDates("America/Chicago", "Full date", user);
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
     expect(await within(cell).findByText("Updated 2026-11-16 19:40")).toBeInTheDocument();
   });
 
   it("keeps the picked date settings after the page is opened again", async () => {
-    vi.useFakeTimers({ now: NOW, shouldAdvanceTime: true });
-    stubApi({ loads: [SUCCEEDED] });
-    const user = userWithTimers();
+    await addLoadRun({ ...FINISHED, layer: "hydro.wetlands", state: "TX", rows_loaded: 2 });
+    const user = userEvent.setup();
     const first = renderRoute(PAGE_URL);
     await pickDates("UTC", "Full date", user);
     first.unmount();
@@ -733,7 +741,7 @@ describe("/admin/reference last updated", () => {
     renderRoute(PAGE_URL);
     await addState("TX", user);
 
-    const cell = await screen.findByRole("cell", { name: /Wetlands for TX/ });
+    const cell = await screen.findByRole("cell", { name: /wetlands for TX/ });
     expect(await within(cell).findByText("Updated 2026-11-17 01:40Z")).toBeInTheDocument();
   });
 });

@@ -9,8 +9,8 @@ on:
 permissions:
   contents: read
 
-# Settings the API reads at startup. The database is a throwaway service container,
-# so the password is not a secret.
+# Settings the API reads at startup. The tests start their own databases in containers
+# (testcontainers), so these only have to be valid; the password is not a secret.
 env:
   DATABASE_HOST: localhost
   DATABASE_PORT: "5432"
@@ -33,20 +33,6 @@ jobs:
   api:
     name: API
     runs-on: ubuntu-24.04
-    services:
-      postgres:
-        image: docker.io/postgis/postgis:18-3.6
-        env:
-          POSTGRES_USER: atlas
-          POSTGRES_PASSWORD: ci-password-not-a-secret
-          POSTGRES_DB: atlas
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U atlas"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     defaults:
       run:
         working-directory: api
@@ -57,11 +43,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes gdal-bin
-
-      - name: Create the reference roles and database
-        env:
-          PGPASSWORD: ci-password-not-a-secret
-        run: psql --host localhost --username atlas --dbname postgres --set ON_ERROR_STOP=1 --file ../deploy/local/reference-setup.sql
 
       - uses: astral-sh/setup-uv@v10.4.2
         with:
@@ -91,6 +72,22 @@ jobs:
         working-directory: web
     steps:
       - uses: actions/checkout@v7.0.1
+
+      # The web tests run the real API (with uv) against containers, and the API's loads
+      # and test datasets use GDAL.
+      - name: Install GDAL
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gdal-bin
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          working-directory: api
+          enable-cache: true
+
+      - name: Install API dependencies
+        working-directory: api
+        run: uv sync --locked
 
       - uses: voidzero-dev/setup-vp@v1.22.0
         with:
