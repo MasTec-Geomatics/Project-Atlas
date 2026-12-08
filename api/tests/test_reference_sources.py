@@ -2,17 +2,18 @@
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, insert
-from sqlalchemy.exc import SQLAlchemyError
 
 from src.app import app
-from src.reference import api
-from src.reference.load import CheckedLink, SourceLayer
+from src.reference.load import plan_loads, run_loads
 from src.reference.models.public import LoadRun, SourceCheck
+from tests.conftest import Provider, Share
+from tests.test_reference_load import WETLANDS, add_source, database_refuses, write_zip
+from tests.test_reference_share import add_well_files
 
 client = TestClient(app)
 
@@ -154,70 +155,59 @@ def test_check_unknown_layer(api_engine: Engine) -> None:
     assert response.status_code == 422
 
 
-def test_check_streams_progress_then_the_result(
-    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def stage_order(events: list[dict[str, Any]]) -> list[str]:
+    """The stages streamed, each listed once per run of repeats."""
+    stages = [event["stage"] for event in events]
+    return [stage for index, stage in enumerate(stages) if index == 0 or stages[index - 1] != stage]
+
+
+def test_check_streams_progress_then_the_result(api_engine: Engine, provider: Provider) -> None:
     """A link check streams the download, then the unzip, then reading, then the result."""
-
-    def fake_check_link(*_args: Any, file_name: str | None, progress: Any) -> CheckedLink:
-        assert file_name is None
-        progress("downloading", 340, 1200)
-        progress("unzipping", 500, 4000)
-        progress("reading", None, None)
-        return CheckedLink(
-            format="GPKG",
-            layers=[SourceLayer(name="places", fields=["NAME"])],
-        )
-
-    monkeypatch.setitem(vars(api), "check_link", fake_check_link)
-
-    response = client.post(
-        f"{URL}/check",
-        json={"layer": "boundaries.places", "state": "TX", "download_url": "https://example.com/a"},
-    )
-
-    assert response.headers["content-type"].startswith("application/x-ndjson")
-    assert check_events(response.text) == [
-        {"stage": "downloading", "progress_done": 340, "progress_total": 1200},
-        {"stage": "unzipping", "progress_done": 500, "progress_total": 4000},
-        {"stage": "reading"},
-        {
-            "stage": "done",
-            "result": {
-                "format": "GPKG",
-                "layers": [{"name": "places", "fields": ["NAME"]}],
-            },
-        },
-    ]
-
-
-def test_check_passes_the_share_file_name(
-    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A share link check passes its file name to the check."""
-    checked_names: list[str | None] = []
-
-    def fake_check_link(*_args: Any, file_name: str | None, progress: Any) -> CheckedLink:
-        checked_names.append(file_name)
-        progress("reading", None, None)
-        return CheckedLink(format="ESRI Shapefile", layers=[])
-
-    monkeypatch.setitem(vars(api), "check_link", fake_check_link)
+    write_zip(provider.folder, "wetlands", WETLANDS)
+    size = (provider.folder / "wetlands.zip").stat().st_size
 
     response = client.post(
         f"{URL}/check",
         json={
-            "layer": "energy.pipelines",
+            "layer": "hydro.wetlands",
             "state": "TX",
-            "download_url": "https://mft.rrc.texas.gov/link/pipelines",
+            "download_url": f"{provider.url}/wetlands.zip",
+        },
+    )
+
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    events = check_events(response.text)
+    assert stage_order(events) == ["downloading", "unzipping", "reading", "done"]
+    downloaded = [event for event in events if event["stage"] == "downloading"][-1]
+    assert (downloaded["progress_done"], downloaded["progress_total"]) == (size, size)
+    assert events[-1] == {
+        "stage": "done",
+        "result": {
+            "format": "ESRI Shapefile",
+            "layers": [{"name": "wetlands", "fields": ["ATTRIBUTE", "WETLAND_TY", "ACRES"]}],
+        },
+    }
+
+
+def test_check_passes_the_share_file_name(api_engine: Engine, share: Share, tmp_path: Path) -> None:
+    """A share link check opens the first file matching its file name."""
+    add_well_files(share, tmp_path)
+
+    response = client.post(
+        f"{URL}/check",
+        json={
+            "layer": "energy.oilgas_wells",
+            "state": "TX",
+            "download_url": share.url,
             "access_type": "share",
             "format": "ESRI Shapefile",
-            "file_name": "pipeline{county}.zip",
+            "file_name": "well{county}.zip",
         },
     )
 
     assert response.status_code == 200
-    assert checked_names == ["pipeline{county}.zip"]
+    assert check_events(response.text)[-1]["stage"] == "done"
+    assert share.downloads() == ["well001.zip"]
 
 
 def add_check(
@@ -236,18 +226,16 @@ def add_check(
         )
 
 
-def test_run_source_checks_streams_each_source(
-    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Check for updates streams each source as it's checked, then how many were checked."""
+def load_wetlands(engine: Engine, provider: Provider, states: list[str]) -> None:
+    """Serve a wetlands file, add its source, and load it for each state."""
+    write_zip(provider.folder, "wetlands", WETLANDS)
+    add_source(engine, layer="hydro.wetlands", download_url=f"{provider.url}/wetlands.zip")
+    run_loads(engine, [plan_loads(engine, "hydro.wetlands", state) for state in states])
 
-    def fake_check_sources(engine: Engine, *, progress: Any) -> int:
-        assert engine is api_engine
-        progress(0, 2, "hydro.wetlands", "NC")
-        progress(1, 2, "hydro.wetlands", "TX")
-        return 2
 
-    monkeypatch.setitem(vars(api), "check_sources", fake_check_sources)
+def test_run_source_checks_streams_each_source(api_engine: Engine, provider: Provider) -> None:
+    """Check for updates streams each loaded layer and state as it's checked, then the count."""
+    load_wetlands(api_engine, provider, ["NC", "TX"])
 
     response = client.post(f"{URL}/checks")
 
@@ -267,19 +255,16 @@ def test_run_source_checks_with_nothing_loaded(api_engine: Engine) -> None:
     assert check_events(response.text) == [{"stage": "done", "checked": 0, "total": 0}]
 
 
-def test_run_source_checks_failure(api_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_source_checks_failure(api_engine: Engine, provider: Provider) -> None:
     """A check that can't finish streams the reason as the last line."""
+    load_wetlands(api_engine, provider, ["TX"])
 
-    def failing_check_sources(_engine: Engine, *, progress: Any) -> int:
-        progress(0, 1, "hydro.wetlands", "TX")
-        raise SQLAlchemyError("the reference database went away")
-
-    monkeypatch.setitem(vars(api), "check_sources", failing_check_sources)
-
-    response = client.post(f"{URL}/checks")
+    with database_refuses(api_engine, "public.source_checks", "INSERT", "true"):
+        response = client.post(f"{URL}/checks")
 
     *_, last = check_events(response.text)
-    assert last == {"stage": "failed", "error": "the reference database went away"}
+    assert last["stage"] == "failed"
+    assert "the database refused this write" in last["error"]
 
 
 def test_updates_from_the_last_check(api_engine: Engine) -> None:

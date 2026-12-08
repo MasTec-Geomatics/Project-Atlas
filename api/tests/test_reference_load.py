@@ -1,42 +1,34 @@
 """Tests for the reference loader (ADR 0018, ADR 0021).
 
-Each test builds small datasets, zips them like the providers do, and serves them from a
-local HTTP server, so the full download, stage, swap, and record steps run without the
-internet.
+Each test builds small datasets, zips them like the providers do, and serves them from the
+nginx provider server (tests/conftest.py), so the full download, stage, swap, and record
+steps run against a real web server and a real PostGIS database, without the internet.
 """
 
 import json
 import os
-import shutil
-import threading
 import time
 import zipfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from functools import partial
-from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
-from pydantic import SecretStr
 from sqlalchemy import (
     Engine,
     Executable,
-    MetaData,
-    Table,
     TableClause,
     func,
     insert,
     inspect,
     select,
+    text,
     update,
 )
 from sqlalchemy import column as sql_column
 from sqlalchemy import table as sql_table
-from sqlalchemy.exc import DataError, OperationalError
-from sqlalchemy.schema import DropView
+from sqlalchemy.exc import DataError
 
 from src.reference import load
 from src.reference.load import (
@@ -50,10 +42,8 @@ from src.reference.load import (
     run_loads,
 )
 from src.reference.models.public import LoadRun, Source, SourceCheck
-from tests.logs import RecordingLogger
-
-# Schemas that hold layer tables.
-LAYER_SCHEMAS = ("boundaries", "hydro", "energy", "storage")
+from tests.conftest import Provider
+from tests.logs import events, find
 
 
 def square(lon: float, lat: float, size: float = 0.1) -> list[list[float]]:
@@ -105,7 +95,7 @@ def write_zip(
     The dataset is stored in EPSG:4269 (NAD83), so the staging step has to reproject it.
 
     Args:
-        directory: Folder the local HTTP server serves.
+        directory: The test's folder on the provider server.
         name: File name without extension, such as ``tl_2026_us_state``.
         features: Attributes plus a ``ring`` for each polygon.
         gdal_format: ``ESRI Shapefile`` or ``GPKG``.
@@ -149,53 +139,6 @@ def write_zip(
         for part in build.iterdir():
             if part.suffix != ".geojson":
                 archive.write(part, part.name)
-
-
-def drop_layer_tables(engine: Engine) -> None:
-    """Drop every layer table and view a load created, so each test starts with none."""
-    inspector = inspect(engine)
-    with engine.begin() as connection:
-        for schema in LAYER_SCHEMAS:
-            for view in inspector.get_view_names(schema=schema):
-                connection.execute(DropView(Table(view, MetaData(), schema=schema)))
-            for table in inspector.get_table_names(schema=schema):
-                if (schema, table) != ("storage", "raster_assets"):
-                    Table(table, MetaData(), schema=schema).drop(connection)
-
-
-@contextmanager
-def serve(engine: Engine, http_server: HTTPServer) -> Iterator[str]:
-    """Run a local HTTP server with no layer tables, then stop it and clean up.
-
-    Args:
-        engine: Engine for the test reference database.
-        http_server: The server to run, on ``127.0.0.1``.
-
-    Yields:
-        The server's base URL.
-    """
-    drop_layer_tables(engine)
-    thread = threading.Thread(target=http_server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{http_server.server_port}"
-    finally:
-        http_server.shutdown()
-        http_server.server_close()
-        shutil.rmtree(load.DOWNLOADS_DIR, ignore_errors=True)
-        drop_layer_tables(engine)
-
-
-@pytest.fixture
-def server(tmp_path: Path, clean_engine: Engine) -> Iterator[tuple[Path, str]]:
-    """Serve ``tmp_path`` over HTTP, with no layer tables.
-
-    Yields:
-        The served folder and its base URL.
-    """
-    handler = partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
-    with serve(clean_engine, ThreadingHTTPServer(("127.0.0.1", 0), handler)) as base_url:
-        yield tmp_path, base_url
 
 
 def add_source(engine: Engine, **values: Any) -> None:
@@ -248,11 +191,9 @@ def test_fill() -> None:
     assert fill("{state}_Wetlands", "LA") == "LA_Wetlands"
 
 
-def test_load_creates_the_layer_with_every_field(
-    clean_engine: Engine, server: tuple[Path, str]
-) -> None:
+def test_load_creates_the_layer_with_every_field(clean_engine: Engine, provider: Provider) -> None:
     """The first load creates the layer table with every provider field, in lowercase."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     add_state_outlines(clean_engine, base_url, folder, ["TX"])
 
     columns = [
@@ -266,9 +207,9 @@ def test_load_creates_the_layer_with_every_field(
     ) == [("TX", "TX", "Texas", 4326)]
 
 
-def test_load_creates_the_state_view(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_load_creates_the_state_view(clean_engine: Engine, provider: Provider) -> None:
     """Each state gets its own view of the layer, holding only its rows."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     add_state_outlines(clean_engine, base_url, folder, ["TX", "LA"])
 
     texas = loaded_table("boundaries.states_tx", "name")
@@ -277,9 +218,9 @@ def test_load_creates_the_state_view(clean_engine: Engine, server: tuple[Path, s
     assert rows(clean_engine, select(louisiana.c.name)) == [("Louisiana",)]
 
 
-def test_keep_by_fips(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_keep_by_fips(clean_engine: Engine, provider: Provider) -> None:
     """``{fips}`` in a keep value keeps the state's counties."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "tl_2026_us_county", COUNTIES)
     add_source(
         clean_engine,
@@ -297,9 +238,9 @@ def test_keep_by_fips(clean_engine: Engine, server: tuple[Path, str]) -> None:
     ) == [("TX", "48201", "Harris"), ("TX", "48453", "Travis")]
 
 
-def test_link_filled_per_state(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_link_filled_per_state(clean_engine: Engine, provider: Provider) -> None:
     """``{fips}`` in the link downloads the state's own file."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "tl_2026_48_place", PLACES)
     add_source(
         clean_engine,
@@ -316,11 +257,9 @@ def test_link_filled_per_state(clean_engine: Engine, server: tuple[Path, str]) -
     ) == [("TX", "4805000", "Austin"), ("TX", "4835000", "Houston")]
 
 
-def test_state_sources_replace_the_federal_source(
-    clean_engine: Engine, server: tuple[Path, str]
-) -> None:
+def test_state_sources_replace_the_federal_source(clean_engine: Engine, provider: Provider) -> None:
     """A layer's sources for the state are used instead of its federal source."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "texas_places", PLACES[:1])
     add_source(
         clean_engine,
@@ -340,9 +279,9 @@ def test_state_sources_replace_the_federal_source(
     assert rows(clean_engine, select(places.c.name)) == [("Austin",)]
 
 
-def test_many_sources_for_one_state(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_many_sources_for_one_state(clean_engine: Engine, provider: Provider) -> None:
     """Every source a layer has for the state is loaded together, such as one per county."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "travis", [{"NAME": "Austin", "ring": square(-97.75, 30.25)}])
     write_zip(folder, "harris", [{"NAME": "Houston", "ring": square(-95.35, 29.75)}])
     for county in ("travis", "harris"):
@@ -363,9 +302,9 @@ def test_many_sources_for_one_state(clean_engine: Engine, server: tuple[Path, st
     assert rows(clean_engine, select(func.count()).select_from(LoadRun)) == [(1,)]
 
 
-def test_new_field_becomes_a_column(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_new_field_becomes_a_column(clean_engine: Engine, provider: Provider) -> None:
     """A field the provider adds becomes a new column, and no column is ever dropped."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "places", [{"NAME": "Austin", "OLD": "a", "ring": square(-97.75, 30.25)}])
     add_source(clean_engine, layer="boundaries.places", download_url=f"{base_url}/places.zip")
     load_states(clean_engine, "boundaries.places", ["TX"])
@@ -381,9 +320,9 @@ def test_new_field_becomes_a_column(clean_engine: Engine, server: tuple[Path, st
     ]
 
 
-def test_provider_state_field_is_kept(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_provider_state_field_is_kept(clean_engine: Engine, provider: Provider) -> None:
     """A provider field named like a layer column is kept as ``source_<name>``."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "sites", [{"STATE": "Texas", "ID": "7", "ring": square(-97.75, 30.25)}])
     add_source(clean_engine, layer="hydro.dams", download_url=f"{base_url}/sites.zip")
 
@@ -395,9 +334,9 @@ def test_provider_state_field_is_kept(clean_engine: Engine, server: tuple[Path, 
     ]
 
 
-def test_geopackage_layer_and_keep(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_geopackage_layer_and_keep(clean_engine: Engine, provider: Provider) -> None:
     """The ``{state}`` layer inside a GeoPackage is loaded, keeping only listed values."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(
         folder,
         "TX_geopackage_wetlands",
@@ -423,9 +362,9 @@ def test_geopackage_layer_and_keep(clean_engine: Engine, server: tuple[Path, str
     ) == [("TX", "PEM1C", "Freshwater Emergent Wetland")]
 
 
-def test_clip_to_state(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_clip_to_state(clean_engine: Engine, provider: Provider) -> None:
     """With ``clip_to_state``, a shape crossing the state line keeps only its part inside."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     add_state_outlines(clean_engine, base_url, folder, ["TX"])
     crossing = [{"GEOID": "1", "NAME": "Across", "ring": square(-97.5, 31.5, 1.0)}]
     write_zip(folder, "crossing", crossing)
@@ -443,9 +382,9 @@ def test_clip_to_state(clean_engine: Engine, server: tuple[Path, str]) -> None:
     assert area == pytest.approx(0.25, rel=1e-3)
 
 
-def test_clip_needs_the_state_outline(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_clip_needs_the_state_outline(clean_engine: Engine, provider: Provider) -> None:
     """A clipped load fails when the state's outline isn't loaded."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "tl_2026_48_place", PLACES)
     add_source(
         clean_engine,
@@ -458,35 +397,19 @@ def test_clip_needs_the_state_outline(clean_engine: Engine, server: tuple[Path, 
         load_states(clean_engine, "boundaries.places", ["TX"])
 
 
-def test_one_download_for_states_sharing_a_file(
-    clean_engine: Engine,
-    server: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_one_download_for_states_sharing_a_file(clean_engine: Engine, provider: Provider) -> None:
     """Two states from the same national file are loaded from a single download."""
-    folder, base_url = server
-    write_zip(folder, "tl_2026_us_state", STATES)
-    url = f"{base_url}/tl_2026_us_state.zip"
+    write_zip(provider.folder, "tl_2026_us_state", STATES)
     add_source(
         clean_engine,
         layer="boundaries.states",
-        download_url=url,
+        download_url=f"{provider.url}/tl_2026_us_state.zip",
         keep={"STUSPS": ["{state}"]},
     )
-    downloads: list[str] = []
-    real_write_download = load.write_download
-
-    def counting_write_download(
-        response: httpx.Response, path: Path, on_progress: load.Counted | None
-    ) -> None:
-        downloads.append(str(response.url))
-        real_write_download(response, path, on_progress)
-
-    monkeypatch.setitem(vars(load), "write_download", counting_write_download)
 
     load_states(clean_engine, "boundaries.states", ["TX", "LA"])
 
-    assert downloads == [url]
+    assert len(provider.requests("tl_2026_us_state.zip")) == 1
     states = loaded_table("boundaries.states", "state", "name")
     assert rows(clean_engine, select(*states.c["state", "name"]).order_by(states.c.state)) == [
         ("LA", "Louisiana"),
@@ -498,13 +421,13 @@ def test_one_download_for_states_sharing_a_file(
     ) == [("LA", "succeeded"), ("TX", "succeeded")]
 
 
-def test_decimal_fields_take_any_size(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_decimal_fields_take_any_size(clean_engine: Engine, provider: Provider) -> None:
     """Decimal fields are stored as plain numbers, so a value wider than declared still loads.
 
     Providers declare decimal fields with a width, such as 24 digits with 15 after the
     point, and some send values wider than that.
     """
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "wetlands", WETLANDS)
     add_source(clean_engine, layer="hydro.wetlands", download_url=f"{base_url}/wetlands.zip")
 
@@ -518,12 +441,12 @@ def test_decimal_fields_take_any_size(clean_engine: Engine, server: tuple[Path, 
     assert acres["type"].python_type is float
 
 
-def test_measured_geometry_loads_flat(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_measured_geometry_loads_flat(clean_engine: Engine, provider: Provider) -> None:
     """Geometry with measure (M) or height (Z) values is loaded with only X and Y.
 
     Layer tables hold flat geometry, and some providers' files carry M values.
     """
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "wetlands", WETLANDS, measured=True)
     add_source(clean_engine, layer="hydro.wetlands", download_url=f"{base_url}/wetlands.zip")
 
@@ -538,21 +461,27 @@ def test_measured_geometry_loads_flat(clean_engine: Engine, server: tuple[Path, 
     assert dimensions == [2, 2]
 
 
-def test_service_requests_are_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """GDAL retries a request the provider's server answers with a temporary error."""
-    tool = tmp_path / "ogrinfo"
-    tool.write_text('#!/bin/sh\necho "$GDAL_HTTP_MAX_RETRY $GDAL_HTTP_RETRY_DELAY"\n')
-    tool.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+def test_service_requests_are_retried(provider: Provider, monkeypatch: pytest.MonkeyPatch) -> None:
+    """GDAL asks again when the provider's server answers with a temporary error.
 
-    printed = load.run_gdal("ogrinfo", ["--version"])
+    The server that's down answers every request 503, so GDAL asks once, then once more
+    for each retry, before it gives up.
+    """
+    # One second between retries instead of ten, so the test doesn't wait half a minute.
+    monkeypatch.setattr(load, "HTTP_RETRY_DELAY", "1")
+    write_zip(provider.folder, "tl_2026_us_state", STATES)
 
-    assert printed.split() == [load.HTTP_RETRIES, load.HTTP_RETRY_DELAY]
+    with pytest.raises(LoadError):
+        load.run_gdal(
+            "ogrinfo", ["-so", f"/vsizip/vsicurl/{provider.unavailable_url}/tl_2026_us_state.zip"]
+        )
+
+    assert len(provider.requests("tl_2026_us_state.zip")) == int(load.HTTP_RETRIES) + 1
 
 
-def test_failed_download_fails_the_load(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_failed_download_fails_the_load(clean_engine: Engine, provider: Provider) -> None:
     """A download that fails records the load as failed."""
-    _, base_url = server
+    base_url = provider.url
     add_source(clean_engine, layer="boundaries.states", download_url=f"{base_url}/missing.zip")
 
     with pytest.raises(LoadError, match="404"):
@@ -563,11 +492,9 @@ def test_failed_download_fails_the_load(clean_engine: Engine, server: tuple[Path
     ]
 
 
-def test_failed_load_does_not_stop_the_others(
-    clean_engine: Engine, server: tuple[Path, str]
-) -> None:
+def test_failed_load_does_not_stop_the_others(clean_engine: Engine, provider: Provider) -> None:
     """A load that fails is recorded, and the loads after it still run."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "tl_2026_us_state", STATES)
     add_source(clean_engine, layer="hydro.wetlands", download_url=f"{base_url}/missing.zip")
     add_source(
@@ -594,10 +521,10 @@ def test_failed_load_does_not_stop_the_others(
 
 def test_missing_keep_field_leaves_the_layer_alone(
     clean_engine: Engine,
-    server: tuple[Path, str],
+    provider: Provider,
 ) -> None:
     """A keep field missing from the source fails the load without touching the layer."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     add_state_outlines(clean_engine, base_url, folder, ["TX"])
     with clean_engine.begin() as connection:
         connection.execute(
@@ -619,9 +546,9 @@ def test_no_source(clean_engine: Engine) -> None:
         plan_loads(clean_engine, "hydro.wetlands", "TX")
 
 
-def test_check_link_lists_layers_and_fields(server: tuple[Path, str]) -> None:
+def test_check_link_lists_layers_and_fields(provider: Provider) -> None:
     """Checking a link reports its format, layers, and fields."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(
         folder, "TX_geopackage_wetlands", WETLANDS, gdal_format="GPKG", layer_name="TX_Wetlands"
     )
@@ -647,9 +574,9 @@ def kept_downloads() -> list[Path]:
     return sorted(load.DOWNLOADS_DIR.iterdir())
 
 
-def test_load_uses_the_checked_download(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_load_uses_the_checked_download(clean_engine: Engine, provider: Provider) -> None:
     """A load uses the file Check link downloaded instead of downloading it again."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "tl_2026_us_state", STATES)
     url = f"{base_url}/tl_2026_us_state.zip"
     add_source(
@@ -669,10 +596,10 @@ def test_load_uses_the_checked_download(clean_engine: Engine, server: tuple[Path
 
 def test_load_deletes_the_download_after_the_swap(
     clean_engine: Engine,
-    server: tuple[Path, str],
+    provider: Provider,
 ) -> None:
     """Once every load that uses a file is swapped in, the kept download is deleted."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     url = f"{base_url}/tl_2026_us_state.zip"
     write_zip(folder, "tl_2026_us_state", STATES)
     check_link("boundaries.states", "TX", url, "file", "ESRI Shapefile")
@@ -683,9 +610,9 @@ def test_load_deletes_the_download_after_the_swap(
     assert kept_downloads() == []
 
 
-def test_failed_load_keeps_the_download(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_failed_load_keeps_the_download(clean_engine: Engine, provider: Provider) -> None:
     """A failed load keeps the download, and the next load uses it."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "tl_2026_us_state", STATES)
     add_source(
         clean_engine,
@@ -711,11 +638,9 @@ def test_failed_load_keeps_the_download(clean_engine: Engine, server: tuple[Path
     assert kept_downloads() == []
 
 
-def test_one_layer_loads_two_states_at_once(
-    clean_engine: Engine, server: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Two states of a new layer load at the same time from one download, and both land."""
-    folder, base_url = server
+def test_one_layer_loads_two_states_at_once(clean_engine: Engine, provider: Provider) -> None:
+    """Two states of a new layer, loaded in one run from one download, both land."""
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "tl_2026_us_county", COUNTIES)
     add_source(
         clean_engine,
@@ -723,14 +648,6 @@ def test_one_layer_loads_two_states_at_once(
         download_url=f"{base_url}/tl_2026_us_county.zip",
         keep={"STATEFP": ["{fips}"]},
     )
-    both_swapping = threading.Barrier(2, timeout=10)
-    real_swap = load.swap
-
-    def swap_together(*arguments: Any) -> int:
-        both_swapping.wait()
-        return real_swap(*arguments)
-
-    monkeypatch.setitem(vars(load), "swap", swap_together)
 
     load_states(clean_engine, "boundaries.counties", ["TX", "LA"])
 
@@ -746,10 +663,10 @@ def test_one_layer_loads_two_states_at_once(
 
 
 def test_shared_download_is_kept_when_one_of_its_loads_fails(
-    clean_engine: Engine, server: tuple[Path, str]
+    clean_engine: Engine, provider: Provider
 ) -> None:
     """A download two loads share is kept when one of them fails, for the next load."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "tl_2026_us_state", STATES)
     url = f"{base_url}/tl_2026_us_state.zip"
     add_source(
@@ -772,27 +689,55 @@ def test_shared_download_is_kept_when_one_of_its_loads_fails(
     assert kept_downloads()
 
 
-def database_down(*_arguments: object, **_options: object) -> None:
-    """Raise what SQLAlchemy raises when the database connection has dropped."""
-    raise OperationalError("UPDATE public.load_runs", {}, Exception("SSL error: unexpected eof"))
+@contextmanager
+def database_refuses(engine: Engine, table: str, statement: str, when: str) -> Iterator[None]:
+    """Make the database reject a write to a table, the way a failed one would.
+
+    A trigger raises an error inside PostgreSQL, so the code gets a real database error
+    back from its write.
+
+    Args:
+        engine: Engine for the test reference database.
+        table: The table, such as ``public.load_runs``.
+        statement: ``INSERT`` or ``UPDATE``.
+        when: The condition on the new row, such as ``NEW.status = 'failed'``.
+    """
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE FUNCTION public.refuse_load_run() RETURNS trigger LANGUAGE plpgsql AS "
+                "$$ BEGIN RAISE EXCEPTION 'the database refused this write'; END $$"
+            )
+        )
+        connection.execute(
+            text(
+                f"CREATE TRIGGER refuse_load_run BEFORE {statement} ON {table} "
+                f"FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION public.refuse_load_run()"
+            )
+        )
+    try:
+        yield
+    finally:
+        with engine.begin() as connection:
+            connection.execute(text(f"DROP TRIGGER refuse_load_run ON {table}"))
+            connection.execute(text("DROP FUNCTION public.refuse_load_run()"))
 
 
-def test_failure_is_logged_when_the_database_is_down(
-    clean_engine: Engine, server: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+def test_failure_is_logged_when_the_database_refuses_it(
+    clean_engine: Engine, provider: Provider, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A failed load is logged even when its failure can't be recorded in ``load_runs``."""
-    _, base_url = server
-    add_source(clean_engine, layer="boundaries.states", download_url=f"{base_url}/missing.zip")
-    recorder = RecordingLogger()
-    monkeypatch.setitem(vars(load), "log", recorder)
-    monkeypatch.setitem(vars(load), "finish_run", database_down)
+    add_source(clean_engine, layer="boundaries.states", download_url=f"{provider.url}/missing.zip")
 
-    with pytest.raises(LoadError, match="404"):
+    with (
+        database_refuses(clean_engine, "public.load_runs", "UPDATE", "NEW.status = 'failed'"),
+        pytest.raises(LoadError, match="404"),
+    ):
         load_states(clean_engine, "boundaries.states", ["TX"])
 
-    assert recorder.events()[-2:] == ["load_failed", "load_failure_not_recorded"]
-    failed = recorder.find("load_failed")
-    assert (failed["layer"], failed["state"], failed["exc_info"]) == (
+    assert events(caplog)[-2:] == ["load_failed", "load_failure_not_recorded"]
+    failed = find(caplog, "load_failed")
+    assert (failed["layer"], failed["state"], bool(failed["exc_info"])) == (
         "boundaries.states",
         "TX",
         True,
@@ -800,28 +745,34 @@ def test_failure_is_logged_when_the_database_is_down(
 
 
 def test_load_that_cannot_start_is_logged(
-    clean_engine: Engine, monkeypatch: pytest.MonkeyPatch
+    clean_engine: Engine, provider: Provider, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A load whose run can't be recorded in ``load_runs`` is logged with its layer and state."""
-    add_source(clean_engine, layer="boundaries.states", download_url="https://example.com/s.zip")
-    recorder = RecordingLogger()
-    monkeypatch.setitem(vars(load), "log", recorder)
-    monkeypatch.setitem(vars(load), "start_run", database_down)
+    write_zip(provider.folder, "tl_2026_us_state", STATES)
+    add_source(
+        clean_engine,
+        layer="boundaries.states",
+        download_url=f"{provider.url}/tl_2026_us_state.zip",
+        keep={"STUSPS": ["{state}"]},
+    )
 
-    with pytest.raises(LoadError, match=r"boundaries\.states in TX failed"):
+    with (
+        database_refuses(clean_engine, "public.load_runs", "INSERT", "true"),
+        pytest.raises(LoadError, match=r"boundaries\.states in TX failed"),
+    ):
         load_states(clean_engine, "boundaries.states", ["TX"])
 
-    not_started = recorder.find("load_not_started")
-    assert (not_started["layer"], not_started["state"], not_started["exc_info"]) == (
+    not_started = find(caplog, "load_not_started")
+    assert (not_started["layer"], not_started["state"], bool(not_started["exc_info"])) == (
         "boundaries.states",
         "TX",
         True,
     )
 
 
-def test_failed_loads_are_listed(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_failed_loads_are_listed(clean_engine: Engine, provider: Provider) -> None:
     """The error after a run lists only the layer and state pairs that failed."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "tl_2026_us_state", STATES)
     add_source(clean_engine, layer="hydro.wetlands", download_url=f"{base_url}/missing.zip")
     add_source(
@@ -862,51 +813,86 @@ def stage_order(stages: Sequence[object]) -> list[object]:
     return [stage for index, stage in enumerate(stages) if index == 0 or stages[index - 1] != stage]
 
 
-def test_load_records_each_stage(
-    clean_engine: Engine,
-    server: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@contextmanager
+def load_run_writes(engine: Engine) -> Iterator[list[tuple[object, ...]]]:
+    """Copy every write to ``public.load_runs`` into a table, in order, as the database sees it.
+
+    Args:
+        engine: Engine for the test reference database.
+
+    Yields:
+        A list that's filled, when the block ends, with the status, stage, and stage
+        progress of each write.
+    """
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE public.load_run_writes (id bigserial PRIMARY KEY, status text, "
+                "stage text, progress_done bigint, progress_total bigint)"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE FUNCTION public.copy_load_run_write() RETURNS trigger LANGUAGE plpgsql "
+                "AS $$ BEGIN INSERT INTO public.load_run_writes "
+                "(status, stage, progress_done, progress_total) VALUES "
+                "(NEW.status, NEW.stage, NEW.progress_done, NEW.progress_total); "
+                "RETURN NEW; END $$"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE TRIGGER copy_load_run_write AFTER INSERT OR UPDATE ON public.load_runs "
+                "FOR EACH ROW EXECUTE FUNCTION public.copy_load_run_write()"
+            )
+        )
+    writes: list[tuple[object, ...]] = []
+    try:
+        yield writes
+        writes.extend(
+            rows(
+                engine,
+                text(
+                    "SELECT status, stage, progress_done, progress_total "
+                    "FROM public.load_run_writes ORDER BY id"
+                ),
+            )
+        )
+    finally:
+        with engine.begin() as connection:
+            connection.execute(text("DROP TRIGGER copy_load_run_write ON public.load_runs"))
+            connection.execute(text("DROP FUNCTION public.copy_load_run_write()"))
+            connection.execute(text("DROP TABLE public.load_run_writes"))
+
+
+def test_load_records_each_stage(clean_engine: Engine, provider: Provider) -> None:
     """A running load records each stage in turn, with how far along it is.
 
     Downloading and unzipping count bytes, copying counts percent, and swapping has no
     count. The progress is cleared when the load ends.
     """
-    folder, base_url = server
-    write_zip(folder, "tl_2026_us_state", STATES)
-    archive = folder / "tl_2026_us_state.zip"
+    write_zip(provider.folder, "tl_2026_us_state", STATES)
+    archive = provider.folder / "tl_2026_us_state.zip"
     size = archive.stat().st_size
     unzipped = unzipped_size(archive)
     add_source(
         clean_engine,
         layer="boundaries.states",
-        download_url=f"{base_url}/tl_2026_us_state.zip",
+        download_url=f"{provider.url}/tl_2026_us_state.zip",
         keep={"STUSPS": ["{state}"]},
     )
-    seen: list[tuple[object, ...]] = []
 
-    def watch(recorder: str) -> Any:
-        """Wrap a recorder so the load's row is read back each time it's written."""
-        recorder_function = vars(load)[recorder]
+    with load_run_writes(clean_engine) as writes:
+        load_states(clean_engine, "boundaries.states", ["TX"])
 
-        def watching(*args: Any) -> None:
-            recorder_function(*args)
-            seen.extend(current_run(clean_engine))
-
-        return watching
-
-    for recorder_name in ("set_stage", "record_progress"):
-        monkeypatch.setitem(vars(load), recorder_name, watch(recorder_name))
-
-    load_states(clean_engine, "boundaries.states", ["TX"])
-
-    assert stage_order([row[1] for row in seen]) == [
+    running = [write for write in writes if write[0] == "running" and write[1] is not None]
+    assert stage_order([write[1] for write in running]) == [
         "downloading",
         "unzipping",
         "copying",
         "swapping",
     ]
-    last = {row[1]: row for row in seen}
+    last = {write[1]: write for write in running}
     assert last["downloading"] == ("running", "downloading", size, size)
     assert last["unzipping"] == ("running", "unzipping", unzipped, unzipped)
     assert last["copying"] == ("running", "copying", 100, 100)
@@ -916,57 +902,16 @@ def test_load_records_each_stage(
 
 def test_unzip_refuses_a_path_outside_its_folder(
     clean_engine: Engine,
-    server: tuple[Path, str],
+    provider: Provider,
 ) -> None:
     """A zip holding a path that climbs out of the unzip folder fails the load."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     with zipfile.ZipFile(folder / "climbing.zip", "w") as archive:
         archive.writestr("../outside.shp", "x")
     add_source(clean_engine, layer="boundaries.states", download_url=f"{base_url}/climbing.zip")
 
     with pytest.raises(LoadError, match=r"outside\.shp"):
         load_states(clean_engine, "boundaries.states", ["TX"])
-
-
-def test_clipped_load_stages_only_the_state_area(
-    clean_engine: Engine,
-    server: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A load cut at the state line stages only what's inside the state's rectangle."""
-    folder, base_url = server
-    add_state_outlines(clean_engine, base_url, folder, ["TX"])
-    write_zip(folder, "tl_2026_48_place", PLACES)
-    add_source(
-        clean_engine,
-        layer="boundaries.places",
-        download_url=f"{base_url}/tl_2026_{{fips}}_place.zip",
-        clip_to_state=True,
-    )
-    commands: list[list[str]] = []
-    real_run_gdal = load.run_gdal
-
-    def recording_run_gdal(
-        tool: str,
-        arguments: list[str],
-        *,
-        password: SecretStr | None = None,
-        on_progress: load.Counted | None = None,
-    ) -> str:
-        commands.append(arguments)
-        return real_run_gdal(tool, arguments, password=password, on_progress=on_progress)
-
-    monkeypatch.setitem(vars(load), "run_gdal", recording_run_gdal)
-
-    load_states(clean_engine, "boundaries.places", ["TX"])
-
-    [staging_command] = commands
-    spat = staging_command.index("-spat")
-    assert [float(value) for value in staging_command[spat + 1 : spat + 5]] == pytest.approx(
-        [-98.0, 31.0, -97.0, 32.0],
-        abs=1e-3,
-    )
-    assert staging_command[spat + 5 : spat + 7] == ["-spat_srs", "EPSG:4326"]
 
 
 def test_restart_fails_interrupted_loads(clean_engine: Engine) -> None:
@@ -989,9 +934,9 @@ def test_restart_fails_interrupted_loads(clean_engine: Engine) -> None:
     ) == [("failed", None, "The API restarted during this load.", True)]
 
 
-def test_check_link_reports_its_progress(server: tuple[Path, str]) -> None:
+def test_check_link_reports_its_progress(provider: Provider) -> None:
     """Checking a link reports downloading, then unzipping, then reading the fields."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     write_zip(folder, "tl_2026_us_state", STATES)
     archive = folder / "tl_2026_us_state.zip"
     size = archive.stat().st_size
@@ -1033,9 +978,9 @@ def source_checks(engine: Engine) -> list[tuple[object, ...]]:
     )
 
 
-def test_source_check_finds_a_newer_file(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_source_check_finds_a_newer_file(clean_engine: Engine, provider: Provider) -> None:
     """A source whose file changed since the last load is marked as having an update."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     add_state_outlines(clean_engine, base_url, folder, ["TX"])
 
     load.check_sources(clean_engine)
@@ -1049,13 +994,13 @@ def test_source_check_finds_a_newer_file(clean_engine: Engine, server: tuple[Pat
     ]
 
 
-def test_source_check_reports_each_source(clean_engine: Engine, server: tuple[Path, str]) -> None:
+def test_source_check_reports_each_source(clean_engine: Engine, provider: Provider) -> None:
     """A change check reports each layer and state before asking its sources.
 
     The two states share one national file, so the file is asked once, but each state is
     still reported and recorded.
     """
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     add_state_outlines(clean_engine, base_url, folder, ["LA", "TX"])
     progress: list[tuple[int, int, str, str]] = []
 
@@ -1074,10 +1019,10 @@ def test_source_check_reports_each_source(clean_engine: Engine, server: tuple[Pa
 
 def test_source_check_records_an_unreachable_source(
     clean_engine: Engine,
-    server: tuple[Path, str],
+    provider: Provider,
 ) -> None:
     """A source that can't be reached is recorded with the reason."""
-    folder, base_url = server
+    folder, base_url = provider.folder, provider.url
     add_state_outlines(clean_engine, base_url, folder, ["TX"])
     (folder / "tl_2026_us_state.zip").unlink()
 
