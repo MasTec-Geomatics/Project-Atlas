@@ -33,6 +33,9 @@ const PYTHON_IMAGE = "docker.io/library/python:3.14-alpine";
 // How long the API is given to start answering.
 const API_START_TIMEOUT_MS = 60_000;
 
+// How much of the API's latest output is kept, to show with a failed start.
+const API_OUTPUT_KEPT = 20_000;
+
 /**
  * Ask the operating system for a free port for the API.
  */
@@ -64,13 +67,32 @@ function runInApi(args: string[], env: NodeJS.ProcessEnv): void {
 }
 
 /**
- * Wait until the API answers its health check.
+ * Keep the latest output the API writes, both streams together, to show if it fails.
+ *
+ * Returns a function that gives the output kept so far.
  */
-async function waitForApi(apiUrl: string, api: ChildProcess): Promise<void> {
+function keepOutput(api: ChildProcess): () => string {
+  let output = "";
+  const keep = (chunk: Buffer) => {
+    output = (output + chunk.toString()).slice(-API_OUTPUT_KEPT);
+  };
+  api.stdout?.on("data", keep);
+  api.stderr?.on("data", keep);
+  return () => output;
+}
+
+/**
+ * Wait until the API answers its health check.
+ *
+ * A failed start's error ends with the API's latest output, such as a Python traceback.
+ */
+async function waitForApi(apiUrl: string, api: ChildProcess, output: () => string): Promise<void> {
   const givesUp = Date.now() + API_START_TIMEOUT_MS;
   while (Date.now() < givesUp) {
     if (api.exitCode !== null) {
-      throw new Error(`The API stopped while starting, with exit code ${api.exitCode}`);
+      throw new Error(
+        `The API stopped while starting, with exit code ${api.exitCode}. Its output:\n${output()}`,
+      );
     }
     try {
       const response = await fetch(`${apiUrl}/api/health`);
@@ -80,7 +102,9 @@ async function waitForApi(apiUrl: string, api: ChildProcess): Promise<void> {
     }
     await new Promise((wait) => setTimeout(wait, 250));
   }
-  throw new Error(`The API didn't answer within ${API_START_TIMEOUT_MS / 1000} seconds`);
+  throw new Error(
+    `The API didn't answer within ${API_START_TIMEOUT_MS / 1000} seconds. Its output:\n${output()}`,
+  );
 }
 
 /**
@@ -184,10 +208,11 @@ export default async function setup(project: TestProject): Promise<() => Promise
     // The datasets the tests load and check, built the way the API tests build theirs.
     runInApi(["run", "python", "-m", "tests.web_datasets", provided, shares], env);
 
-    api = spawn("uv", ["run", "python", "main.py"], { cwd: API_DIR, env, stdio: "ignore" });
+    api = spawn("uv", ["run", "python", "main.py"], { cwd: API_DIR, env });
+    const apiOutput = keepOutput(api);
     // Both servers answer plain HTTP, the API on this machine and nginx in its container.
     const apiUrl = format({ protocol: "http", hostname: "127.0.0.1", port: apiPort });
-    await waitForApi(apiUrl, api);
+    await waitForApi(apiUrl, api, apiOutput);
 
     const { HOST, PORT, USER, PASSWORD } = database;
     project.provide("apiUrl", apiUrl);

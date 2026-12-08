@@ -20,6 +20,7 @@ from sqlalchemy import Engine, text
 from src.core.config import settings
 from src.reference import load
 from src.reference.load import LoadsFailedError, plan_loads, run_loads
+from src.reference.state_codes import STATE_NAMES
 from tests.conftest import Provider
 from tests.test_reference_load import (
     COUNTIES,
@@ -106,6 +107,15 @@ def recorded_runs(engine: Engine) -> Iterator[list[Run]]:
             connection.execute(text("DROP TABLE public.load_run_times"))
 
 
+# Every state code, so a test can take as many states as the configured limits need.
+STATE_CODES = sorted(STATE_NAMES)
+
+
+def host_of(url: str) -> str:
+    """The host name in a link, which is what host limits go by."""
+    return url.split("/")[2].split(":")[0]
+
+
 def most_at_once(runs: list[Run]) -> int:
     """The most of these loads that were running at the same moment."""
     changes = sorted(
@@ -152,8 +162,7 @@ def test_host_limit(
     clean_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A host with its own limit never has more loads running than that limit."""
-    host = provider.paced_url.split("/")[2].split(":")[0]
-    monkeypatch.setattr(load, "HOST_LOAD_LIMITS", {host: 1})
+    monkeypatch.setattr(load, "HOST_LOAD_LIMITS", {host_of(provider.paced_url): 1})
     state_wetlands(clean_engine, provider.folder, provider.paced_url, ["TX", "LA", "OK"])
 
     with recorded_runs(clean_engine) as runs:
@@ -163,15 +172,21 @@ def test_host_limit(
     assert most_at_once(runs) == 1
 
 
-def test_total_limit_holds_across_requests(clean_engine: Engine, provider: Provider) -> None:
+def test_total_limit_holds_across_requests(
+    clean_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Two requests at once never run more loads together than the total limit.
 
-    The loads are spread over both host names, so the host limits leave room for more
-    than the total limit.
+    Each request asks for as many loads as the total limit, on its own host name. Each
+    host may run that many on its own, so only the total limit holds them back.
     """
     limit = settings.reference_max_loads
-    first = ["TX", "LA", "OK", "NM"][:limit]
-    second = ["AR", "MS", "AL", "GA"][:limit]
+    monkeypatch.setattr(
+        load,
+        "HOST_LOAD_LIMITS",
+        {host_of(provider.paced_url): limit, host_of(provider.other_host_url): limit},
+    )
+    first, second = STATE_CODES[:limit], STATE_CODES[limit : 2 * limit]
     state_wetlands(clean_engine, provider.folder, provider.paced_url, first)
     state_wetlands(clean_engine, provider.folder, provider.other_host_url, second)
 
@@ -276,22 +291,26 @@ def test_a_busy_host_does_not_hold_up_other_hosts(
     that host works through them one at a time. A later request for the other host name
     still runs, and finishes before the busy host gets through its queue.
     """
-    busy_host = provider.paced_url.split("/")[2].split(":")[0]
-    monkeypatch.setattr(load, "HOST_LOAD_LIMITS", {busy_host: 1})
-    busy_states = ["TX", "LA", "OK", "NM", "AR", "MS"][: settings.reference_max_loads + 1]
+    other_state = STATE_CODES[-1]
+    monkeypatch.setattr(
+        load,
+        "HOST_LOAD_LIMITS",
+        {host_of(provider.paced_url): 1, host_of(provider.other_host_url): 1},
+    )
+    busy_states = STATE_CODES[: settings.reference_max_loads + 1]
     state_wetlands(clean_engine, provider.folder, provider.paced_url, busy_states)
-    state_wetlands(clean_engine, provider.folder, provider.other_host_url, ["GA"])
+    state_wetlands(clean_engine, provider.folder, provider.other_host_url, [other_state])
 
     with recorded_runs(clean_engine) as runs:
         busy_request = threading.Thread(target=load_wetlands, args=(clean_engine, busy_states))
         busy_request.start()
         # Give the busy request time to fill its host's one slot and queue the rest.
         time.sleep(0.5)
-        load_wetlands(clean_engine, ["GA"])
+        load_wetlands(clean_engine, [other_state])
         busy_request.join()
 
-    other = next(run for run in runs if run.state == "GA")
-    busy_ends = [run.ended for run in runs if run.state != "GA"]
+    other = next(run for run in runs if run.state == other_state)
+    busy_ends = [run.ended for run in runs if run.state != other_state]
     assert len(busy_ends) == len(busy_states)
     assert other.ended < max(busy_ends)
 
@@ -304,8 +323,7 @@ def test_every_source_host_keeps_its_limit(
     Texas reads from both host names; Louisiana reads only from the second, whose limit
     is 1. The two never run at once.
     """
-    second_host = provider.other_host_url.split("/")[2].split(":")[0]
-    monkeypatch.setattr(load, "HOST_LOAD_LIMITS", {second_host: 1})
+    monkeypatch.setattr(load, "HOST_LOAD_LIMITS", {host_of(provider.other_host_url): 1})
     state_wetlands(clean_engine, provider.folder, provider.paced_url, ["TX"])
     write_zip(provider.folder, "more_wetlands_tx", WETLANDS)
     add_source(

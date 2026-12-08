@@ -19,13 +19,96 @@ afterAll(async () => {
 // How long a test waits for the loads it started to finish.
 const LOADS_FINISH_TIMEOUT_MS = 30_000;
 
+/** One layer and state the Load button (or a test) asked the API to load. */
+interface LoadPair {
+  layer: string;
+  state: string;
+}
+
 /**
- * Wait until the API has no load running, so a test's loads never run into the next test.
+ * A load request the API accepted.
  *
- * Only loads started in the last hour count: a test may record a load as running long
- * ago, to show it on the page, and that one never finishes.
+ * The API answers before it starts the loads, and each load writes its `load_runs` row
+ * only once it starts, so the request is kept until every load it asked for has ended.
+ */
+interface AcceptedRequest {
+  /** Each layer and state asked for, once each, the way the API runs them. */
+  pairs: LoadPair[];
+  /** The newest `load_runs` row before the request was sent; its loads come after it. */
+  after: number;
+}
+
+// Every load request accepted in this test file whose loads may not have ended yet.
+const accepted: AcceptedRequest[] = [];
+
+async function newestRunId(): Promise<number> {
+  const [{ newest }] = await sql<{ newest: number }[]>`
+    SELECT coalesce(max(id), 0)::int AS newest FROM public.load_runs
+  `;
+  return newest;
+}
+
+/**
+ * Send a load request and, once the API accepts it, keep it until its loads end.
+ *
+ * The test setup sends every `POST /api/v1/reference/loads` through here, whether a page or
+ * a test sent it (src/test/setup.ts).
+ *
+ * Args:
+ *   body: The request's JSON body, the layer and state pairs.
+ *   send: Sends the request to the API.
+ */
+export async function sendLoadRequest(
+  body: BodyInit | null | undefined,
+  send: () => Promise<Response>,
+): Promise<Response> {
+  const after = await newestRunId();
+  const response = await send();
+  if (response.status === 202 && typeof body === "string") {
+    const asked = JSON.parse(body) as LoadPair[];
+    const pairs = [...new Map(asked.map((pair) => [`${pair.layer}:${pair.state}`, pair])).values()];
+    accepted.push({ pairs, after });
+  }
+  return response;
+}
+
+/** How one requested load ended. */
+interface EndedLoad extends LoadPair {
+  status: string;
+  error: string | null;
+}
+
+/**
+ * Wait until every load a request asked for has started and ended, and return how each ended.
+ */
+async function waitForRequest({ pairs, after }: AcceptedRequest): Promise<EndedLoad[]> {
+  const givesUp = Date.now() + LOADS_FINISH_TIMEOUT_MS;
+  while (Date.now() < givesUp) {
+    const ended = await sql<EndedLoad[]>`
+      SELECT layer, state, status, error FROM public.load_runs
+      WHERE id > ${after} AND status <> 'running'
+    `;
+    const endedPairs = pairs.flatMap((pair) => {
+      const run = ended.find((row) => row.layer === pair.layer && row.state === pair.state);
+      return run === undefined ? [] : [run];
+    });
+    if (endedPairs.length === pairs.length) return endedPairs;
+    await new Promise((wait) => setTimeout(wait, 250));
+  }
+  throw new Error(`Requested loads didn't all end within ${LOADS_FINISH_TIMEOUT_MS / 1000} s`);
+}
+
+/**
+ * Wait until every load requested in this file has started and ended, and no other load is
+ * running, so one test's loads never run into the next test.
+ *
+ * Only loads started in the last hour count as running: a test may record a load as
+ * running long ago, to show it on the page, and that one never ends.
  */
 export async function waitForLoadsToFinish(): Promise<void> {
+  for (const request of accepted.splice(0)) {
+    await waitForRequest(request);
+  }
   const givesUp = Date.now() + LOADS_FINISH_TIMEOUT_MS;
   while (Date.now() < givesUp) {
     const [{ running }] = await sql<{ running: number }[]>`
@@ -35,7 +118,7 @@ export async function waitForLoadsToFinish(): Promise<void> {
     if (running === 0) return;
     await new Promise((wait) => setTimeout(wait, 250));
   }
-  throw new Error("Loads were still running after 30 seconds");
+  throw new Error(`Loads were still running after ${LOADS_FINISH_TIMEOUT_MS / 1000} s`);
 }
 
 /**
@@ -117,13 +200,13 @@ export async function addSourceCheck(check: {
 }
 
 /**
- * Start loads through the real API and wait for each of them to end.
+ * Load layers through the real API, the way the Load button does, and wait until every load
+ * has succeeded.
+ *
+ * Throws with each failed load's error, since a test that sets up loaded layers can't go on
+ * without them.
  */
-export async function runLoads(loads: { layer: string; state: string }[]): Promise<void> {
-  // Each load gets a new load_runs row once it starts, after the API has answered.
-  const [{ last }] = await sql<{ last: number }[]>`
-    SELECT coalesce(max(id), 0)::int AS last FROM public.load_runs
-  `;
+export async function runLoads(loads: LoadPair[]): Promise<void> {
   const response = await fetch("/api/v1/reference/loads", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -132,16 +215,13 @@ export async function runLoads(loads: { layer: string; state: string }[]): Promi
   if (response.status !== 202) {
     throw new Error(`Starting loads failed with ${response.status}: ${await response.text()}`);
   }
-  const givesUp = Date.now() + LOADS_FINISH_TIMEOUT_MS;
-  while (Date.now() < givesUp) {
-    const [{ ended }] = await sql<{ ended: number }[]>`
-      SELECT count(*)::int AS ended FROM public.load_runs
-      WHERE id > ${last} AND status <> 'running'
-    `;
-    if (ended >= loads.length) return;
-    await new Promise((wait) => setTimeout(wait, 250));
+  const request = accepted.pop();
+  if (request === undefined) throw new Error("The load request wasn't kept");
+  const failed = (await waitForRequest(request)).filter((load) => load.status !== "succeeded");
+  if (failed.length > 0) {
+    const errors = failed.map((load) => `${load.layer} in ${load.state}: ${load.error}`);
+    throw new Error(`Loads failed:\n${errors.join("\n")}`);
   }
-  throw new Error("The loads didn't end within 30 seconds");
 }
 
 /**
