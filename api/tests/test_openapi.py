@@ -29,6 +29,7 @@ def test_operation_ids_are_tag_and_function_name() -> None:
             "reference-list_layers",
             "reference-list_loads",
             "reference-start_loads",
+            "reference-cancel_running_load",
             "reference-list_sources",
             "reference-create_source",
             "reference-update_source",
