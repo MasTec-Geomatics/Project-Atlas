@@ -115,6 +115,17 @@ DOWNLOAD_TIMEOUT = httpx.Timeout(DOWNLOAD_TIMEOUT_SECONDS)
 # its thread. Downloads and GDAL tools outside a load get their own deadline.
 LOAD_DEADLINE: ContextVar[float | None] = ContextVar("load_deadline", default=None)
 
+# Set when the running load is canceled. Set by ``run_layer`` for its thread. Downloads and
+# GDAL tools stop soon after it's set.
+LOAD_CANCEL: ContextVar[threading.Event | None] = ContextVar("load_cancel", default=None)
+
+# The cancel event of each load running in this API process, by run id.
+RUNNING_LOADS: dict[int, threading.Event] = {}
+RUNNING_LOADS_LOCK = threading.Lock()
+
+# Seconds between a GDAL tool's checks for its load's cancel or deadline.
+STOP_CHECK_INTERVAL = 0.5
+
 # Downloads kept between Check link and the load, so a file is downloaded once.
 DOWNLOADS_DIR = settings.reference_work_dir / "downloads"
 
@@ -176,6 +187,10 @@ HOST_LOAD_LIMITS = settings.reference_host_load_limits
 
 class LoadError(Exception):
     """A load failed for a reason the maintainer has to look at."""
+
+
+class LoadCanceledError(Exception):
+    """The load was canceled from the admin page. Not a failure, so not a ``LoadError``."""
 
 
 class LoadsFailedError(LoadError):
@@ -356,9 +371,11 @@ def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
 
 
 def future_error(future: Future[None]) -> str | None:
-    """Wait for a load and return why it failed, or ``None`` when it succeeded."""
+    """Wait for a load and return why it failed, or ``None`` when it succeeded or was canceled."""
     error = future.exception()
-    return None if error is None else readable_error(error)
+    if error is None or isinstance(error, LoadCanceledError):
+        return None
+    return readable_error(error)
 
 
 def run_plan(engine: Engine, loads: Sequence[Load]) -> None:
@@ -519,7 +536,7 @@ class LinkUsers:
             succeeded: Whether the load succeeded.
         """
         # Deleted while holding the lock, so a request can't count itself as a user and
-        # find the kept file between the last-user check and the delete.
+        # find the kept file after the last-user check, just before it's deleted.
         with self._lock:
             for url, key in downloaded:
                 self._keys[url].add(key)
@@ -562,9 +579,37 @@ def deadline() -> float:
     return LOAD_DEADLINE.get() or time.monotonic() + settings.reference_load_timeout
 
 
+def check_canceled() -> None:
+    """Stop the running load if it was canceled.
+
+    Raises:
+        LoadCanceledError: The load's cancel event is set.
+    """
+    cancel = LOAD_CANCEL.get()
+    if cancel is not None and cancel.is_set():
+        raise LoadCanceledError("The load was canceled.")
+
+
+def cancel_load(run_id: int) -> bool:
+    """Cancel a load running in this API process.
+
+    Args:
+        run_id: The load's ``public.load_runs`` row.
+
+    Returns:
+        ``False`` when no load with that run id is running here.
+    """
+    with RUNNING_LOADS_LOCK:
+        cancel = RUNNING_LOADS.get(run_id)
+    if cancel is None:
+        return False
+    cancel.set()
+    return True
+
+
 def too_long_message() -> str:
     """Return the message for a load stopped at its deadline."""
-    hours = settings.reference_load_timeout / 3600
+    hours: float = settings.reference_load_timeout / 3600
     return (
         f"The load took longer than {hours:g} hours and was stopped. "
         f"The provider's server may be stalled; try the load again later."
@@ -590,7 +635,12 @@ class LayerRun:
         self.versions: list[str] = []
 
     def record(self, stage_name: str, done: int | None, total: int | None) -> None:
-        """Record the stage the load is in and how far along it is."""
+        """Record the stage the load is in and how far along it is.
+
+        Raises:
+            LoadCanceledError: The load was canceled.
+        """
+        check_canceled()
         record_progress(self.engine, [self.run_id], stage_name, done, total)
 
     def stage_source(self, source: Load, source_dir: Path) -> None:
@@ -599,7 +649,11 @@ class LayerRun:
         Args:
             source: One of the layer's loads.
             source_dir: Temporary folder for this source's files.
+
+        Raises:
+            LoadCanceledError: The load was canceled.
         """
+        check_canceled()
         if source.access_type == "share":
             for county_load, county_dataset, key in share_datasets(source, source_dir, self.record):
                 self.downloaded.append((source.url, key))
@@ -671,6 +725,10 @@ def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tupl
     run = LayerRun(engine, run_id)
     run_log = log.bind(layer=layer, state=state, run_id=run.run_id)
     run_log.info("load_started", sources=len(loads))
+    cancel = threading.Event()
+    with RUNNING_LOADS_LOCK:
+        RUNNING_LOADS[run_id] = cancel
+    cancel_token = LOAD_CANCEL.set(cancel)
     try:
         settings.reference_work_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
@@ -682,6 +740,8 @@ def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tupl
                 run.stage_source(source, source_dir)
         if not run.staged:
             raise LoadError(f"No source for {layer} in {state} had any data to load")
+        # The last chance to cancel: once the swap starts, it finishes.
+        check_canceled()
         set_stage(engine, [run.run_id], "swapping")
         rows_loaded = swap(engine, layer, state, run.staged)
         source_version = "; ".join(run.versions) or None
@@ -693,6 +753,13 @@ def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tupl
             rows_loaded=rows_loaded,
         )
         run_log.info("load_succeeded", rows_loaded=rows_loaded, source_version=source_version)
+    except LoadCanceledError:
+        run_log.info("load_canceled")
+        try:
+            finish_run(engine, run.run_id, status="canceled")
+        except SQLAlchemyError:
+            run_log.exception("load_cancel_not_recorded")
+        raise
     except BaseException as error:
         # BaseException so Ctrl+C is recorded too, instead of leaving a 'running' row.
         # Logged first: when the database is down, recording the failure fails too.
@@ -703,6 +770,9 @@ def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tupl
             run_log.exception("load_failure_not_recorded")
         raise
     finally:
+        LOAD_CANCEL.reset(cancel_token)
+        with RUNNING_LOADS_LOCK:
+            RUNNING_LOADS.pop(run_id, None)
         try:
             drop_staged(engine, {name for _, name in run.staged})
         except SQLAlchemyError:
@@ -953,6 +1023,7 @@ def write_download(response: httpx.Response, path: Path, on_progress: Counted | 
     ends = deadline()
     with path.open("wb") as file:
         for chunk in response.iter_raw():
+            check_canceled()
             if time.monotonic() > ends:
                 raise LoadError(too_long_message())
             file.write(chunk)
@@ -1201,7 +1272,9 @@ def run_gdal(
         The tool's standard output.
 
     Raises:
-        LoadError: The tool is not installed or exited with an error.
+        LoadError: The tool is not installed, exited with an error, or ran past the load's
+            deadline.
+        LoadCanceledError: The load was canceled while the tool ran.
     """
     executable = shutil.which(tool)
     if executable is None:
@@ -1231,33 +1304,88 @@ def run_gdal(
             bufsize=0,
             start_new_session=True,
         )
-        # Stops the tool, and anything it started, at the load's deadline. Its output then
+        # Stops the tool when the load is canceled or reaches its deadline. Its output then
         # ends, so reading its progress stops too.
-        timed_out = threading.Event()
-
-        def stop() -> None:
-            timed_out.set()
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-
-        stopper = threading.Timer(seconds_left, stop)
-        stopper.start()
-        try:
+        with ToolStopper(process, seconds_left) as stopper:
             if on_progress is not None and process.stdout is not None:
                 printed = read_progress(process.stdout, on_progress)
             exit_code = process.wait()
-        finally:
-            stopper.cancel()
         if on_progress is None:
             output.seek(0)
             printed = output.read().decode(errors="replace")
         errors.seek(0)
         error_text = errors.read().decode(errors="replace")
-    if timed_out.is_set():
-        raise LoadError(too_long_message())
+    stopper.raise_if_stopped()
     if exit_code != 0:
         raise LoadError(explain_gdal_error(error_text))
     return printed
+
+
+def stop_process(process: subprocess.Popen[bytes]) -> None:
+    """Stop a GDAL tool and anything it started."""
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+class ToolStopper:
+    """Stop a running GDAL tool, and anything it started, when its load is canceled or due.
+
+    Used as ``with ToolStopper(process, seconds_left):`` around waiting for the tool. A
+    thread checks the load's cancel and deadline every ``STOP_CHECK_INTERVAL`` seconds.
+    Leaving the block also stops the tool if it's still running, such as when a progress
+    report finds the load canceled.
+
+    Attributes:
+        process: The running tool.
+        canceled: Set when the tool was stopped because the load was canceled.
+        timed_out: Set when the tool was stopped at the load's deadline.
+    """
+
+    def __init__(self, process: subprocess.Popen[bytes], seconds_left: float) -> None:
+        self.process = process
+        self.canceled = threading.Event()
+        self.timed_out = threading.Event()
+        self._cancel = LOAD_CANCEL.get()
+        self._ends = time.monotonic() + seconds_left
+        self._finished = threading.Event()
+        self._watcher = threading.Thread(target=self._watch, daemon=True)
+
+    def __enter__(self) -> ToolStopper:
+        self._watcher.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._finished.set()
+        self._watcher.join()
+        if self.process.poll() is None:
+            stop_process(self.process)
+            self.process.wait()
+
+    def _watch(self) -> None:
+        """Stop the tool once the load is canceled or reaches its deadline."""
+        while not self._finished.wait(
+            min(STOP_CHECK_INTERVAL, max(self._ends - time.monotonic(), 0))
+        ):
+            if self._cancel is not None and self._cancel.is_set():
+                self.canceled.set()
+            elif time.monotonic() >= self._ends:
+                self.timed_out.set()
+            else:
+                continue
+            stop_process(self.process)
+            return
+
+    def raise_if_stopped(self) -> None:
+        """Raise the reason the tool was stopped, if it was.
+
+        Raises:
+            LoadCanceledError: The load was canceled.
+            LoadError: The load reached its deadline.
+        """
+        if self.canceled.is_set():
+            raise LoadCanceledError("The load was canceled.")
+        if self.timed_out.is_set():
+            raise LoadError(too_long_message())
 
 
 def explain_gdal_error(stderr: str) -> str:
