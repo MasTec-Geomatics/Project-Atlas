@@ -87,6 +87,9 @@ export default async function setup(project: TestProject): Promise<() => Promise
   let api: StartedTestContainer | undefined;
 
   const teardown = async (): Promise<void> => {
+    // The API container wrote the test datasets as its own user, so this machine's user
+    // can't delete them. The container deletes them, then this machine removes the folders.
+    await api?.exec(["find", "/provider", "/shares", "-mindepth", "1", "-delete"]);
     await api?.stop();
     await shareServer?.stop();
     await nginx?.stop();
