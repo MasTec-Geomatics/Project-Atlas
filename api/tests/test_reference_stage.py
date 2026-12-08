@@ -18,7 +18,8 @@ from sqlalchemy import URL, Engine, create_engine, func, select
 from src.reference import load
 from src.reference.load import LOAD_DEADLINE, Load, LoadError
 from tests.conftest import Provider
-from tests.test_reference_load import WETLANDS, loaded_table, rows, write_zip
+from tests.datasets import WETLANDS, write_zip
+from tests.test_reference_load import loaded_table, rows
 
 CERTIFICATE = "/etc/Atlas Certificates/reference ca.crt"
 ATLAS_LOGIN = "not-in-the-connection-string"

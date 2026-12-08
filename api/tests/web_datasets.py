@@ -1,7 +1,8 @@
 """Build the datasets the web tests load and check (web/src/test/globalSetup.ts).
 
-Run as ``uv run python -m tests.web_datasets <provider folder> <share folder>``. The files
-are built the same way the API tests build theirs, with GDAL:
+The web tests run this inside the API's container, as
+``python -m tests.web_datasets <provider folder> <share folder>``. The files are built the
+same way the API tests build theirs, with GDAL:
 
 - ``tl_2026_us_state.zip`` and ``wetlands.zip``: the state outlines and wetlands.
 - ``places.zip``: a GeoPackage with two layers, ``places`` and ``places_points``.
@@ -17,7 +18,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from src.reference import load
-from tests.test_reference_load import PLACES, STATES, WETLANDS, write_zip
+from tests.datasets import PLACES, STATES, WETLANDS, write_zip
 
 
 def geojson(path: Path, features: list[dict[str, Any]], geometry: str) -> Path:

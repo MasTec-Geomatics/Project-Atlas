@@ -20,15 +20,9 @@ from sqlalchemy import Engine, insert, select
 from src.app import app
 from src.reference.models.public import LoadRun
 from tests.conftest import Provider
+from tests.datasets import COUNTIES, WETLANDS, write_zip
 from tests.logs import find
-from tests.test_reference_load import (
-    COUNTIES,
-    WETLANDS,
-    add_source,
-    loaded_table,
-    rows,
-    write_zip,
-)
+from tests.test_reference_load import add_source, loaded_table, rows
 
 client = TestClient(app)
 

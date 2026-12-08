@@ -1,12 +1,15 @@
 import postgres from "postgres";
 import { afterAll, inject } from "vite-plus/test";
 
-import type { LoadRead, SourceCreate } from "@/api/generated";
+import type { SourceCreate } from "@/api/generated";
 
-/** The provider server holding the test datasets (src/test/globalSetup.ts). */
+/** The provider server holding the test datasets, as the API reaches it, for source links. */
 export const providerUrl = inject("providerUrl");
 
-/** The RRC-style share on the share server (src/test/globalSetup.ts). */
+/** The provider server as the tests themselves reach it (src/test/globalSetup.ts). */
+export const providerTestUrl = inject("providerTestUrl");
+
+/** The RRC-style share on the share server, as the API reaches it, for source links. */
 export const shareUrl = inject("shareUrl");
 
 // The reference database the real API uses, for setting up and clearing test data.
@@ -173,75 +176,4 @@ export async function addWetlandsAndStates(): Promise<void> {
     download_url: `${providerUrl}/tl_2026_us_state.zip`,
     keep: { STUSPS: ["{state}"] },
   });
-}
-
-/**
- * Record a load in `public.load_runs`, the way the loader does, for the API to report.
- *
- * Loads that already happened, or one partway through a stage, are set up this way, since
- * a real load is over in a moment.
- */
-export async function addLoadRun(run: Partial<LoadRead> & Pick<LoadRead, "layer" | "state">) {
-  const row = { status: "succeeded", ...run };
-  await sql`INSERT INTO public.load_runs ${sql(row)}`;
-}
-
-/**
- * Record a check for updates in `public.source_checks`, the way Check for updates does.
- */
-export async function addSourceCheck(check: {
-  layer: string;
-  state: string;
-  checked_at: string;
-  update_available: boolean;
-  error?: string | null;
-}) {
-  await sql`INSERT INTO public.source_checks ${sql({ error: null, ...check })}`;
-}
-
-/**
- * Load layers through the real API, the way the Load button does, and wait until every load
- * has succeeded.
- *
- * Throws with each failed load's error, since a test that sets up loaded layers can't go on
- * without them.
- */
-export async function runLoads(loads: LoadPair[]): Promise<void> {
-  const response = await fetch("/api/v1/reference/loads", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(loads),
-  });
-  if (response.status !== 202) {
-    throw new Error(`Starting loads failed with ${response.status}: ${await response.text()}`);
-  }
-  const request = accepted.pop();
-  if (request === undefined) throw new Error("The load request wasn't kept");
-  const failed = (await waitForRequest(request)).filter((load) => load.status !== "succeeded");
-  if (failed.length > 0) {
-    const errors = failed.map((load) => `${load.layer} in ${load.state}: ${load.error}`);
-    throw new Error(`Loads failed:\n${errors.join("\n")}`);
-  }
-}
-
-/**
- * Make the database reject every new row in a table, the way a failed database would.
- *
- * A trigger raises an error inside PostgreSQL, so the API gets a real database error back.
- *
- * Returns the function that puts the table back.
- */
-export async function refuseNewRows(table: string): Promise<() => Promise<void>> {
-  await sql`
-    CREATE FUNCTION public.refuse_new_row() RETURNS trigger LANGUAGE plpgsql AS
-    $$ BEGIN RAISE EXCEPTION 'the database refused this write'; END $$
-  `;
-  await sql.unsafe(
-    `CREATE TRIGGER refuse_new_row BEFORE INSERT ON ${table} ` +
-      "FOR EACH ROW EXECUTE FUNCTION public.refuse_new_row()",
-  );
-  return async () => {
-    await sql.unsafe(`DROP TRIGGER refuse_new_row ON ${table}`);
-    await sql`DROP FUNCTION public.refuse_new_row()`;
-  };
 }

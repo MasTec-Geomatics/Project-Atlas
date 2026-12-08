@@ -22,14 +22,8 @@ from src.reference import load
 from src.reference.load import LoadsFailedError, plan_loads, run_loads
 from src.reference.state_codes import STATE_NAMES
 from tests.conftest import Provider
-from tests.test_reference_load import (
-    COUNTIES,
-    STATES,
-    WETLANDS,
-    add_source,
-    rows,
-    write_zip,
-)
+from tests.datasets import COUNTIES, STATES, WETLANDS, write_zip
+from tests.test_reference_load import add_source, rows
 
 
 @dataclass(frozen=True)

@@ -3,7 +3,7 @@ import { format } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ApiError, customFetch } from "@/api/fetcher";
-import { providerUrl } from "@/test/reference";
+import { providerTestUrl } from "@/test/reference";
 
 async function catchError(promise: Promise<unknown>): Promise<unknown> {
   try {
@@ -28,7 +28,7 @@ describe("customFetch", () => {
 
   it("returns null data for a 204 response", async () => {
     const result = await customFetch<{ data: unknown; status: number }>(
-      `${providerUrl}/no-content/`,
+      `${providerTestUrl}/no-content/`,
       { method: "GET" },
     );
 
@@ -58,7 +58,7 @@ describe("customFetch", () => {
   });
 
   it("throws ApiError with the status and the text body for an error that is not JSON", async () => {
-    const url = `${providerUrl}/unavailable/states.zip`;
+    const url = `${providerTestUrl}/unavailable/states.zip`;
 
     const error = await catchError(customFetch(url, { method: "GET" }));
 

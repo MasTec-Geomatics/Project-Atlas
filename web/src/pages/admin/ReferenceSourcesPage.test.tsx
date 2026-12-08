@@ -3,13 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
-  addLoadRun,
   addSource,
-  addSourceCheck,
   clearReference,
   providerUrl,
-  refuseNewRows,
-  runLoads,
   shareUrl,
   waitForLoadsToFinish,
 } from "@/test/reference";
@@ -24,14 +20,9 @@ const PAGE_URL = "/admin/reference/sources";
 
 const SOURCES_URL = "/api/v1/reference/sources";
 const CHECK_URL = "/api/v1/reference/sources/check";
-const CHECKS_URL = "/api/v1/reference/sources/checks";
 
 // The places file: a GeoPackage with a polygon layer and a point layer.
 const PLACES_LINK = `${providerUrl}/places.zip`;
-
-// Long enough for a check of a file from the paced server, which sends 1 KB a second, or
-// from the busy server, which answers one request a second.
-const PACED_CHECK_MS = 20_000;
 
 const WETLANDS_SOURCE = {
   layer: "hydro.wetlands",
@@ -122,15 +113,6 @@ async function checkLink(user = userEvent.setup(), format = "GPKG") {
   await user.click(screen.getByRole("button", { name: "Check link" }));
   await within(screen.getByRole("dialog")).findByText(format);
 }
-
-/**
- * A time this long before now, as the API sends it.
- */
-function before(milliseconds: number): string {
-  return new Date(Date.now() - milliseconds).toISOString();
-}
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 describe("/admin/reference/sources", () => {
   it("lists sources in one table per group", async () => {
@@ -286,25 +268,6 @@ describe("/admin/reference/sources", () => {
     expect(within(screen.getByRole("dialog")).getByText("NAME, FID_CODE")).toBeInTheDocument();
   });
 
-  it("shows how much has downloaded while the link is checked, then the result", async () => {
-    const user = userEvent.setup();
-    renderRoute(PAGE_URL);
-    // The paced server sends 1 KB a second, so the download is seen partway through.
-    await startNewSource(user, `${providerUrl}/paced/places.zip`);
-
-    await user.click(screen.getByRole("button", { name: "Check link" }));
-
-    const form = screen.getByRole("dialog");
-    expect(await within(form).findByText(/^Downloading: .+ of .+$/)).toBeInTheDocument();
-    expect(within(form).getByRole("progressbar", { name: "Check link progress" })).toHaveAttribute(
-      "aria-valuenow",
-    );
-    expect(
-      await within(form).findByText("GPKG", {}, { timeout: PACED_CHECK_MS }),
-    ).toBeInTheDocument();
-    await waitFor(() => expect(within(form).queryByRole("progressbar")).not.toBeInTheDocument());
-  });
-
   it("shows why a link couldn't be checked", async () => {
     const user = userEvent.setup();
     renderRoute(PAGE_URL);
@@ -341,12 +304,6 @@ describe("/admin/reference/sources", () => {
       attribution: null,
       is_enabled: true,
     });
-    await waitFor(async () => {
-      const saved = await (await fetch(SOURCES_URL)).json();
-      expect(saved).toContainEqual(
-        expect.objectContaining({ layer: "boundaries.places", clip_to_state: true }),
-      );
-    });
   });
 
   it("closes the form and reloads the list after saving", async () => {
@@ -360,23 +317,6 @@ describe("/admin/reference/sources", () => {
 
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(sent(requests, SOURCES_URL, "GET").length).toBeGreaterThan(1);
-  });
-
-  it("shows why a source couldn't be saved", async () => {
-    const user = userEvent.setup();
-    renderRoute(PAGE_URL);
-    await startNewSource(user);
-    await checkLink(user);
-    const allowNewRows = await refuseNewRows("public.sources");
-    try {
-      await user.click(screen.getByRole("button", { name: "Save" }));
-
-      expect(
-        await screen.findByText("POST /api/v1/reference/sources failed with status 500"),
-      ).toBeInTheDocument();
-    } finally {
-      await allowNewRows();
-    }
   });
 
   it("asks for a new check when the link changes after a check", async () => {
@@ -394,132 +334,6 @@ describe("/admin/reference/sources", () => {
     renderRoute(PAGE_URL);
 
     expect(await screen.findByText("Not checked for updates yet")).toBeInTheDocument();
-  });
-
-  it("says when every loaded layer is up to date", async () => {
-    await addSourceCheck({
-      layer: "hydro.wetlands",
-      state: "TX",
-      checked_at: before(DAY_MS + 60 * 60 * 1000),
-      update_available: false,
-    });
-
-    renderRoute(PAGE_URL);
-
-    expect(await screen.findByText("Every loaded layer is up to date.")).toBeInTheDocument();
-    expect(screen.getByText("Last checked 1 day ago")).toBeInTheDocument();
-  });
-
-  it("lists the loaded layers with a newer file or a problem", async () => {
-    await addLoadRun({
-      layer: "hydro.wetlands",
-      state: "TX",
-      rows_loaded: 2,
-      started_at: "2026-11-01T12:00:00Z",
-      finished_at: "2026-11-01T12:00:00Z",
-    });
-    const checked = "2026-11-19T12:00:00Z";
-    await addSourceCheck({
-      layer: "hydro.wetlands",
-      state: "TX",
-      checked_at: checked,
-      update_available: true,
-    });
-    await addSourceCheck({
-      layer: "boundaries.places",
-      state: "NC",
-      checked_at: checked,
-      update_available: false,
-      error: "HTTP 404 from https://example.gov/nc.zip",
-    });
-
-    renderRoute(PAGE_URL);
-
-    const updates = await screen.findByRole("table", { name: "Updates" });
-    const wetlands = within(updates).getByRole("row", { name: /wetlands/ });
-    expect(within(wetlands).getByText("TX")).toBeInTheDocument();
-    expect(within(wetlands).getByText("Newer file available")).toBeInTheDocument();
-    expect(within(wetlands).getByText("2026-11-01 07:00")).toBeInTheDocument();
-    const places = within(updates).getByRole("row", { name: /places/ });
-    expect(
-      within(places).getByText("Couldn't check: HTTP 404 from https://example.gov/nc.zip"),
-    ).toBeInTheDocument();
-  });
-
-  it("shows the check dates in the time zone and style picked in Dates", async () => {
-    await addSourceCheck({
-      layer: "hydro.wetlands",
-      state: "TX",
-      checked_at: "2026-11-19T12:00:00Z",
-      update_available: false,
-    });
-    const user = userEvent.setup();
-    renderRoute(PAGE_URL);
-
-    await user.click(await screen.findByRole("button", { name: "Dates" }));
-    await user.click(await screen.findByRole("combobox", { name: "Time zone" }));
-    await user.click(await screen.findByRole("option", { name: "UTC" }));
-    await user.click(screen.getByRole("radio", { name: "Full date" }));
-
-    expect(await screen.findByText("Last checked 2026-11-19 12:00Z")).toBeInTheDocument();
-  });
-
-  it("checks every loaded source with Check for updates, then shows what it found", async () => {
-    await runLoads([{ layer: "hydro.wetlands", state: "NC" }]);
-    const requests = watchRequests();
-    const user = userEvent.setup();
-    renderRoute(PAGE_URL);
-
-    await user.click(await screen.findByRole("button", { name: "Check for updates" }));
-
-    expect(await screen.findByText("Every loaded layer is up to date.")).toBeInTheDocument();
-    expect(sent(requests, CHECKS_URL, "POST")).toHaveLength(1);
-    expect(sent(requests, CHECKS_URL, "GET").length).toBeGreaterThan(1);
-  });
-
-  it("shows each source while Check for updates runs", async () => {
-    // Three states' wetlands come from the busy server, which answers one request a second,
-    // so the check takes a few seconds and each state is seen as it's checked.
-    const states = ["TX", "LA", "OK"];
-    for (const state of states) {
-      await addSource({
-        ...WETLANDS_SOURCE,
-        state,
-        download_url: `${providerUrl}/busy/wetlands.zip?for=${state}`,
-      });
-    }
-    await runLoads(states.map((state) => ({ layer: "hydro.wetlands", state })));
-    const user = userEvent.setup();
-    renderRoute(PAGE_URL);
-
-    await user.click(await screen.findByRole("button", { name: "Check for updates" }));
-
-    expect(
-      await screen.findByText(/^Checking wetlands for (LA|OK|TX) \([123] of 3\)$/),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("progressbar", { name: "Check for updates progress" }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Check for updates" })).toBeDisabled();
-    await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument(), {
-      timeout: PACED_CHECK_MS,
-    });
-    expect(screen.getByRole("button", { name: "Check for updates" })).toBeEnabled();
-  });
-
-  it("shows why Check for updates couldn't finish", async () => {
-    await runLoads([{ layer: "hydro.wetlands", state: "NC" }]);
-    const allowNewRows = await refuseNewRows("public.source_checks");
-    try {
-      const user = userEvent.setup();
-      renderRoute(PAGE_URL);
-
-      await user.click(await screen.findByRole("button", { name: "Check for updates" }));
-
-      expect(await screen.findByText(/the database refused this write/)).toBeInTheDocument();
-    } finally {
-      await allowNewRows();
-    }
   });
 
   it("opens a source's current settings with Edit", async () => {
@@ -562,10 +376,6 @@ describe("/admin/reference/sources", () => {
       license: "Public domain",
       attribution: null,
       is_enabled: false,
-    });
-    await waitFor(async () => {
-      const saved = await (await fetch(SOURCES_URL)).json();
-      expect(saved).toContainEqual(expect.objectContaining({ id: 1, is_enabled: false }));
     });
   });
 

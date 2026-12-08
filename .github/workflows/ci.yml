@@ -73,22 +73,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      # The web tests run the real API (with uv) against containers, and the API's loads
-      # and test datasets use GDAL.
-      - name: Install GDAL
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes gdal-bin
-
-      - uses: astral-sh/setup-uv@v10.4.2
-        with:
-          working-directory: api
-          enable-cache: true
-
-      - name: Install API dependencies
-        working-directory: api
-        run: uv sync --locked
-
       - uses: voidzero-dev/setup-vp@v1.22.0
         with:
           working-directory: web

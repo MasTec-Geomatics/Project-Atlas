@@ -12,7 +12,8 @@ from src.app import app
 from src.reference.load import plan_loads, run_loads
 from src.reference.models.public import LoadRun, SourceCheck
 from tests.conftest import Provider, Share
-from tests.test_reference_load import WETLANDS, add_source, database_refuses, write_zip
+from tests.datasets import WETLANDS, write_zip
+from tests.test_reference_load import add_source, database_refuses
 from tests.test_reference_share import add_well_files
 
 client = TestClient(app)
