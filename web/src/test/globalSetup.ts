@@ -159,7 +159,9 @@ export default async function setup(project: TestProject): Promise<() => Promise
         { source: join(API_DIR, "tests/nginx.conf"), target: "/etc/nginx/conf.d/default.conf" },
       ])
       .withExposedPorts(80)
-      .withWaitStrategy(Wait.forListeningPorts())
+      // The port opens on this machine before nginx answers in the container, so wait for
+      // a real answer.
+      .withWaitStrategy(Wait.forHttp("/no-content/", 80).forStatusCode(204))
       .start();
     shareServer = await new GenericContainer(PYTHON_IMAGE)
       .withBindMounts([{ source: shares, target: "/share", mode: "ro" }])
@@ -168,7 +170,9 @@ export default async function setup(project: TestProject): Promise<() => Promise
       ])
       .withCommand(["python", "/share_server.py"])
       .withExposedPorts(8000)
-      .withWaitStrategy(Wait.forListeningPorts())
+      // A request sent before the server listens in the container is reset, so wait for the
+      // server's own "listening" line.
+      .withWaitStrategy(Wait.forLogMessage("Serving shares from"))
       .start();
 
     const apiPort = await freePort();

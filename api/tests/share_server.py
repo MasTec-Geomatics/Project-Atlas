@@ -141,6 +141,8 @@ def app(environ: WSGIEnvironment, start_response: StartResponse) -> list[bytes]:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
-    log.info("Serving shares from %s on port %s", SHARE_DIR, PORT)
     # An empty host listens on every address, so the test can reach the server in its container.
-    make_server("", PORT, app).serve_forever()
+    server = make_server("", PORT, app)
+    # Logged once the server is listening; the tests wait for this line before using it.
+    log.info("Serving shares from %s on port %s", SHARE_DIR, PORT)
+    server.serve_forever()

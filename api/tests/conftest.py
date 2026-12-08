@@ -19,7 +19,7 @@ from sqlalchemy import Engine, MetaData, Table, create_engine, delete, inspect
 from sqlalchemy.schema import DropView
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.core.container import DockerContainer
-from testcontainers.core.wait_strategies import PortWaitStrategy
+from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWaitStrategy
 
 from src.app import app
 from src.reference import load
@@ -205,7 +205,9 @@ def provider_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Provid
         .with_volume_mapping(folder, "/usr/share/nginx/html", "ro")
         .with_copy_into_container(NGINX_CONF, "/etc/nginx/conf.d/default.conf")
         .with_exposed_ports(80)
-        .waiting_for(PortWaitStrategy(80))
+        # The port opens on this machine before nginx answers in the container, so wait for
+        # a real answer.
+        .waiting_for(HttpWaitStrategy(80, "/no-content/").for_status_code(204))
     )
 
     with nginx:
@@ -310,7 +312,9 @@ def share_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ShareServ
         .with_copy_into_container(SHARE_SERVER_SCRIPT, "/share_server.py")
         .with_command("python /share_server.py")
         .with_exposed_ports(8000)
-        .waiting_for(PortWaitStrategy(8000))
+        # The port opens on this machine before the server listens in the container, and a
+        # request sent in between is reset, so wait for the server's own "listening" line.
+        .waiting_for(LogMessageWaitStrategy("Serving shares from"))
     )
 
     with server:
