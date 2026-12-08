@@ -65,7 +65,7 @@ class LoadRun(ReferenceBase):
 
     __tablename__ = "load_runs"
     __table_args__ = (
-        CheckConstraint("status IN ('running', 'succeeded', 'failed')", name="status"),
+        CheckConstraint("status IN ('running', 'succeeded', 'failed', 'canceled')", name="status"),
         CheckConstraint(
             "stage IN ('downloading', 'unzipping', 'copying', 'swapping')", name="stage"
         ),
