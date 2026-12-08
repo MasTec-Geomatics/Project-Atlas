@@ -1,57 +1,144 @@
-"""Tests for the connection string the loader gives ``ogr2ogr``.
+"""Tests for staging: the loader's ``ogr2ogr`` copy of a dataset into the database.
 
-``stage`` is called with an engine that never connects, and ``run_gdal`` is replaced so
-the test reads the command it would run instead of running it.
+The copy really runs. The connection string tests read the command line of the running
+``ogr2ogr`` from ``/proc``, the way anyone on the server could see it, while it reads a
+file from the slow provider server (tests/nginx.conf).
 """
+
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 from psycopg.conninfo import conninfo_to_dict
-from sqlalchemy import URL, create_engine
+from sqlalchemy import URL, Engine, create_engine, func, select
 
 from src.reference import load
-from src.reference.load import Load
+from src.reference.load import LOAD_DEADLINE, Load, LoadError
+from tests.conftest import Provider
+from tests.datasets import WETLANDS, write_zip
+from tests.test_reference_load import loaded_table, rows
 
 CERTIFICATE = "/etc/Atlas Certificates/reference ca.crt"
 ATLAS_LOGIN = "not-in-the-connection-string"
 
+# How long ogr2ogr is given to show up in /proc before the test gives up.
+APPEAR_TIMEOUT = 10.0
 
-def staged_connection(monkeypatch: pytest.MonkeyPatch, url: URL) -> dict[str, str | int | None]:
-    """Stage a source with an engine for ``url`` and return its parsed connection string.
+# The deadline that stops the stalled ogr2ogr once its command line has been read.
+STAGE_DEADLINE = 3.0
 
-    Args:
-        monkeypatch: Replaces ``run_gdal`` for the test.
-        url: The database URL the engine is created from.
 
-    Returns:
-        The connection options ``ogr2ogr`` would get, as libpq reads them.
-    """
-    commands: list[list[str]] = []
-
-    def recording_run_gdal(_tool: str, gdal_arguments: list[str], **_options: object) -> str:
-        commands.append(gdal_arguments)
-        return ""
-
-    monkeypatch.setitem(vars(load), "run_gdal", recording_run_gdal)
-    source = Load(
+def wetlands_load(url: str) -> Load:
+    """A wetlands load for Texas from ``url``."""
+    return Load(
         layer="hydro.wetlands",
         state="TX",
-        url="https://example.com/wetlands.zip",
+        url=url,
         access_type="file",
-        format="GPKG",
+        format="ESRI Shapefile",
         source_layer=None,
         keep={},
         clip_to_state=False,
     )
 
-    load.stage(create_engine(url), source, "wetlands.gpkg", "hydro_wetlands_tx_0")
 
-    [arguments] = commands
+def test_stage_copies_the_dataset_into_its_staging_table(
+    clean_engine: Engine, provider: Provider
+) -> None:
+    """Every feature is copied into ``staging.<name>``, logging in with the engine's login."""
+    write_zip(provider.folder, "wetlands", WETLANDS)
+    dataset = f"/vsizip/{provider.folder / 'wetlands.zip'}"
+
+    load.stage(
+        clean_engine,
+        wetlands_load(f"{provider.url}/wetlands.zip"),
+        dataset,
+        "hydro_wetlands_tx_staged",
+    )
+
+    staged = loaded_table("staging.hydro_wetlands_tx_staged", "attribute")
+    try:
+        assert rows(clean_engine, select(func.count()).select_from(staged)) == [(2,)]
+    finally:
+        with clean_engine.begin() as connection:
+            connection.exec_driver_sql("DROP TABLE staging.hydro_wetlands_tx_staged")
+
+
+def ogr2ogr_arguments(staged_name: str) -> list[str]:
+    """Wait for the running ``ogr2ogr`` that stages ``staged_name`` and return its arguments.
+
+    Args:
+        staged_name: The staging table name, which is on that command line only.
+
+    Returns:
+        The command line, as ``/proc/<pid>/cmdline`` shows it to anyone on the machine.
+    """
+    gives_up = time.monotonic() + APPEAR_TIMEOUT
+    while time.monotonic() < gives_up:
+        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                arguments = cmdline.read_bytes().decode().split("\0")
+            except OSError:
+                continue
+            if arguments[0].endswith("ogr2ogr") and any(staged_name in a for a in arguments):
+                return arguments
+        time.sleep(0.05)
+    pytest.fail(f"ogr2ogr for {staged_name} never started")
+
+
+@contextmanager
+def staging_from_slow_server(url: URL, provider: Provider) -> Iterator[list[str]]:
+    """Start staging a file from the slow server, and yield ``ogr2ogr``'s command line.
+
+    ``ogr2ogr`` reads the file before it connects to the database, so it's still running,
+    and hasn't used the connection yet, when its command line is read. The load's deadline
+    then stops it.
+
+    Args:
+        url: The database URL the engine is created from.
+        provider: The test's folder on the provider server.
+
+    Yields:
+        ``ogr2ogr``'s arguments.
+    """
+    (provider.folder / "large.zip").write_bytes(b"x" * 10_000)
+    staged_name = f"hydro_wetlands_tx_{provider.name.lower()}"
+    errors: list[LoadError] = []
+
+    def stage() -> None:
+        token = LOAD_DEADLINE.set(time.monotonic() + STAGE_DEADLINE)
+        try:
+            load.stage(
+                create_engine(url),
+                wetlands_load(f"{provider.slow_url}/large.zip"),
+                f"/vsicurl/{provider.slow_url}/large.zip",
+                staged_name,
+            )
+        except LoadError as error:
+            errors.append(error)
+        finally:
+            LOAD_DEADLINE.reset(token)
+
+    staging = threading.Thread(target=stage)
+    staging.start()
+    try:
+        yield ogr2ogr_arguments(staged_name)
+    finally:
+        staging.join()
+    assert errors, "ogr2ogr should have been stopped at the load's deadline"
+
+
+def connection_options(arguments: list[str]) -> dict[str, str | int | None]:
+    """Parse the ``PG:`` connection string in ``ogr2ogr``'s arguments, as libpq reads it."""
     connection = arguments[arguments.index("PostgreSQL") + 1]
     assert connection.startswith("PG:")
     return conninfo_to_dict(connection.removeprefix("PG:"))
 
 
-def test_certificate_path_with_spaces_reaches_ogr2ogr(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_certificate_path_with_spaces_reaches_ogr2ogr(provider: Provider) -> None:
     """A root certificate path with spaces reaches ``ogr2ogr`` whole."""
     url = URL.create(
         "postgresql+psycopg",
@@ -63,18 +150,19 @@ def test_certificate_path_with_spaces_reaches_ogr2ogr(monkeypatch: pytest.Monkey
         query={"sslmode": "verify-full", "sslrootcert": CERTIFICATE},
     )
 
-    assert staged_connection(monkeypatch, url) == {
-        "host": "db.example.com",
-        "port": "25060",
-        "dbname": "reference",
-        "user": "atlas",
-        "sslmode": "verify-full",
-        "sslrootcert": CERTIFICATE,
-    }
+    with staging_from_slow_server(url, provider) as arguments:
+        assert connection_options(arguments) == {
+            "host": "db.example.com",
+            "port": "25060",
+            "dbname": "reference",
+            "user": "atlas",
+            "sslmode": "verify-full",
+            "sslrootcert": CERTIFICATE,
+        }
 
 
-def test_password_stays_out_of_the_connection_string(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The password goes to ``ogr2ogr`` in ``PGPASSWORD``, never in its connection string."""
+def test_password_stays_out_of_the_command_line(provider: Provider) -> None:
+    """The password goes to ``ogr2ogr`` in ``PGPASSWORD``, never on its command line."""
     url = URL.create(
         "postgresql+psycopg",
         username="atlas",
@@ -83,7 +171,6 @@ def test_password_stays_out_of_the_connection_string(monkeypatch: pytest.MonkeyP
         database="reference",
     )
 
-    connection = staged_connection(monkeypatch, url)
-
-    assert "password" not in connection
-    assert connection["port"] == "5432"
+    with staging_from_slow_server(url, provider) as arguments:
+        assert not any(ATLAS_LOGIN in argument for argument in arguments)
+        assert connection_options(arguments)["port"] == "5432"

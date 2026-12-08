@@ -27,6 +27,7 @@ dev = [
     "pytest>=9.2",
     "rich>=15",
     "ruff>=0.17.3",
+    "testcontainers[postgres]>=4.15.0",
 ]
 
 [tool.ruff]

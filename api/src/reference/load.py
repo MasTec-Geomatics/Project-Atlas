@@ -108,7 +108,8 @@ STAGING_SCHEMA = "staging"
 
 # Connect and read timeouts. Read is per chunk, so large downloads are not cut off. A
 # server that keeps sending a little at a time is stopped by the load's deadline instead.
-DOWNLOAD_TIMEOUT = httpx.Timeout(60.0)
+DOWNLOAD_TIMEOUT_SECONDS = 60.0
+DOWNLOAD_TIMEOUT = httpx.Timeout(DOWNLOAD_TIMEOUT_SECONDS)
 
 # When the running load has to finish, from ``time.monotonic()``. Set by ``run_layer`` for
 # its thread. Downloads and GDAL tools outside a load get their own deadline.
@@ -911,16 +912,23 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
 
         DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
         unfinished = kept.with_suffix(".part")
+        ends = deadline()
+        # No single wait for the server runs past the deadline, so a server that sends
+        # nothing at all is stopped at the deadline too, not after the read timeout.
+        timeout = httpx.Timeout(min(DOWNLOAD_TIMEOUT_SECONDS, max(ends - time.monotonic(), 0.1)))
         try:
-            with httpx.stream(
-                "GET", url, follow_redirects=True, timeout=DOWNLOAD_TIMEOUT
-            ) as response:
+            with httpx.stream("GET", url, follow_redirects=True, timeout=timeout) as response:
                 if response.is_error:
                     raise LoadError(f"Download failed: HTTP {response.status_code} from {url}")
                 source_version = response.headers.get("last-modified") or response.headers.get(
                     "etag"
                 )
                 write_download(response, unfinished, on_progress)
+        except httpx.TimeoutException as error:
+            unfinished.unlink(missing_ok=True)
+            if time.monotonic() >= ends:
+                raise LoadError(too_long_message()) from error
+            raise
         except BaseException:
             unfinished.unlink(missing_ok=True)
             raise
