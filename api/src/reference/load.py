@@ -1123,6 +1123,11 @@ def stage(
             "PRECISION=NO",
             "-dim",
             "XY",
+            # GDAL's own layer metadata isn't needed, and saving it can create the
+            # ogr_system_tables schema, which two loads staging at once both try to create.
+            "--config",
+            "OGR_PG_ENABLE_METADATA",
+            "NO",
             *osm,
             *inside,
         ],
