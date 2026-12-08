@@ -45,6 +45,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -987,7 +988,11 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
         # nothing at all is stopped at the deadline too, not after the read timeout.
         timeout = httpx.Timeout(min(DOWNLOAD_TIMEOUT_SECONDS, max(ends - time.monotonic(), 0.1)))
         try:
-            with httpx.stream("GET", url, follow_redirects=True, timeout=timeout) as response:
+            with (
+                DownloadStopper() as stopper,
+                httpx.Client(timeout=timeout, follow_redirects=True) as client,
+                client.stream("GET", url, extensions={"trace": stopper.trace}) as response,
+            ):
                 if response.is_error:
                     raise LoadError(f"Download failed: HTTP {response.status_code} from {url}")
                 source_version = response.headers.get("last-modified") or response.headers.get(
@@ -999,6 +1004,11 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
             if time.monotonic() >= ends:
                 raise LoadError(too_long_message()) from error
             raise
+        except httpx.HTTPError:
+            unfinished.unlink(missing_ok=True)
+            # A canceled load closes the connection, which ends the request with an error.
+            check_canceled()
+            raise
         except BaseException:
             unfinished.unlink(missing_ok=True)
             raise
@@ -1006,6 +1016,69 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
         version_file.write_text(source_version or "")
         unfinished.rename(kept)
         return kept, source_version
+
+
+class DownloadStopper:
+    """Close a download's connection when its load is canceled.
+
+    A provider can take minutes to send even the response headers, and nothing checks for
+    a cancel while the download waits for them. Closing the connection ends that wait at
+    once, with an error the download turns into ``LoadCanceledError``.
+
+    Used as ``with DownloadStopper() as stopper:`` around the request, with
+    ``stopper.trace`` as the request's ``trace`` extension, which hands it each
+    connection's socket as it opens. A thread checks the load's cancel every
+    ``STOP_CHECK_INTERVAL`` seconds.
+    """
+
+    def __init__(self) -> None:
+        self._cancel = LOAD_CANCEL.get()
+        self._sockets: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self._finished = threading.Event()
+        self._watcher = threading.Thread(target=self._watch, daemon=True)
+
+    def __enter__(self) -> DownloadStopper:
+        if self._cancel is not None:
+            self._watcher.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._finished.set()
+        if self._watcher.is_alive():
+            self._watcher.join()
+
+    def trace(self, event: str, info: dict[str, Any]) -> None:
+        """Keep each connection's socket as it opens. Called by httpx for each step.
+
+        Args:
+            event: The step, such as ``connection.connect_tcp.complete``.
+            info: The step's details. ``return_value`` is the open connection.
+        """
+        if event != "connection.connect_tcp.complete":
+            return
+        connection = info.get("return_value")
+        opened = None if connection is None else connection.get_extra_info("socket")
+        if not isinstance(opened, socket.socket):
+            return
+        with self._lock:
+            self._sockets.append(opened)
+        if self._cancel is not None and self._cancel.is_set():
+            self._close()
+
+    def _watch(self) -> None:
+        """Close the connections once the load is canceled."""
+        while not self._finished.wait(STOP_CHECK_INTERVAL):
+            if self._cancel is not None and self._cancel.is_set():
+                self._close()
+                return
+
+    def _close(self) -> None:
+        """Shut each connection down, which ends any read waiting on it."""
+        with self._lock:
+            for opened in self._sockets:
+                with suppress(OSError):
+                    opened.shutdown(socket.SHUT_RDWR)
 
 
 def write_download(response: httpx.Response, path: Path, on_progress: Counted | None) -> None:
