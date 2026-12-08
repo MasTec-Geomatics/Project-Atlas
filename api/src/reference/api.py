@@ -4,6 +4,7 @@
 - ``/layers``: every layer, one column each in the **Load** table.
 - ``/loads``: load a list of layer and state pairs, the admin page's **Load** button, and
   read the last load of each layer and state.
+- ``/loads/{run_id}/cancel``: cancel a running load, the **Cancel** button.
 - ``/sources``: list, add, and edit sources.
 - ``/sources/check``: open a link and list its layers and fields, before saving. The
   answer streams back as the link downloads and unzips, so the page can show how far
@@ -35,6 +36,7 @@ from src.reference.load import (
     Load,
     LoadError,
     LoadsFailedError,
+    cancel_load,
     check_link,
     check_sources,
     is_layer_name,
@@ -95,9 +97,10 @@ class LoadRead(BaseModel):
     """The last load of one layer and state.
 
     Attributes:
+        id: The load's run id, for canceling it.
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, such as ``TX``.
-        status: ``running``, ``succeeded``, or ``failed``.
+        status: ``running``, ``succeeded``, ``failed``, or ``canceled``.
         stage: While running: ``downloading``, ``unzipping``, ``copying``, or ``swapping``.
         progress_done: How far along the stage is: bytes while downloading or unzipping,
             percent while copying.
@@ -112,6 +115,7 @@ class LoadRead(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+    id: int
     layer: str
     state: str
     status: str
@@ -485,6 +489,29 @@ def start_loads(
     return LoadsStarted(loads=[LoadRequest(layer=layer, state=state) for layer, state in pairs])
 
 
+@router.post("/loads/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED)
+def cancel_running_load(run_id: int, engine: ReferenceEngine) -> None:
+    """Cancel a running load, the **Cancel** button. Returns right away.
+
+    The load stops at its next download piece or progress report, or at once while a GDAL
+    tool runs. It's recorded as ``canceled``, and its layer's rows are unchanged. A load
+    that has started swapping finishes instead.
+
+    Args:
+        run_id: The load's ``public.load_runs`` row.
+        engine: Engine for the reference database.
+
+    Raises:
+        HTTPException: 404 when there's no such load, 409 when it isn't running.
+    """
+    with Session(engine) as session:
+        run = session.get(LoadRun, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"There's no load {run_id}.")
+    if run.status != "running" or not cancel_load(run_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Load {run_id} isn't running.")
+
+
 @router.get("/sources")
 def list_sources(engine: ReferenceEngine) -> list[SourceRead]:
     """List every source, by layer, federal first, then by state.
@@ -596,9 +623,9 @@ def check_source(body: CheckRequest) -> StreamingResponse:
     """Open a link and list its layers and fields, without saving anything.
 
     A file link is downloaded into the kept downloads folder, where the load finds it, so
-    the file is downloaded only once. The answer streams back one JSON line at a time: the
-    download's progress, then the unzip's, then reading, then the result or why it
-    failed.
+    the file is downloaded only once. The answer streams back one JSON line at a time: how
+    far the download is, then how far the zip is unzipped, then reading, then the result
+    or why it failed.
 
     Args:
         body: The link to check.
