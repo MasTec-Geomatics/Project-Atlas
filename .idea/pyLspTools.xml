@@ -14,7 +14,6 @@
     </option>
   </component>
   <component name="RuffConfiguration">
-    <option name="fixOnCommit" value="true" />
     <option name="fixOnSave" value="true" />
     <option name="formatSortImports" value="true" />
   </component>

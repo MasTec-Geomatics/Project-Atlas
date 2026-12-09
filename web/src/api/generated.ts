@@ -4,10 +4,7 @@
  * Project Atlas
  * OpenAPI spec version: 0.1.0
  */
-import {
-  useMutation,
-  useQuery
-} from '@tanstack/react-query';
+import { useMutation, useQuery } from "@tanstack/react-query";
 import type {
   DataTag,
   DefinedInitialDataOptions,
@@ -20,20 +17,19 @@ import type {
   UseMutationOptions,
   UseMutationResult,
   UseQueryOptions,
-  UseQueryResult
-} from '@tanstack/react-query';
+  UseQueryResult,
+} from "@tanstack/react-query";
 
-import { customFetch } from './fetcher';
-import type { ErrorType } from './fetcher';
-export type CheckEventStage = typeof CheckEventStage[keyof typeof CheckEventStage];
-
+import { customFetch } from "./fetcher";
+import type { ErrorType } from "./fetcher";
+export type CheckEventStage = (typeof CheckEventStage)[keyof typeof CheckEventStage];
 
 export const CheckEventStage = {
-  downloading: 'downloading',
-  unzipping: 'unzipping',
-  reading: 'reading',
-  done: 'done',
-  failed: 'failed',
+  downloading: "downloading",
+  unzipping: "unzipping",
+  reading: "reading",
+  done: "done",
+  failed: "failed",
 } as const;
 
 /**
@@ -138,9 +134,10 @@ export interface LayerRead {
  * The last load of one layer and state.
  *
  * Attributes:
+ *     id: The load's run id, for canceling it.
  *     layer: Layer name, such as ``hydro.wetlands``.
  *     state: Two-letter state code, such as ``TX``.
- *     status: ``running``, ``succeeded``, or ``failed``.
+ *     status: ``queued``, ``running``, ``succeeded``, ``failed``, or ``canceled``.
  *     stage: While running: ``downloading``, ``unzipping``, ``copying``, or ``swapping``.
  *     progress_done: How far along the stage is: bytes while downloading or unzipping,
  *         percent while copying.
@@ -149,10 +146,11 @@ export interface LayerRead {
  *     rows_loaded: Rows in the layer for the state after the load, once it succeeded.
  *     source_version: The source's version or last-updated date, once it succeeded.
  *     error: Why the load failed.
- *     started_at: When the load started.
+ *     started_at: When the load started, or when it was asked for while it's queued.
  *     finished_at: When the load ended, or ``None`` while it's running.
  */
 export interface LoadRead {
+  id: number;
   layer: string;
   state: string;
   status: string;
@@ -217,7 +215,7 @@ export interface SourceChecksRead {
   updates: SourceUpdateRead[];
 }
 
-export type SourceCreateKeep = {[key: string]: string[]} | null;
+export type SourceCreateKeep = { [key: string]: string[] } | null;
 
 /**
  * A new source, usually a state source from the **Add source** form.
@@ -254,7 +252,7 @@ export interface SourceCreate {
   is_enabled?: boolean;
 }
 
-export type SourceReadKeep = {[key: string]: string[]} | null;
+export type SourceReadKeep = { [key: string]: string[] } | null;
 
 /**
  * A ``public.sources`` row.
@@ -292,7 +290,7 @@ export interface SourceRead {
   updated_at: string;
 }
 
-export type SourceUpdateKeep = {[key: string]: string[]} | null;
+export type SourceUpdateKeep = { [key: string]: string[] } | null;
 
 /**
  * Changes to a source from the **Edit source** form. Only the fields sent change.
@@ -322,13 +320,13 @@ export interface SourceUpdate {
   is_enabled?: boolean | null;
 }
 
-export type SourcesCheckEventStage = typeof SourcesCheckEventStage[keyof typeof SourcesCheckEventStage];
-
+export type SourcesCheckEventStage =
+  (typeof SourcesCheckEventStage)[keyof typeof SourcesCheckEventStage];
 
 export const SourcesCheckEventStage = {
-  checking: 'checking',
-  done: 'done',
-  failed: 'failed',
+  checking: "checking",
+  done: "done",
+  failed: "failed",
 } as const;
 
 /**
@@ -366,21 +364,26 @@ export interface StateRead {
   name: string;
 }
 
-export type HealthHealthCheck200 = {[key: string]: string};
+export type HealthHealthCheck200 = { [key: string]: string };
 
 type SecondParameter<T extends (...args: never) => unknown> = Parameters<T>[1];
 
-
-const getHeaders = (...sources: (RequestInit['headers'] | Record<string, string | undefined>)[]) => {
+const getHeaders = (
+  ...sources: (RequestInit["headers"] | Record<string, string | undefined>)[]
+) => {
   const seen = new Set<string>();
   const layers: [string, string | readonly string[]][][] = [];
   for (const source of sources.reverse()) {
     if (!source) continue;
-    const entries = source instanceof Headers
-      ? source.entries()
-      : Symbol.iterator in source
-        ? Array.from(source as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string])
-        : Object.entries<string | readonly string[] | undefined>(source);
+    const entries =
+      source instanceof Headers
+        ? source.entries()
+        : Symbol.iterator in source
+          ? Array.from(
+              source as Iterable<Iterable<string>>,
+              (entry) => Array.from(entry) as [string, string],
+            )
+          : Object.entries<string | readonly string[] | undefined>(source);
     const layer: [string, string | readonly string[]][] = [];
     for (const [name, value] of entries) {
       if (value !== undefined && !seen.has(name.toLowerCase())) layer.push([name, value]);
@@ -388,16 +391,18 @@ const getHeaders = (...sources: (RequestInit['headers'] | Record<string, string 
     for (const [name] of layer) seen.add(name.toLowerCase());
     layers.push(layer);
   }
-  return Object.fromEntries(layers.reverse().flat()) as Extract<RequestInit['headers'], Record<string, unknown>>;
+  return Object.fromEntries(layers.reverse().flat()) as Extract<
+    RequestInit["headers"],
+    Record<string, unknown>
+  >;
 };
-
 
 const withQueryKey = <T extends object, K>(query: T, queryKey: K): T & { queryKey: K } => {
   const result = { queryKey } as T & { queryKey: K };
   for (const key of Object.keys(query)) {
     // The explicit queryKey always wins, matching the previous
     // `{ ...query, queryKey }` spread where it was set last.
-    if (key === 'queryKey') continue;
+    if (key === "queryKey") continue;
     Object.defineProperty(result, key, {
       enumerable: true,
       configurable: true,
@@ -408,137 +413,145 @@ const withQueryKey = <T extends object, K>(query: T, queryKey: K): T & { queryKe
 };
 
 export type healthHealthCheckResponse200 = {
-  data: HealthHealthCheck200
-  status: 200
-}
+  data: HealthHealthCheck200;
+  status: 200;
+};
 
-export type healthHealthCheckResponseSuccess = (healthHealthCheckResponse200) & {
+export type healthHealthCheckResponseSuccess = healthHealthCheckResponse200 & {
   headers: Headers;
 };
-;
 
-export type healthHealthCheckResponse = (healthHealthCheckResponseSuccess)
+export type healthHealthCheckResponse = healthHealthCheckResponseSuccess;
 
 export const getHealthHealthCheckUrl = () => {
-
-
-
-
-  return `/api/health`
-}
+  return `/api/health`;
+};
 
 /**
  * @summary Health Check
  */
-export const healthHealthCheck = async ( options?: Parameters<typeof customFetch>[1]): Promise<healthHealthCheckResponse> => {
-
-  return customFetch<healthHealthCheckResponse>(getHealthHealthCheckUrl(),
-  {
+export const healthHealthCheck = async (
+  options?: Parameters<typeof customFetch>[1],
+): Promise<healthHealthCheckResponse> => {
+  return customFetch<healthHealthCheckResponse>(getHealthHealthCheckUrl(), {
     ...options,
-    method: 'GET'
-
-
-  }
-);}
-
-
-
-
+    method: "GET",
+  });
+};
 
 export const getHealthHealthCheckQueryKey = () => {
-    return [
-    `/api/health`
-    ] as const;
-    }
+  return [`/api/health`] as const;
+};
 
+export const getHealthHealthCheckQueryOptions = <
+  TData = Awaited<ReturnType<typeof healthHealthCheck>>,
+  TError = ErrorType<unknown>,
+>(options?: {
+  query?: Partial<UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData>>;
+  request?: SecondParameter<typeof customFetch>;
+}) => {
+  const { query: queryOptions, request: requestOptions } = options ?? {};
 
-export const getHealthHealthCheckQueryOptions = <TData = Awaited<ReturnType<typeof healthHealthCheck>>, TError = ErrorType<unknown>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
-) => {
+  const queryKey = queryOptions?.queryKey ?? getHealthHealthCheckQueryKey();
 
-const {query: queryOptions, request: requestOptions} = options ?? {};
+  const queryFn: QueryFunction<Awaited<ReturnType<typeof healthHealthCheck>>> = ({ signal }) =>
+    healthHealthCheck({ signal, ...requestOptions });
 
-  const queryKey =  queryOptions?.queryKey ?? getHealthHealthCheckQueryKey();
+  return { queryKey, queryFn, ...queryOptions } as UseQueryOptions<
+    Awaited<ReturnType<typeof healthHealthCheck>>,
+    TError,
+    TData
+  > & { queryKey: DataTag<QueryKey, TData, TError> };
+};
 
-
-
-    const queryFn: QueryFunction<Awaited<ReturnType<typeof healthHealthCheck>>> = ({ signal }) => healthHealthCheck({ signal, ...requestOptions });
-
-
-
-
-
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
-}
-
-export type HealthHealthCheckQueryResult = NonNullable<Awaited<ReturnType<typeof healthHealthCheck>>>
-export type HealthHealthCheckQueryError = ErrorType<unknown>
-
+export type HealthHealthCheckQueryResult = NonNullable<
+  Awaited<ReturnType<typeof healthHealthCheck>>
+>;
+export type HealthHealthCheckQueryError = ErrorType<unknown>;
 
 /** @summary Health Check */
-export function useHealthHealthCheck<TData = Awaited<ReturnType<typeof healthHealthCheck>>, TError = ErrorType<unknown>>(
-  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData>> & Pick<
+export function useHealthHealthCheck<
+  TData = Awaited<ReturnType<typeof healthHealthCheck>>,
+  TError = ErrorType<unknown>,
+>(
+  options: {
+    query: Partial<UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData>> &
+      Pick<
         DefinedInitialDataOptions<
           Awaited<ReturnType<typeof healthHealthCheck>>,
           TError,
           Awaited<ReturnType<typeof healthHealthCheck>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /** @summary Health Check */
-export function useHealthHealthCheck<TData = Awaited<ReturnType<typeof healthHealthCheck>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData>> & Pick<
+export function useHealthHealthCheck<
+  TData = Awaited<ReturnType<typeof healthHealthCheck>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData>> &
+      Pick<
         UndefinedInitialDataOptions<
           Awaited<ReturnType<typeof healthHealthCheck>>,
           TError,
           Awaited<ReturnType<typeof healthHealthCheck>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /** @summary Health Check */
-export function useHealthHealthCheck<TData = Awaited<ReturnType<typeof healthHealthCheck>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useHealthHealthCheck<
+  TData = Awaited<ReturnType<typeof healthHealthCheck>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData>>;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /** @summary Health Check */
-export function useHealthHealthCheck<TData = Awaited<ReturnType<typeof healthHealthCheck>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+export function useHealthHealthCheck<
+  TData = Awaited<ReturnType<typeof healthHealthCheck>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<UseQueryOptions<Awaited<ReturnType<typeof healthHealthCheck>>, TError, TData>>;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+  const queryOptions = getHealthHealthCheckQueryOptions(options);
 
-  const queryOptions = getHealthHealthCheckQueryOptions(options)
-
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as UseQueryResult<TData, TError> & {
+    queryKey: DataTag<QueryKey, TData, TError>;
+  };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
-
-
-
-
-
-
 
 export type referenceListStatesResponse200 = {
-  data: StateRead[]
-  status: 200
-}
+  data: StateRead[];
+  status: 200;
+};
 
-export type referenceListStatesResponseSuccess = (referenceListStatesResponse200) & {
+export type referenceListStatesResponseSuccess = referenceListStatesResponse200 & {
   headers: Headers;
 };
-;
 
-export type referenceListStatesResponse = (referenceListStatesResponseSuccess)
+export type referenceListStatesResponse = referenceListStatesResponseSuccess;
 
 export const getReferenceListStatesUrl = () => {
-
-
-
-
-  return `/api/v1/reference/states`
-}
+  return `/api/v1/reference/states`;
+};
 
 /**
  * List every state's code and full name, by name.
@@ -547,49 +560,44 @@ export const getReferenceListStatesUrl = () => {
  *     The 50 states and the District of Columbia.
  * @summary List States
  */
-export const referenceListStates = async ( options?: Parameters<typeof customFetch>[1]): Promise<referenceListStatesResponse> => {
-
-  return customFetch<referenceListStatesResponse>(getReferenceListStatesUrl(),
-  {
+export const referenceListStates = async (
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceListStatesResponse> => {
+  return customFetch<referenceListStatesResponse>(getReferenceListStatesUrl(), {
     ...options,
-    method: 'GET'
-
-
-  }
-);}
-
-
-
-
+    method: "GET",
+  });
+};
 
 export const getReferenceListStatesQueryKey = () => {
-    return [
-    `/api/v1/reference/states`
-    ] as const;
-    }
+  return [`/api/v1/reference/states`] as const;
+};
 
+export const getReferenceListStatesQueryOptions = <
+  TData = Awaited<ReturnType<typeof referenceListStates>>,
+  TError = ErrorType<unknown>,
+>(options?: {
+  query?: Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData>>;
+  request?: SecondParameter<typeof customFetch>;
+}) => {
+  const { query: queryOptions, request: requestOptions } = options ?? {};
 
-export const getReferenceListStatesQueryOptions = <TData = Awaited<ReturnType<typeof referenceListStates>>, TError = ErrorType<unknown>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
-) => {
+  const queryKey = queryOptions?.queryKey ?? getReferenceListStatesQueryKey();
 
-const {query: queryOptions, request: requestOptions} = options ?? {};
+  const queryFn: QueryFunction<Awaited<ReturnType<typeof referenceListStates>>> = ({ signal }) =>
+    referenceListStates({ signal, ...requestOptions });
 
-  const queryKey =  queryOptions?.queryKey ?? getReferenceListStatesQueryKey();
+  return { queryKey, queryFn, ...queryOptions } as UseQueryOptions<
+    Awaited<ReturnType<typeof referenceListStates>>,
+    TError,
+    TData
+  > & { queryKey: DataTag<QueryKey, TData, TError> };
+};
 
-
-
-    const queryFn: QueryFunction<Awaited<ReturnType<typeof referenceListStates>>> = ({ signal }) => referenceListStates({ signal, ...requestOptions });
-
-
-
-
-
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
-}
-
-export type ReferenceListStatesQueryResult = NonNullable<Awaited<ReturnType<typeof referenceListStates>>>
-export type ReferenceListStatesQueryError = ErrorType<unknown>
-
+export type ReferenceListStatesQueryResult = NonNullable<
+  Awaited<ReturnType<typeof referenceListStates>>
+>;
+export type ReferenceListStatesQueryError = ErrorType<unknown>;
 
 /**
  * List every state's code and full name, by name.
@@ -598,16 +606,26 @@ export type ReferenceListStatesQueryError = ErrorType<unknown>
  *     The 50 states and the District of Columbia.
  * @summary List States
  */
-export function useReferenceListStates<TData = Awaited<ReturnType<typeof referenceListStates>>, TError = ErrorType<unknown>>(
-  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData>> & Pick<
+export function useReferenceListStates<
+  TData = Awaited<ReturnType<typeof referenceListStates>>,
+  TError = ErrorType<unknown>,
+>(
+  options: {
+    query: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData>
+    > &
+      Pick<
         DefinedInitialDataOptions<
           Awaited<ReturnType<typeof referenceListStates>>,
           TError,
           Awaited<ReturnType<typeof referenceListStates>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List every state's code and full name, by name.
  *
@@ -615,16 +633,26 @@ export function useReferenceListStates<TData = Awaited<ReturnType<typeof referen
  *     The 50 states and the District of Columbia.
  * @summary List States
  */
-export function useReferenceListStates<TData = Awaited<ReturnType<typeof referenceListStates>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData>> & Pick<
+export function useReferenceListStates<
+  TData = Awaited<ReturnType<typeof referenceListStates>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData>
+    > &
+      Pick<
         UndefinedInitialDataOptions<
           Awaited<ReturnType<typeof referenceListStates>>,
           TError,
           Awaited<ReturnType<typeof referenceListStates>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List every state's code and full name, by name.
  *
@@ -632,10 +660,18 @@ export function useReferenceListStates<TData = Awaited<ReturnType<typeof referen
  *     The 50 states and the District of Columbia.
  * @summary List States
  */
-export function useReferenceListStates<TData = Awaited<ReturnType<typeof referenceListStates>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useReferenceListStates<
+  TData = Awaited<ReturnType<typeof referenceListStates>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData>
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List every state's code and full name, by name.
  *
@@ -643,43 +679,41 @@ export function useReferenceListStates<TData = Awaited<ReturnType<typeof referen
  *     The 50 states and the District of Columbia.
  * @summary List States
  */
-export function useReferenceListStates<TData = Awaited<ReturnType<typeof referenceListStates>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+export function useReferenceListStates<
+  TData = Awaited<ReturnType<typeof referenceListStates>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListStates>>, TError, TData>
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+  const queryOptions = getReferenceListStatesQueryOptions(options);
 
-  const queryOptions = getReferenceListStatesQueryOptions(options)
-
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as UseQueryResult<TData, TError> & {
+    queryKey: DataTag<QueryKey, TData, TError>;
+  };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
-
-
-
-
-
-
 
 export type referenceListLayersResponse200 = {
-  data: LayerRead[]
-  status: 200
-}
+  data: LayerRead[];
+  status: 200;
+};
 
-export type referenceListLayersResponseSuccess = (referenceListLayersResponse200) & {
+export type referenceListLayersResponseSuccess = referenceListLayersResponse200 & {
   headers: Headers;
 };
-;
 
-export type referenceListLayersResponse = (referenceListLayersResponseSuccess)
+export type referenceListLayersResponse = referenceListLayersResponseSuccess;
 
 export const getReferenceListLayersUrl = () => {
-
-
-
-
-  return `/api/v1/reference/layers`
-}
+  return `/api/v1/reference/layers`;
+};
 
 /**
  * List every layer that has a source, by name.
@@ -691,49 +725,44 @@ export const getReferenceListLayersUrl = () => {
  *     Each layer, with its table name as the title and its schema as the group.
  * @summary List Layers
  */
-export const referenceListLayers = async ( options?: Parameters<typeof customFetch>[1]): Promise<referenceListLayersResponse> => {
-
-  return customFetch<referenceListLayersResponse>(getReferenceListLayersUrl(),
-  {
+export const referenceListLayers = async (
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceListLayersResponse> => {
+  return customFetch<referenceListLayersResponse>(getReferenceListLayersUrl(), {
     ...options,
-    method: 'GET'
-
-
-  }
-);}
-
-
-
-
+    method: "GET",
+  });
+};
 
 export const getReferenceListLayersQueryKey = () => {
-    return [
-    `/api/v1/reference/layers`
-    ] as const;
-    }
+  return [`/api/v1/reference/layers`] as const;
+};
 
+export const getReferenceListLayersQueryOptions = <
+  TData = Awaited<ReturnType<typeof referenceListLayers>>,
+  TError = ErrorType<unknown>,
+>(options?: {
+  query?: Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData>>;
+  request?: SecondParameter<typeof customFetch>;
+}) => {
+  const { query: queryOptions, request: requestOptions } = options ?? {};
 
-export const getReferenceListLayersQueryOptions = <TData = Awaited<ReturnType<typeof referenceListLayers>>, TError = ErrorType<unknown>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
-) => {
+  const queryKey = queryOptions?.queryKey ?? getReferenceListLayersQueryKey();
 
-const {query: queryOptions, request: requestOptions} = options ?? {};
+  const queryFn: QueryFunction<Awaited<ReturnType<typeof referenceListLayers>>> = ({ signal }) =>
+    referenceListLayers({ signal, ...requestOptions });
 
-  const queryKey =  queryOptions?.queryKey ?? getReferenceListLayersQueryKey();
+  return { queryKey, queryFn, ...queryOptions } as UseQueryOptions<
+    Awaited<ReturnType<typeof referenceListLayers>>,
+    TError,
+    TData
+  > & { queryKey: DataTag<QueryKey, TData, TError> };
+};
 
-
-
-    const queryFn: QueryFunction<Awaited<ReturnType<typeof referenceListLayers>>> = ({ signal }) => referenceListLayers({ signal, ...requestOptions });
-
-
-
-
-
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
-}
-
-export type ReferenceListLayersQueryResult = NonNullable<Awaited<ReturnType<typeof referenceListLayers>>>
-export type ReferenceListLayersQueryError = ErrorType<unknown>
-
+export type ReferenceListLayersQueryResult = NonNullable<
+  Awaited<ReturnType<typeof referenceListLayers>>
+>;
+export type ReferenceListLayersQueryError = ErrorType<unknown>;
 
 /**
  * List every layer that has a source, by name.
@@ -745,16 +774,26 @@ export type ReferenceListLayersQueryError = ErrorType<unknown>
  *     Each layer, with its table name as the title and its schema as the group.
  * @summary List Layers
  */
-export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referenceListLayers>>, TError = ErrorType<unknown>>(
-  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData>> & Pick<
+export function useReferenceListLayers<
+  TData = Awaited<ReturnType<typeof referenceListLayers>>,
+  TError = ErrorType<unknown>,
+>(
+  options: {
+    query: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData>
+    > &
+      Pick<
         DefinedInitialDataOptions<
           Awaited<ReturnType<typeof referenceListLayers>>,
           TError,
           Awaited<ReturnType<typeof referenceListLayers>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List every layer that has a source, by name.
  *
@@ -765,16 +804,26 @@ export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referen
  *     Each layer, with its table name as the title and its schema as the group.
  * @summary List Layers
  */
-export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referenceListLayers>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData>> & Pick<
+export function useReferenceListLayers<
+  TData = Awaited<ReturnType<typeof referenceListLayers>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData>
+    > &
+      Pick<
         UndefinedInitialDataOptions<
           Awaited<ReturnType<typeof referenceListLayers>>,
           TError,
           Awaited<ReturnType<typeof referenceListLayers>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List every layer that has a source, by name.
  *
@@ -785,10 +834,18 @@ export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referen
  *     Each layer, with its table name as the title and its schema as the group.
  * @summary List Layers
  */
-export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referenceListLayers>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useReferenceListLayers<
+  TData = Awaited<ReturnType<typeof referenceListLayers>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData>
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List every layer that has a source, by name.
  *
@@ -799,43 +856,41 @@ export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referen
  *     Each layer, with its table name as the title and its schema as the group.
  * @summary List Layers
  */
-export function useReferenceListLayers<TData = Awaited<ReturnType<typeof referenceListLayers>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+export function useReferenceListLayers<
+  TData = Awaited<ReturnType<typeof referenceListLayers>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListLayers>>, TError, TData>
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+  const queryOptions = getReferenceListLayersQueryOptions(options);
 
-  const queryOptions = getReferenceListLayersQueryOptions(options)
-
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as UseQueryResult<TData, TError> & {
+    queryKey: DataTag<QueryKey, TData, TError>;
+  };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
-
-
-
-
-
-
 
 export type referenceListLoadsResponse200 = {
-  data: LoadRead[]
-  status: 200
-}
+  data: LoadRead[];
+  status: 200;
+};
 
-export type referenceListLoadsResponseSuccess = (referenceListLoadsResponse200) & {
+export type referenceListLoadsResponseSuccess = referenceListLoadsResponse200 & {
   headers: Headers;
 };
-;
 
-export type referenceListLoadsResponse = (referenceListLoadsResponseSuccess)
+export type referenceListLoadsResponse = referenceListLoadsResponseSuccess;
 
 export const getReferenceListLoadsUrl = () => {
-
-
-
-
-  return `/api/v1/reference/loads`
-}
+  return `/api/v1/reference/loads`;
+};
 
 /**
  * List the last load of each layer and state.
@@ -849,49 +904,44 @@ export const getReferenceListLoadsUrl = () => {
  *     The newest ``public.load_runs`` row for each layer and state.
  * @summary List Loads
  */
-export const referenceListLoads = async ( options?: Parameters<typeof customFetch>[1]): Promise<referenceListLoadsResponse> => {
-
-  return customFetch<referenceListLoadsResponse>(getReferenceListLoadsUrl(),
-  {
+export const referenceListLoads = async (
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceListLoadsResponse> => {
+  return customFetch<referenceListLoadsResponse>(getReferenceListLoadsUrl(), {
     ...options,
-    method: 'GET'
-
-
-  }
-);}
-
-
-
-
+    method: "GET",
+  });
+};
 
 export const getReferenceListLoadsQueryKey = () => {
-    return [
-    `/api/v1/reference/loads`
-    ] as const;
-    }
+  return [`/api/v1/reference/loads`] as const;
+};
 
+export const getReferenceListLoadsQueryOptions = <
+  TData = Awaited<ReturnType<typeof referenceListLoads>>,
+  TError = ErrorType<unknown>,
+>(options?: {
+  query?: Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData>>;
+  request?: SecondParameter<typeof customFetch>;
+}) => {
+  const { query: queryOptions, request: requestOptions } = options ?? {};
 
-export const getReferenceListLoadsQueryOptions = <TData = Awaited<ReturnType<typeof referenceListLoads>>, TError = ErrorType<unknown>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
-) => {
+  const queryKey = queryOptions?.queryKey ?? getReferenceListLoadsQueryKey();
 
-const {query: queryOptions, request: requestOptions} = options ?? {};
+  const queryFn: QueryFunction<Awaited<ReturnType<typeof referenceListLoads>>> = ({ signal }) =>
+    referenceListLoads({ signal, ...requestOptions });
 
-  const queryKey =  queryOptions?.queryKey ?? getReferenceListLoadsQueryKey();
+  return { queryKey, queryFn, ...queryOptions } as UseQueryOptions<
+    Awaited<ReturnType<typeof referenceListLoads>>,
+    TError,
+    TData
+  > & { queryKey: DataTag<QueryKey, TData, TError> };
+};
 
-
-
-    const queryFn: QueryFunction<Awaited<ReturnType<typeof referenceListLoads>>> = ({ signal }) => referenceListLoads({ signal, ...requestOptions });
-
-
-
-
-
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
-}
-
-export type ReferenceListLoadsQueryResult = NonNullable<Awaited<ReturnType<typeof referenceListLoads>>>
-export type ReferenceListLoadsQueryError = ErrorType<unknown>
-
+export type ReferenceListLoadsQueryResult = NonNullable<
+  Awaited<ReturnType<typeof referenceListLoads>>
+>;
+export type ReferenceListLoadsQueryError = ErrorType<unknown>;
 
 /**
  * List the last load of each layer and state.
@@ -905,16 +955,24 @@ export type ReferenceListLoadsQueryError = ErrorType<unknown>
  *     The newest ``public.load_runs`` row for each layer and state.
  * @summary List Loads
  */
-export function useReferenceListLoads<TData = Awaited<ReturnType<typeof referenceListLoads>>, TError = ErrorType<unknown>>(
-  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData>> & Pick<
+export function useReferenceListLoads<
+  TData = Awaited<ReturnType<typeof referenceListLoads>>,
+  TError = ErrorType<unknown>,
+>(
+  options: {
+    query: Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData>> &
+      Pick<
         DefinedInitialDataOptions<
           Awaited<ReturnType<typeof referenceListLoads>>,
           TError,
           Awaited<ReturnType<typeof referenceListLoads>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List the last load of each layer and state.
  *
@@ -927,16 +985,26 @@ export function useReferenceListLoads<TData = Awaited<ReturnType<typeof referenc
  *     The newest ``public.load_runs`` row for each layer and state.
  * @summary List Loads
  */
-export function useReferenceListLoads<TData = Awaited<ReturnType<typeof referenceListLoads>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData>> & Pick<
+export function useReferenceListLoads<
+  TData = Awaited<ReturnType<typeof referenceListLoads>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData>
+    > &
+      Pick<
         UndefinedInitialDataOptions<
           Awaited<ReturnType<typeof referenceListLoads>>,
           TError,
           Awaited<ReturnType<typeof referenceListLoads>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List the last load of each layer and state.
  *
@@ -949,10 +1017,16 @@ export function useReferenceListLoads<TData = Awaited<ReturnType<typeof referenc
  *     The newest ``public.load_runs`` row for each layer and state.
  * @summary List Loads
  */
-export function useReferenceListLoads<TData = Awaited<ReturnType<typeof referenceListLoads>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useReferenceListLoads<
+  TData = Awaited<ReturnType<typeof referenceListLoads>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData>>;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List the last load of each layer and state.
  *
@@ -965,57 +1039,57 @@ export function useReferenceListLoads<TData = Awaited<ReturnType<typeof referenc
  *     The newest ``public.load_runs`` row for each layer and state.
  * @summary List Loads
  */
-export function useReferenceListLoads<TData = Awaited<ReturnType<typeof referenceListLoads>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+export function useReferenceListLoads<
+  TData = Awaited<ReturnType<typeof referenceListLoads>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListLoads>>, TError, TData>>;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+  const queryOptions = getReferenceListLoadsQueryOptions(options);
 
-  const queryOptions = getReferenceListLoadsQueryOptions(options)
-
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as UseQueryResult<TData, TError> & {
+    queryKey: DataTag<QueryKey, TData, TError>;
+  };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
-
-
-
-
-
-
 
 export type referenceStartLoadsResponse202 = {
-  data: LoadsStarted
-  status: 202
-}
+  data: LoadsStarted;
+  status: 202;
+};
 
 export type referenceStartLoadsResponse422 = {
-  data: HTTPValidationError
-  status: 422
-}
-
-export type referenceStartLoadsResponseSuccess = (referenceStartLoadsResponse202) & {
-  headers: Headers;
-};
-export type referenceStartLoadsResponseError = (referenceStartLoadsResponse422) & {
-  headers: Headers;
+  data: HTTPValidationError;
+  status: 422;
 };
 
-export type referenceStartLoadsResponse = (referenceStartLoadsResponseSuccess | referenceStartLoadsResponseError)
+export type referenceStartLoadsResponseSuccess = referenceStartLoadsResponse202 & {
+  headers: Headers;
+};
+export type referenceStartLoadsResponseError = referenceStartLoadsResponse422 & {
+  headers: Headers;
+};
+
+export type referenceStartLoadsResponse =
+  | referenceStartLoadsResponseSuccess
+  | referenceStartLoadsResponseError;
 
 export const getReferenceStartLoadsUrl = () => {
-
-
-
-
-  return `/api/v1/reference/loads`
-}
+  return `/api/v1/reference/loads`;
+};
 
 /**
  * Load a list of layer and state pairs. Returns right away; loads run in the background.
  *
  * Pairs that share a link, such as several states from one national file, are loaded
- * from a single download. Results are recorded in ``public.load_runs``, one row per
- * layer and state.
+ * from a single download. Each pair is recorded in ``public.load_runs`` as ``queued``
+ * before this answers, one row per layer and state, and the row then records how the
+ * load went.
  *
  * Args:
  *     body: The layer and state pairs to load. Repeated pairs are loaded once.
@@ -1026,65 +1100,75 @@ export const getReferenceStartLoadsUrl = () => {
  *     The layer and state pairs being loaded.
  *
  * Raises:
- *     HTTPException: 422 listing every pair that can't be loaded. Nothing is started
- *         when any pair has a problem.
+ *     HTTPException: 422 listing every pair that can't be loaded, including a pair that
+ *         already has a queued or running load. Nothing is started when any pair has a
+ *         problem.
  * @summary Start Loads
  */
-export const referenceStartLoads = async (loadRequest: LoadRequest[], options?: Parameters<typeof customFetch>[1]): Promise<referenceStartLoadsResponse> => {
-
-  return customFetch<referenceStartLoadsResponse>(getReferenceStartLoadsUrl(),
-  {
+export const referenceStartLoads = async (
+  loadRequest: LoadRequest[],
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceStartLoadsResponse> => {
+  return customFetch<referenceStartLoadsResponse>(getReferenceStartLoadsUrl(), {
     ...options,
-    method: 'POST',
-    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
-    body: JSON.stringify(loadRequest)
-  }
-);}
+    method: "POST",
+    headers: getHeaders({ "Content-Type": "application/json" }, options?.headers),
+    body: JSON.stringify(loadRequest),
+  });
+};
 
+export const getReferenceStartLoadsMutationKey = () => ["referenceStartLoads"] as const;
 
+export const getReferenceStartLoadsMutationOptions = <
+  TError = ErrorType<HTTPValidationError>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof referenceStartLoads>>,
+    TError,
+    ReferenceStartLoadsMutationVariables,
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationOptions<
+  Awaited<ReturnType<typeof referenceStartLoads>>,
+  TError,
+  ReferenceStartLoadsMutationVariables,
+  TContext
+> => {
+  const mutationKey = getReferenceStartLoadsMutationKey();
+  const { mutation: mutationOptions, request: requestOptions } = options
+    ? options.mutation && "mutationKey" in options.mutation && options.mutation.mutationKey
+      ? options
+      : { ...options, mutation: { ...options.mutation, mutationKey } }
+    : { mutation: { mutationKey }, request: undefined };
 
+  const mutationFn: MutationFunction<
+    Awaited<ReturnType<typeof referenceStartLoads>>,
+    ReferenceStartLoadsMutationVariables
+  > = (props) => {
+    const { data } = props ?? {};
 
+    return referenceStartLoads(data, requestOptions);
+  };
 
-export const getReferenceStartLoadsMutationKey = () => ['referenceStartLoads'] as const;
+  return { mutationFn, ...mutationOptions };
+};
 
-export const getReferenceStartLoadsMutationOptions = <TError = ErrorType<HTTPValidationError>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof referenceStartLoads>>, TError,ReferenceStartLoadsMutationVariables, TContext>, request?: SecondParameter<typeof customFetch>}
-): UseMutationOptions<Awaited<ReturnType<typeof referenceStartLoads>>, TError,ReferenceStartLoadsMutationVariables, TContext> => {
+export type ReferenceStartLoadsMutationResult = NonNullable<
+  Awaited<ReturnType<typeof referenceStartLoads>>
+>;
+export type ReferenceStartLoadsMutationBody = LoadRequest[];
+export type ReferenceStartLoadsMutationError = ErrorType<HTTPValidationError>;
+export type ReferenceStartLoadsMutationVariables = { data: LoadRequest[] };
 
-const mutationKey = getReferenceStartLoadsMutationKey();
-const {mutation: mutationOptions, request: requestOptions} = options ?
-      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
-      options
-      : {...options, mutation: {...options.mutation, mutationKey}}
-      : {mutation: { mutationKey, }, request: undefined};
-
-
-
-
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof referenceStartLoads>>, ReferenceStartLoadsMutationVariables> = (props) => {
-          const {data} = props ?? {};
-
-          return  referenceStartLoads(data,requestOptions)
-        }
-
-
-
-
-
-
-  return  { mutationFn, ...mutationOptions }}
-
-    export type ReferenceStartLoadsMutationResult = NonNullable<Awaited<ReturnType<typeof referenceStartLoads>>>
-    export type ReferenceStartLoadsMutationBody = LoadRequest[]
-    export type ReferenceStartLoadsMutationError = ErrorType<HTTPValidationError>
-    export type ReferenceStartLoadsMutationVariables = {data: LoadRequest[]}
-
-    /**
+/**
  * Load a list of layer and state pairs. Returns right away; loads run in the background.
  *
  * Pairs that share a link, such as several states from one national file, are loaded
- * from a single download. Results are recorded in ``public.load_runs``, one row per
- * layer and state.
+ * from a single download. Each pair is recorded in ``public.load_runs`` as ``queued``
+ * before this answers, one row per layer and state, and the row then records how the
+ * load went.
  *
  * Args:
  *     body: The layer and state pairs to load. Repeated pairs are loaded once.
@@ -1095,40 +1179,183 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
  *     The layer and state pairs being loaded.
  *
  * Raises:
- *     HTTPException: 422 listing every pair that can't be loaded. Nothing is started
- *         when any pair has a problem.
+ *     HTTPException: 422 listing every pair that can't be loaded, including a pair that
+ *         already has a queued or running load. Nothing is started when any pair has a
+ *         problem.
  * @summary Start Loads
  */
-export const useReferenceStartLoads = <TError = ErrorType<HTTPValidationError>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof referenceStartLoads>>, TError,ReferenceStartLoadsMutationVariables, TContext>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient): UseMutationResult<
-        Awaited<ReturnType<typeof referenceStartLoads>>,
-        TError,
-        ReferenceStartLoadsMutationVariables,
-        TContext
-      > => {
-      return useMutation(getReferenceStartLoadsMutationOptions(options), queryClient);
-    }
+export const useReferenceStartLoads = <TError = ErrorType<HTTPValidationError>, TContext = unknown>(
+  options?: {
+    mutation?: UseMutationOptions<
+      Awaited<ReturnType<typeof referenceStartLoads>>,
+      TError,
+      ReferenceStartLoadsMutationVariables,
+      TContext
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseMutationResult<
+  Awaited<ReturnType<typeof referenceStartLoads>>,
+  TError,
+  ReferenceStartLoadsMutationVariables,
+  TContext
+> => {
+  return useMutation(getReferenceStartLoadsMutationOptions(options), queryClient);
+};
+
+export type referenceCancelRunningLoadResponse202 = {
+  data: unknown;
+  status: 202;
+};
+
+export type referenceCancelRunningLoadResponse422 = {
+  data: HTTPValidationError;
+  status: 422;
+};
+
+export type referenceCancelRunningLoadResponseSuccess = referenceCancelRunningLoadResponse202 & {
+  headers: Headers;
+};
+export type referenceCancelRunningLoadResponseError = referenceCancelRunningLoadResponse422 & {
+  headers: Headers;
+};
+
+export type referenceCancelRunningLoadResponse =
+  | referenceCancelRunningLoadResponseSuccess
+  | referenceCancelRunningLoadResponseError;
+
+export const getReferenceCancelRunningLoadUrl = (runId: number) => {
+  return `/api/v1/reference/loads/${runId}/cancel`;
+};
+
+/**
+ * Cancel a queued or running load, the **Cancel** button. Returns right away.
+ *
+ * A queued load is recorded as ``canceled`` at once and never starts. A running load
+ * stops at its next download piece or progress report, or at once while a GDAL tool
+ * runs, and is recorded as ``canceled``. Either way its layer's rows are unchanged. A
+ * load that has started swapping finishes instead.
+ *
+ * Args:
+ *     run_id: The load's ``public.load_runs`` row.
+ *     engine: Engine for the reference database.
+ *
+ * Raises:
+ *     HTTPException: 404 when there's no such load, 409 when it isn't queued or running,
+ *         or has started swapping.
+ * @summary Cancel Running Load
+ */
+export const referenceCancelRunningLoad = async (
+  runId: number,
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceCancelRunningLoadResponse> => {
+  return customFetch<referenceCancelRunningLoadResponse>(getReferenceCancelRunningLoadUrl(runId), {
+    ...options,
+    method: "POST",
+  });
+};
+
+export const getReferenceCancelRunningLoadMutationKey = () =>
+  ["referenceCancelRunningLoad"] as const;
+
+export const getReferenceCancelRunningLoadMutationOptions = <
+  TError = ErrorType<HTTPValidationError>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof referenceCancelRunningLoad>>,
+    TError,
+    ReferenceCancelRunningLoadMutationVariables,
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationOptions<
+  Awaited<ReturnType<typeof referenceCancelRunningLoad>>,
+  TError,
+  ReferenceCancelRunningLoadMutationVariables,
+  TContext
+> => {
+  const mutationKey = getReferenceCancelRunningLoadMutationKey();
+  const { mutation: mutationOptions, request: requestOptions } = options
+    ? options.mutation && "mutationKey" in options.mutation && options.mutation.mutationKey
+      ? options
+      : { ...options, mutation: { ...options.mutation, mutationKey } }
+    : { mutation: { mutationKey }, request: undefined };
+
+  const mutationFn: MutationFunction<
+    Awaited<ReturnType<typeof referenceCancelRunningLoad>>,
+    ReferenceCancelRunningLoadMutationVariables
+  > = (props) => {
+    const { runId } = props ?? {};
+
+    return referenceCancelRunningLoad(runId, requestOptions);
+  };
+
+  return { mutationFn, ...mutationOptions };
+};
+
+export type ReferenceCancelRunningLoadMutationResult = NonNullable<
+  Awaited<ReturnType<typeof referenceCancelRunningLoad>>
+>;
+
+export type ReferenceCancelRunningLoadMutationError = ErrorType<HTTPValidationError>;
+export type ReferenceCancelRunningLoadMutationVariables = { runId: number };
+
+/**
+ * Cancel a queued or running load, the **Cancel** button. Returns right away.
+ *
+ * A queued load is recorded as ``canceled`` at once and never starts. A running load
+ * stops at its next download piece or progress report, or at once while a GDAL tool
+ * runs, and is recorded as ``canceled``. Either way its layer's rows are unchanged. A
+ * load that has started swapping finishes instead.
+ *
+ * Args:
+ *     run_id: The load's ``public.load_runs`` row.
+ *     engine: Engine for the reference database.
+ *
+ * Raises:
+ *     HTTPException: 404 when there's no such load, 409 when it isn't queued or running,
+ *         or has started swapping.
+ * @summary Cancel Running Load
+ */
+export const useReferenceCancelRunningLoad = <
+  TError = ErrorType<HTTPValidationError>,
+  TContext = unknown,
+>(
+  options?: {
+    mutation?: UseMutationOptions<
+      Awaited<ReturnType<typeof referenceCancelRunningLoad>>,
+      TError,
+      ReferenceCancelRunningLoadMutationVariables,
+      TContext
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseMutationResult<
+  Awaited<ReturnType<typeof referenceCancelRunningLoad>>,
+  TError,
+  ReferenceCancelRunningLoadMutationVariables,
+  TContext
+> => {
+  return useMutation(getReferenceCancelRunningLoadMutationOptions(options), queryClient);
+};
 
 export type referenceListSourcesResponse200 = {
-  data: SourceRead[]
-  status: 200
-}
+  data: SourceRead[];
+  status: 200;
+};
 
-export type referenceListSourcesResponseSuccess = (referenceListSourcesResponse200) & {
+export type referenceListSourcesResponseSuccess = referenceListSourcesResponse200 & {
   headers: Headers;
 };
-;
 
-export type referenceListSourcesResponse = (referenceListSourcesResponseSuccess)
+export type referenceListSourcesResponse = referenceListSourcesResponseSuccess;
 
 export const getReferenceListSourcesUrl = () => {
-
-
-
-
-  return `/api/v1/reference/sources`
-}
+  return `/api/v1/reference/sources`;
+};
 
 /**
  * List every source, by layer, federal first, then by state.
@@ -1140,49 +1367,44 @@ export const getReferenceListSourcesUrl = () => {
  *     All ``public.sources`` rows.
  * @summary List Sources
  */
-export const referenceListSources = async ( options?: Parameters<typeof customFetch>[1]): Promise<referenceListSourcesResponse> => {
-
-  return customFetch<referenceListSourcesResponse>(getReferenceListSourcesUrl(),
-  {
+export const referenceListSources = async (
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceListSourcesResponse> => {
+  return customFetch<referenceListSourcesResponse>(getReferenceListSourcesUrl(), {
     ...options,
-    method: 'GET'
-
-
-  }
-);}
-
-
-
-
+    method: "GET",
+  });
+};
 
 export const getReferenceListSourcesQueryKey = () => {
-    return [
-    `/api/v1/reference/sources`
-    ] as const;
-    }
+  return [`/api/v1/reference/sources`] as const;
+};
 
+export const getReferenceListSourcesQueryOptions = <
+  TData = Awaited<ReturnType<typeof referenceListSources>>,
+  TError = ErrorType<unknown>,
+>(options?: {
+  query?: Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData>>;
+  request?: SecondParameter<typeof customFetch>;
+}) => {
+  const { query: queryOptions, request: requestOptions } = options ?? {};
 
-export const getReferenceListSourcesQueryOptions = <TData = Awaited<ReturnType<typeof referenceListSources>>, TError = ErrorType<unknown>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
-) => {
+  const queryKey = queryOptions?.queryKey ?? getReferenceListSourcesQueryKey();
 
-const {query: queryOptions, request: requestOptions} = options ?? {};
+  const queryFn: QueryFunction<Awaited<ReturnType<typeof referenceListSources>>> = ({ signal }) =>
+    referenceListSources({ signal, ...requestOptions });
 
-  const queryKey =  queryOptions?.queryKey ?? getReferenceListSourcesQueryKey();
+  return { queryKey, queryFn, ...queryOptions } as UseQueryOptions<
+    Awaited<ReturnType<typeof referenceListSources>>,
+    TError,
+    TData
+  > & { queryKey: DataTag<QueryKey, TData, TError> };
+};
 
-
-
-    const queryFn: QueryFunction<Awaited<ReturnType<typeof referenceListSources>>> = ({ signal }) => referenceListSources({ signal, ...requestOptions });
-
-
-
-
-
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
-}
-
-export type ReferenceListSourcesQueryResult = NonNullable<Awaited<ReturnType<typeof referenceListSources>>>
-export type ReferenceListSourcesQueryError = ErrorType<unknown>
-
+export type ReferenceListSourcesQueryResult = NonNullable<
+  Awaited<ReturnType<typeof referenceListSources>>
+>;
+export type ReferenceListSourcesQueryError = ErrorType<unknown>;
 
 /**
  * List every source, by layer, federal first, then by state.
@@ -1194,16 +1416,26 @@ export type ReferenceListSourcesQueryError = ErrorType<unknown>
  *     All ``public.sources`` rows.
  * @summary List Sources
  */
-export function useReferenceListSources<TData = Awaited<ReturnType<typeof referenceListSources>>, TError = ErrorType<unknown>>(
-  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData>> & Pick<
+export function useReferenceListSources<
+  TData = Awaited<ReturnType<typeof referenceListSources>>,
+  TError = ErrorType<unknown>,
+>(
+  options: {
+    query: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData>
+    > &
+      Pick<
         DefinedInitialDataOptions<
           Awaited<ReturnType<typeof referenceListSources>>,
           TError,
           Awaited<ReturnType<typeof referenceListSources>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List every source, by layer, federal first, then by state.
  *
@@ -1214,16 +1446,26 @@ export function useReferenceListSources<TData = Awaited<ReturnType<typeof refere
  *     All ``public.sources`` rows.
  * @summary List Sources
  */
-export function useReferenceListSources<TData = Awaited<ReturnType<typeof referenceListSources>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData>> & Pick<
+export function useReferenceListSources<
+  TData = Awaited<ReturnType<typeof referenceListSources>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData>
+    > &
+      Pick<
         UndefinedInitialDataOptions<
           Awaited<ReturnType<typeof referenceListSources>>,
           TError,
           Awaited<ReturnType<typeof referenceListSources>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List every source, by layer, federal first, then by state.
  *
@@ -1234,10 +1476,18 @@ export function useReferenceListSources<TData = Awaited<ReturnType<typeof refere
  *     All ``public.sources`` rows.
  * @summary List Sources
  */
-export function useReferenceListSources<TData = Awaited<ReturnType<typeof referenceListSources>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useReferenceListSources<
+  TData = Awaited<ReturnType<typeof referenceListSources>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData>
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * List every source, by layer, federal first, then by state.
  *
@@ -1248,50 +1498,51 @@ export function useReferenceListSources<TData = Awaited<ReturnType<typeof refere
  *     All ``public.sources`` rows.
  * @summary List Sources
  */
-export function useReferenceListSources<TData = Awaited<ReturnType<typeof referenceListSources>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+export function useReferenceListSources<
+  TData = Awaited<ReturnType<typeof referenceListSources>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListSources>>, TError, TData>
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+  const queryOptions = getReferenceListSourcesQueryOptions(options);
 
-  const queryOptions = getReferenceListSourcesQueryOptions(options)
-
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as UseQueryResult<TData, TError> & {
+    queryKey: DataTag<QueryKey, TData, TError>;
+  };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
-
-
-
-
-
-
 
 export type referenceCreateSourceResponse201 = {
-  data: SourceRead
-  status: 201
-}
+  data: SourceRead;
+  status: 201;
+};
 
 export type referenceCreateSourceResponse422 = {
-  data: HTTPValidationError
-  status: 422
-}
-
-export type referenceCreateSourceResponseSuccess = (referenceCreateSourceResponse201) & {
-  headers: Headers;
-};
-export type referenceCreateSourceResponseError = (referenceCreateSourceResponse422) & {
-  headers: Headers;
+  data: HTTPValidationError;
+  status: 422;
 };
 
-export type referenceCreateSourceResponse = (referenceCreateSourceResponseSuccess | referenceCreateSourceResponseError)
+export type referenceCreateSourceResponseSuccess = referenceCreateSourceResponse201 & {
+  headers: Headers;
+};
+export type referenceCreateSourceResponseError = referenceCreateSourceResponse422 & {
+  headers: Headers;
+};
+
+export type referenceCreateSourceResponse =
+  | referenceCreateSourceResponseSuccess
+  | referenceCreateSourceResponseError;
 
 export const getReferenceCreateSourceUrl = () => {
-
-
-
-
-  return `/api/v1/reference/sources`
-}
+  return `/api/v1/reference/sources`;
+};
 
 /**
  * Add a source. A layer can have several sources for one state, such as one per county.
@@ -1307,56 +1558,64 @@ export const getReferenceCreateSourceUrl = () => {
  *     HTTPException: 422 for an unknown layer or state code.
  * @summary Create Source
  */
-export const referenceCreateSource = async (sourceCreate: SourceCreate, options?: Parameters<typeof customFetch>[1]): Promise<referenceCreateSourceResponse> => {
-
-  return customFetch<referenceCreateSourceResponse>(getReferenceCreateSourceUrl(),
-  {
+export const referenceCreateSource = async (
+  sourceCreate: SourceCreate,
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceCreateSourceResponse> => {
+  return customFetch<referenceCreateSourceResponse>(getReferenceCreateSourceUrl(), {
     ...options,
-    method: 'POST',
-    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
-    body: JSON.stringify(sourceCreate)
-  }
-);}
+    method: "POST",
+    headers: getHeaders({ "Content-Type": "application/json" }, options?.headers),
+    body: JSON.stringify(sourceCreate),
+  });
+};
 
+export const getReferenceCreateSourceMutationKey = () => ["referenceCreateSource"] as const;
 
+export const getReferenceCreateSourceMutationOptions = <
+  TError = ErrorType<HTTPValidationError>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof referenceCreateSource>>,
+    TError,
+    ReferenceCreateSourceMutationVariables,
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationOptions<
+  Awaited<ReturnType<typeof referenceCreateSource>>,
+  TError,
+  ReferenceCreateSourceMutationVariables,
+  TContext
+> => {
+  const mutationKey = getReferenceCreateSourceMutationKey();
+  const { mutation: mutationOptions, request: requestOptions } = options
+    ? options.mutation && "mutationKey" in options.mutation && options.mutation.mutationKey
+      ? options
+      : { ...options, mutation: { ...options.mutation, mutationKey } }
+    : { mutation: { mutationKey }, request: undefined };
 
+  const mutationFn: MutationFunction<
+    Awaited<ReturnType<typeof referenceCreateSource>>,
+    ReferenceCreateSourceMutationVariables
+  > = (props) => {
+    const { data } = props ?? {};
 
+    return referenceCreateSource(data, requestOptions);
+  };
 
-export const getReferenceCreateSourceMutationKey = () => ['referenceCreateSource'] as const;
+  return { mutationFn, ...mutationOptions };
+};
 
-export const getReferenceCreateSourceMutationOptions = <TError = ErrorType<HTTPValidationError>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof referenceCreateSource>>, TError,ReferenceCreateSourceMutationVariables, TContext>, request?: SecondParameter<typeof customFetch>}
-): UseMutationOptions<Awaited<ReturnType<typeof referenceCreateSource>>, TError,ReferenceCreateSourceMutationVariables, TContext> => {
+export type ReferenceCreateSourceMutationResult = NonNullable<
+  Awaited<ReturnType<typeof referenceCreateSource>>
+>;
+export type ReferenceCreateSourceMutationBody = SourceCreate;
+export type ReferenceCreateSourceMutationError = ErrorType<HTTPValidationError>;
+export type ReferenceCreateSourceMutationVariables = { data: SourceCreate };
 
-const mutationKey = getReferenceCreateSourceMutationKey();
-const {mutation: mutationOptions, request: requestOptions} = options ?
-      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
-      options
-      : {...options, mutation: {...options.mutation, mutationKey}}
-      : {mutation: { mutationKey, }, request: undefined};
-
-
-
-
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof referenceCreateSource>>, ReferenceCreateSourceMutationVariables> = (props) => {
-          const {data} = props ?? {};
-
-          return  referenceCreateSource(data,requestOptions)
-        }
-
-
-
-
-
-
-  return  { mutationFn, ...mutationOptions }}
-
-    export type ReferenceCreateSourceMutationResult = NonNullable<Awaited<ReturnType<typeof referenceCreateSource>>>
-    export type ReferenceCreateSourceMutationBody = SourceCreate
-    export type ReferenceCreateSourceMutationError = ErrorType<HTTPValidationError>
-    export type ReferenceCreateSourceMutationVariables = {data: SourceCreate}
-
-    /**
+/**
  * Add a source. A layer can have several sources for one state, such as one per county.
  *
  * Args:
@@ -1370,43 +1629,53 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
  *     HTTPException: 422 for an unknown layer or state code.
  * @summary Create Source
  */
-export const useReferenceCreateSource = <TError = ErrorType<HTTPValidationError>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof referenceCreateSource>>, TError,ReferenceCreateSourceMutationVariables, TContext>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient): UseMutationResult<
-        Awaited<ReturnType<typeof referenceCreateSource>>,
-        TError,
-        ReferenceCreateSourceMutationVariables,
-        TContext
-      > => {
-      return useMutation(getReferenceCreateSourceMutationOptions(options), queryClient);
-    }
+export const useReferenceCreateSource = <
+  TError = ErrorType<HTTPValidationError>,
+  TContext = unknown,
+>(
+  options?: {
+    mutation?: UseMutationOptions<
+      Awaited<ReturnType<typeof referenceCreateSource>>,
+      TError,
+      ReferenceCreateSourceMutationVariables,
+      TContext
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseMutationResult<
+  Awaited<ReturnType<typeof referenceCreateSource>>,
+  TError,
+  ReferenceCreateSourceMutationVariables,
+  TContext
+> => {
+  return useMutation(getReferenceCreateSourceMutationOptions(options), queryClient);
+};
 
 export type referenceUpdateSourceResponse200 = {
-  data: SourceRead
-  status: 200
-}
+  data: SourceRead;
+  status: 200;
+};
 
 export type referenceUpdateSourceResponse422 = {
-  data: HTTPValidationError
-  status: 422
-}
-
-export type referenceUpdateSourceResponseSuccess = (referenceUpdateSourceResponse200) & {
-  headers: Headers;
-};
-export type referenceUpdateSourceResponseError = (referenceUpdateSourceResponse422) & {
-  headers: Headers;
+  data: HTTPValidationError;
+  status: 422;
 };
 
-export type referenceUpdateSourceResponse = (referenceUpdateSourceResponseSuccess | referenceUpdateSourceResponseError)
+export type referenceUpdateSourceResponseSuccess = referenceUpdateSourceResponse200 & {
+  headers: Headers;
+};
+export type referenceUpdateSourceResponseError = referenceUpdateSourceResponse422 & {
+  headers: Headers;
+};
 
-export const getReferenceUpdateSourceUrl = (sourceId: number,) => {
+export type referenceUpdateSourceResponse =
+  | referenceUpdateSourceResponseSuccess
+  | referenceUpdateSourceResponseError;
 
-
-
-
-  return `/api/v1/reference/sources/${sourceId}`
-}
+export const getReferenceUpdateSourceUrl = (sourceId: number) => {
+  return `/api/v1/reference/sources/${sourceId}`;
+};
 
 /**
  * Change a source. Only the fields sent are changed.
@@ -1423,57 +1692,65 @@ export const getReferenceUpdateSourceUrl = (sourceId: number,) => {
  *     HTTPException: 404 when there is no source with that id.
  * @summary Update Source
  */
-export const referenceUpdateSource = async (sourceId: number,
-    sourceUpdate: SourceUpdate, options?: Parameters<typeof customFetch>[1]): Promise<referenceUpdateSourceResponse> => {
-
-  return customFetch<referenceUpdateSourceResponse>(getReferenceUpdateSourceUrl(sourceId),
-  {
+export const referenceUpdateSource = async (
+  sourceId: number,
+  sourceUpdate: SourceUpdate,
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceUpdateSourceResponse> => {
+  return customFetch<referenceUpdateSourceResponse>(getReferenceUpdateSourceUrl(sourceId), {
     ...options,
-    method: 'PATCH',
-    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
-    body: JSON.stringify(sourceUpdate)
-  }
-);}
+    method: "PATCH",
+    headers: getHeaders({ "Content-Type": "application/json" }, options?.headers),
+    body: JSON.stringify(sourceUpdate),
+  });
+};
 
+export const getReferenceUpdateSourceMutationKey = () => ["referenceUpdateSource"] as const;
 
+export const getReferenceUpdateSourceMutationOptions = <
+  TError = ErrorType<HTTPValidationError>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof referenceUpdateSource>>,
+    TError,
+    ReferenceUpdateSourceMutationVariables,
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationOptions<
+  Awaited<ReturnType<typeof referenceUpdateSource>>,
+  TError,
+  ReferenceUpdateSourceMutationVariables,
+  TContext
+> => {
+  const mutationKey = getReferenceUpdateSourceMutationKey();
+  const { mutation: mutationOptions, request: requestOptions } = options
+    ? options.mutation && "mutationKey" in options.mutation && options.mutation.mutationKey
+      ? options
+      : { ...options, mutation: { ...options.mutation, mutationKey } }
+    : { mutation: { mutationKey }, request: undefined };
 
+  const mutationFn: MutationFunction<
+    Awaited<ReturnType<typeof referenceUpdateSource>>,
+    ReferenceUpdateSourceMutationVariables
+  > = (props) => {
+    const { sourceId, data } = props ?? {};
 
+    return referenceUpdateSource(sourceId, data, requestOptions);
+  };
 
-export const getReferenceUpdateSourceMutationKey = () => ['referenceUpdateSource'] as const;
+  return { mutationFn, ...mutationOptions };
+};
 
-export const getReferenceUpdateSourceMutationOptions = <TError = ErrorType<HTTPValidationError>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof referenceUpdateSource>>, TError,ReferenceUpdateSourceMutationVariables, TContext>, request?: SecondParameter<typeof customFetch>}
-): UseMutationOptions<Awaited<ReturnType<typeof referenceUpdateSource>>, TError,ReferenceUpdateSourceMutationVariables, TContext> => {
+export type ReferenceUpdateSourceMutationResult = NonNullable<
+  Awaited<ReturnType<typeof referenceUpdateSource>>
+>;
+export type ReferenceUpdateSourceMutationBody = SourceUpdate;
+export type ReferenceUpdateSourceMutationError = ErrorType<HTTPValidationError>;
+export type ReferenceUpdateSourceMutationVariables = { sourceId: number; data: SourceUpdate };
 
-const mutationKey = getReferenceUpdateSourceMutationKey();
-const {mutation: mutationOptions, request: requestOptions} = options ?
-      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
-      options
-      : {...options, mutation: {...options.mutation, mutationKey}}
-      : {mutation: { mutationKey, }, request: undefined};
-
-
-
-
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof referenceUpdateSource>>, ReferenceUpdateSourceMutationVariables> = (props) => {
-          const {sourceId,data} = props ?? {};
-
-          return  referenceUpdateSource(sourceId,data,requestOptions)
-        }
-
-
-
-
-
-
-  return  { mutationFn, ...mutationOptions }}
-
-    export type ReferenceUpdateSourceMutationResult = NonNullable<Awaited<ReturnType<typeof referenceUpdateSource>>>
-    export type ReferenceUpdateSourceMutationBody = SourceUpdate
-    export type ReferenceUpdateSourceMutationError = ErrorType<HTTPValidationError>
-    export type ReferenceUpdateSourceMutationVariables = {sourceId: number;data: SourceUpdate}
-
-    /**
+/**
  * Change a source. Only the fields sent are changed.
  *
  * Args:
@@ -1488,51 +1765,61 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
  *     HTTPException: 404 when there is no source with that id.
  * @summary Update Source
  */
-export const useReferenceUpdateSource = <TError = ErrorType<HTTPValidationError>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof referenceUpdateSource>>, TError,ReferenceUpdateSourceMutationVariables, TContext>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient): UseMutationResult<
-        Awaited<ReturnType<typeof referenceUpdateSource>>,
-        TError,
-        ReferenceUpdateSourceMutationVariables,
-        TContext
-      > => {
-      return useMutation(getReferenceUpdateSourceMutationOptions(options), queryClient);
-    }
+export const useReferenceUpdateSource = <
+  TError = ErrorType<HTTPValidationError>,
+  TContext = unknown,
+>(
+  options?: {
+    mutation?: UseMutationOptions<
+      Awaited<ReturnType<typeof referenceUpdateSource>>,
+      TError,
+      ReferenceUpdateSourceMutationVariables,
+      TContext
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseMutationResult<
+  Awaited<ReturnType<typeof referenceUpdateSource>>,
+  TError,
+  ReferenceUpdateSourceMutationVariables,
+  TContext
+> => {
+  return useMutation(getReferenceUpdateSourceMutationOptions(options), queryClient);
+};
 
 export type referenceCheckSourceResponse200 = {
-  data: CheckEvent
-  status: 200
-}
+  data: CheckEvent;
+  status: 200;
+};
 
 export type referenceCheckSourceResponse422 = {
-  data: HTTPValidationError
-  status: 422
-}
-
-export type referenceCheckSourceResponseSuccess = (referenceCheckSourceResponse200) & {
-  headers: Headers;
-};
-export type referenceCheckSourceResponseError = (referenceCheckSourceResponse422) & {
-  headers: Headers;
+  data: HTTPValidationError;
+  status: 422;
 };
 
-export type referenceCheckSourceResponse = (referenceCheckSourceResponseSuccess | referenceCheckSourceResponseError)
+export type referenceCheckSourceResponseSuccess = referenceCheckSourceResponse200 & {
+  headers: Headers;
+};
+export type referenceCheckSourceResponseError = referenceCheckSourceResponse422 & {
+  headers: Headers;
+};
+
+export type referenceCheckSourceResponse =
+  | referenceCheckSourceResponseSuccess
+  | referenceCheckSourceResponseError;
 
 export const getReferenceCheckSourceUrl = () => {
-
-
-
-
-  return `/api/v1/reference/sources/check`
-}
+  return `/api/v1/reference/sources/check`;
+};
 
 /**
  * Open a link and list its layers and fields, without saving anything.
  *
  * A file link is downloaded into the kept downloads folder, where the load finds it, so
- * the file is downloaded only once. The answer streams back one JSON line at a time: the
- * download's progress, then the unzip's, then reading, then the result or why it
- * failed.
+ * the file is downloaded only once. The answer streams back one JSON line at a time: how
+ * far the download is, then how far the zip is unzipped, then reading, then the result
+ * or why it failed.
  *
  * Args:
  *     body: The link to check.
@@ -1544,62 +1831,70 @@ export const getReferenceCheckSourceUrl = () => {
  *     HTTPException: 422 for an unknown layer or state code, before anything streams.
  * @summary Check Source
  */
-export const referenceCheckSource = async (checkRequest: CheckRequest, options?: Parameters<typeof customFetch>[1]): Promise<referenceCheckSourceResponse> => {
-
-  return customFetch<referenceCheckSourceResponse>(getReferenceCheckSourceUrl(),
-  {
+export const referenceCheckSource = async (
+  checkRequest: CheckRequest,
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceCheckSourceResponse> => {
+  return customFetch<referenceCheckSourceResponse>(getReferenceCheckSourceUrl(), {
     ...options,
-    method: 'POST',
-    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
-    body: JSON.stringify(checkRequest)
-  }
-);}
+    method: "POST",
+    headers: getHeaders({ "Content-Type": "application/json" }, options?.headers),
+    body: JSON.stringify(checkRequest),
+  });
+};
 
+export const getReferenceCheckSourceMutationKey = () => ["referenceCheckSource"] as const;
 
+export const getReferenceCheckSourceMutationOptions = <
+  TError = ErrorType<HTTPValidationError>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof referenceCheckSource>>,
+    TError,
+    ReferenceCheckSourceMutationVariables,
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationOptions<
+  Awaited<ReturnType<typeof referenceCheckSource>>,
+  TError,
+  ReferenceCheckSourceMutationVariables,
+  TContext
+> => {
+  const mutationKey = getReferenceCheckSourceMutationKey();
+  const { mutation: mutationOptions, request: requestOptions } = options
+    ? options.mutation && "mutationKey" in options.mutation && options.mutation.mutationKey
+      ? options
+      : { ...options, mutation: { ...options.mutation, mutationKey } }
+    : { mutation: { mutationKey }, request: undefined };
 
+  const mutationFn: MutationFunction<
+    Awaited<ReturnType<typeof referenceCheckSource>>,
+    ReferenceCheckSourceMutationVariables
+  > = (props) => {
+    const { data } = props ?? {};
 
+    return referenceCheckSource(data, requestOptions);
+  };
 
-export const getReferenceCheckSourceMutationKey = () => ['referenceCheckSource'] as const;
+  return { mutationFn, ...mutationOptions };
+};
 
-export const getReferenceCheckSourceMutationOptions = <TError = ErrorType<HTTPValidationError>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof referenceCheckSource>>, TError,ReferenceCheckSourceMutationVariables, TContext>, request?: SecondParameter<typeof customFetch>}
-): UseMutationOptions<Awaited<ReturnType<typeof referenceCheckSource>>, TError,ReferenceCheckSourceMutationVariables, TContext> => {
+export type ReferenceCheckSourceMutationResult = NonNullable<
+  Awaited<ReturnType<typeof referenceCheckSource>>
+>;
+export type ReferenceCheckSourceMutationBody = CheckRequest;
+export type ReferenceCheckSourceMutationError = ErrorType<HTTPValidationError>;
+export type ReferenceCheckSourceMutationVariables = { data: CheckRequest };
 
-const mutationKey = getReferenceCheckSourceMutationKey();
-const {mutation: mutationOptions, request: requestOptions} = options ?
-      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
-      options
-      : {...options, mutation: {...options.mutation, mutationKey}}
-      : {mutation: { mutationKey, }, request: undefined};
-
-
-
-
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof referenceCheckSource>>, ReferenceCheckSourceMutationVariables> = (props) => {
-          const {data} = props ?? {};
-
-          return  referenceCheckSource(data,requestOptions)
-        }
-
-
-
-
-
-
-  return  { mutationFn, ...mutationOptions }}
-
-    export type ReferenceCheckSourceMutationResult = NonNullable<Awaited<ReturnType<typeof referenceCheckSource>>>
-    export type ReferenceCheckSourceMutationBody = CheckRequest
-    export type ReferenceCheckSourceMutationError = ErrorType<HTTPValidationError>
-    export type ReferenceCheckSourceMutationVariables = {data: CheckRequest}
-
-    /**
+/**
  * Open a link and list its layers and fields, without saving anything.
  *
  * A file link is downloaded into the kept downloads folder, where the load finds it, so
- * the file is downloaded only once. The answer streams back one JSON line at a time: the
- * download's progress, then the unzip's, then reading, then the result or why it
- * failed.
+ * the file is downloaded only once. The answer streams back one JSON line at a time: how
+ * far the download is, then how far the zip is unzipped, then reading, then the result
+ * or why it failed.
  *
  * Args:
  *     body: The link to check.
@@ -1611,36 +1906,43 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
  *     HTTPException: 422 for an unknown layer or state code, before anything streams.
  * @summary Check Source
  */
-export const useReferenceCheckSource = <TError = ErrorType<HTTPValidationError>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof referenceCheckSource>>, TError,ReferenceCheckSourceMutationVariables, TContext>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient): UseMutationResult<
-        Awaited<ReturnType<typeof referenceCheckSource>>,
-        TError,
-        ReferenceCheckSourceMutationVariables,
-        TContext
-      > => {
-      return useMutation(getReferenceCheckSourceMutationOptions(options), queryClient);
-    }
+export const useReferenceCheckSource = <
+  TError = ErrorType<HTTPValidationError>,
+  TContext = unknown,
+>(
+  options?: {
+    mutation?: UseMutationOptions<
+      Awaited<ReturnType<typeof referenceCheckSource>>,
+      TError,
+      ReferenceCheckSourceMutationVariables,
+      TContext
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseMutationResult<
+  Awaited<ReturnType<typeof referenceCheckSource>>,
+  TError,
+  ReferenceCheckSourceMutationVariables,
+  TContext
+> => {
+  return useMutation(getReferenceCheckSourceMutationOptions(options), queryClient);
+};
 
 export type referenceListSourceChecksResponse200 = {
-  data: SourceChecksRead
-  status: 200
-}
+  data: SourceChecksRead;
+  status: 200;
+};
 
-export type referenceListSourceChecksResponseSuccess = (referenceListSourceChecksResponse200) & {
+export type referenceListSourceChecksResponseSuccess = referenceListSourceChecksResponse200 & {
   headers: Headers;
 };
-;
 
-export type referenceListSourceChecksResponse = (referenceListSourceChecksResponseSuccess)
+export type referenceListSourceChecksResponse = referenceListSourceChecksResponseSuccess;
 
 export const getReferenceListSourceChecksUrl = () => {
-
-
-
-
-  return `/api/v1/reference/sources/checks`
-}
+  return `/api/v1/reference/sources/checks`;
+};
 
 /**
  * Read what the last change check found.
@@ -1653,49 +1955,47 @@ export const getReferenceListSourceChecksUrl = () => {
  *     a newer file or an error, with when it was last loaded.
  * @summary List Source Checks
  */
-export const referenceListSourceChecks = async ( options?: Parameters<typeof customFetch>[1]): Promise<referenceListSourceChecksResponse> => {
-
-  return customFetch<referenceListSourceChecksResponse>(getReferenceListSourceChecksUrl(),
-  {
+export const referenceListSourceChecks = async (
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceListSourceChecksResponse> => {
+  return customFetch<referenceListSourceChecksResponse>(getReferenceListSourceChecksUrl(), {
     ...options,
-    method: 'GET'
-
-
-  }
-);}
-
-
-
-
+    method: "GET",
+  });
+};
 
 export const getReferenceListSourceChecksQueryKey = () => {
-    return [
-    `/api/v1/reference/sources/checks`
-    ] as const;
-    }
+  return [`/api/v1/reference/sources/checks`] as const;
+};
 
+export const getReferenceListSourceChecksQueryOptions = <
+  TData = Awaited<ReturnType<typeof referenceListSourceChecks>>,
+  TError = ErrorType<unknown>,
+>(options?: {
+  query?: Partial<
+    UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData>
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}) => {
+  const { query: queryOptions, request: requestOptions } = options ?? {};
 
-export const getReferenceListSourceChecksQueryOptions = <TData = Awaited<ReturnType<typeof referenceListSourceChecks>>, TError = ErrorType<unknown>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
-) => {
+  const queryKey = queryOptions?.queryKey ?? getReferenceListSourceChecksQueryKey();
 
-const {query: queryOptions, request: requestOptions} = options ?? {};
+  const queryFn: QueryFunction<Awaited<ReturnType<typeof referenceListSourceChecks>>> = ({
+    signal,
+  }) => referenceListSourceChecks({ signal, ...requestOptions });
 
-  const queryKey =  queryOptions?.queryKey ?? getReferenceListSourceChecksQueryKey();
+  return { queryKey, queryFn, ...queryOptions } as UseQueryOptions<
+    Awaited<ReturnType<typeof referenceListSourceChecks>>,
+    TError,
+    TData
+  > & { queryKey: DataTag<QueryKey, TData, TError> };
+};
 
-
-
-    const queryFn: QueryFunction<Awaited<ReturnType<typeof referenceListSourceChecks>>> = ({ signal }) => referenceListSourceChecks({ signal, ...requestOptions });
-
-
-
-
-
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
-}
-
-export type ReferenceListSourceChecksQueryResult = NonNullable<Awaited<ReturnType<typeof referenceListSourceChecks>>>
-export type ReferenceListSourceChecksQueryError = ErrorType<unknown>
-
+export type ReferenceListSourceChecksQueryResult = NonNullable<
+  Awaited<ReturnType<typeof referenceListSourceChecks>>
+>;
+export type ReferenceListSourceChecksQueryError = ErrorType<unknown>;
 
 /**
  * Read what the last change check found.
@@ -1708,16 +2008,26 @@ export type ReferenceListSourceChecksQueryError = ErrorType<unknown>
  *     a newer file or an error, with when it was last loaded.
  * @summary List Source Checks
  */
-export function useReferenceListSourceChecks<TData = Awaited<ReturnType<typeof referenceListSourceChecks>>, TError = ErrorType<unknown>>(
-  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData>> & Pick<
+export function useReferenceListSourceChecks<
+  TData = Awaited<ReturnType<typeof referenceListSourceChecks>>,
+  TError = ErrorType<unknown>,
+>(
+  options: {
+    query: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData>
+    > &
+      Pick<
         DefinedInitialDataOptions<
           Awaited<ReturnType<typeof referenceListSourceChecks>>,
           TError,
           Awaited<ReturnType<typeof referenceListSourceChecks>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * Read what the last change check found.
  *
@@ -1729,16 +2039,26 @@ export function useReferenceListSourceChecks<TData = Awaited<ReturnType<typeof r
  *     a newer file or an error, with when it was last loaded.
  * @summary List Source Checks
  */
-export function useReferenceListSourceChecks<TData = Awaited<ReturnType<typeof referenceListSourceChecks>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData>> & Pick<
+export function useReferenceListSourceChecks<
+  TData = Awaited<ReturnType<typeof referenceListSourceChecks>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData>
+    > &
+      Pick<
         UndefinedInitialDataOptions<
           Awaited<ReturnType<typeof referenceListSourceChecks>>,
           TError,
           Awaited<ReturnType<typeof referenceListSourceChecks>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+        >,
+        "initialData"
+      >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * Read what the last change check found.
  *
@@ -1750,10 +2070,18 @@ export function useReferenceListSourceChecks<TData = Awaited<ReturnType<typeof r
  *     a newer file or an error, with when it was last loaded.
  * @summary List Source Checks
  */
-export function useReferenceListSourceChecks<TData = Awaited<ReturnType<typeof referenceListSourceChecks>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useReferenceListSourceChecks<
+  TData = Awaited<ReturnType<typeof referenceListSourceChecks>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData>
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * Read what the last change check found.
  *
@@ -1765,43 +2093,41 @@ export function useReferenceListSourceChecks<TData = Awaited<ReturnType<typeof r
  *     a newer file or an error, with when it was last loaded.
  * @summary List Source Checks
  */
-export function useReferenceListSourceChecks<TData = Awaited<ReturnType<typeof referenceListSourceChecks>>, TError = ErrorType<unknown>>(
-  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData>>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+export function useReferenceListSourceChecks<
+  TData = Awaited<ReturnType<typeof referenceListSourceChecks>>,
+  TError = ErrorType<unknown>,
+>(
+  options?: {
+    query?: Partial<
+      UseQueryOptions<Awaited<ReturnType<typeof referenceListSourceChecks>>, TError, TData>
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+  const queryOptions = getReferenceListSourceChecksQueryOptions(options);
 
-  const queryOptions = getReferenceListSourceChecksQueryOptions(options)
-
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as UseQueryResult<TData, TError> & {
+    queryKey: DataTag<QueryKey, TData, TError>;
+  };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
 
-
-
-
-
-
-
 export type referenceRunSourceChecksResponse200 = {
-  data: SourcesCheckEvent
-  status: 200
-}
+  data: SourcesCheckEvent;
+  status: 200;
+};
 
-export type referenceRunSourceChecksResponseSuccess = (referenceRunSourceChecksResponse200) & {
+export type referenceRunSourceChecksResponseSuccess = referenceRunSourceChecksResponse200 & {
   headers: Headers;
 };
-;
 
-export type referenceRunSourceChecksResponse = (referenceRunSourceChecksResponseSuccess)
+export type referenceRunSourceChecksResponse = referenceRunSourceChecksResponseSuccess;
 
 export const getReferenceRunSourceChecksUrl = () => {
-
-
-
-
-  return `/api/v1/reference/sources/checks`
-}
+  return `/api/v1/reference/sources/checks`;
+};
 
 /**
  * Check every loaded layer's source for a newer file, without downloading it.
@@ -1818,56 +2144,58 @@ export const getReferenceRunSourceChecksUrl = () => {
  *     The streamed answer, as JSON lines (``application/x-ndjson``).
  * @summary Run Source Checks
  */
-export const referenceRunSourceChecks = async ( options?: Parameters<typeof customFetch>[1]): Promise<referenceRunSourceChecksResponse> => {
-
-  return customFetch<referenceRunSourceChecksResponse>(getReferenceRunSourceChecksUrl(),
-  {
+export const referenceRunSourceChecks = async (
+  options?: Parameters<typeof customFetch>[1],
+): Promise<referenceRunSourceChecksResponse> => {
+  return customFetch<referenceRunSourceChecksResponse>(getReferenceRunSourceChecksUrl(), {
     ...options,
-    method: 'POST'
+    method: "POST",
+  });
+};
 
+export const getReferenceRunSourceChecksMutationKey = () => ["referenceRunSourceChecks"] as const;
 
-  }
-);}
+export const getReferenceRunSourceChecksMutationOptions = <
+  TError = ErrorType<unknown>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof referenceRunSourceChecks>>,
+    TError,
+    void,
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationOptions<
+  Awaited<ReturnType<typeof referenceRunSourceChecks>>,
+  TError,
+  void,
+  TContext
+> => {
+  const mutationKey = getReferenceRunSourceChecksMutationKey();
+  const { mutation: mutationOptions, request: requestOptions } = options
+    ? options.mutation && "mutationKey" in options.mutation && options.mutation.mutationKey
+      ? options
+      : { ...options, mutation: { ...options.mutation, mutationKey } }
+    : { mutation: { mutationKey }, request: undefined };
 
+  const mutationFn: MutationFunction<
+    Awaited<ReturnType<typeof referenceRunSourceChecks>>,
+    void
+  > = () => {
+    return referenceRunSourceChecks(requestOptions);
+  };
 
+  return { mutationFn, ...mutationOptions };
+};
 
+export type ReferenceRunSourceChecksMutationResult = NonNullable<
+  Awaited<ReturnType<typeof referenceRunSourceChecks>>
+>;
 
+export type ReferenceRunSourceChecksMutationError = ErrorType<unknown>;
 
-export const getReferenceRunSourceChecksMutationKey = () => ['referenceRunSourceChecks'] as const;
-
-export const getReferenceRunSourceChecksMutationOptions = <TError = ErrorType<unknown>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof referenceRunSourceChecks>>, TError,void, TContext>, request?: SecondParameter<typeof customFetch>}
-): UseMutationOptions<Awaited<ReturnType<typeof referenceRunSourceChecks>>, TError,void, TContext> => {
-
-const mutationKey = getReferenceRunSourceChecksMutationKey();
-const {mutation: mutationOptions, request: requestOptions} = options ?
-      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
-      options
-      : {...options, mutation: {...options.mutation, mutationKey}}
-      : {mutation: { mutationKey, }, request: undefined};
-
-
-
-
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof referenceRunSourceChecks>>, void> = () => {
-
-
-          return  referenceRunSourceChecks(requestOptions)
-        }
-
-
-
-
-
-
-  return  { mutationFn, ...mutationOptions }}
-
-    export type ReferenceRunSourceChecksMutationResult = NonNullable<Awaited<ReturnType<typeof referenceRunSourceChecks>>>
-
-    export type ReferenceRunSourceChecksMutationError = ErrorType<unknown>
-
-
-    /**
+/**
  * Check every loaded layer's source for a newer file, without downloading it.
  *
  * The admin page's **Check for updates** button and the weekly scheduled job call this.
@@ -1882,13 +2210,22 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
  *     The streamed answer, as JSON lines (``application/x-ndjson``).
  * @summary Run Source Checks
  */
-export const useReferenceRunSourceChecks = <TError = ErrorType<unknown>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof referenceRunSourceChecks>>, TError,void, TContext>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient): UseMutationResult<
-        Awaited<ReturnType<typeof referenceRunSourceChecks>>,
-        TError,
-        void,
-        TContext
-      > => {
-      return useMutation(getReferenceRunSourceChecksMutationOptions(options), queryClient);
-    }
+export const useReferenceRunSourceChecks = <TError = ErrorType<unknown>, TContext = unknown>(
+  options?: {
+    mutation?: UseMutationOptions<
+      Awaited<ReturnType<typeof referenceRunSourceChecks>>,
+      TError,
+      void,
+      TContext
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+  queryClient?: QueryClient,
+): UseMutationResult<
+  Awaited<ReturnType<typeof referenceRunSourceChecks>>,
+  TError,
+  void,
+  TContext
+> => {
+  return useMutation(getReferenceRunSourceChecksMutationOptions(options), queryClient);
+};

@@ -5,6 +5,7 @@ import {
   Checkbox,
   Group,
   List,
+  Modal,
   MultiSelect,
   Progress,
   Stack,
@@ -20,6 +21,7 @@ import { ApiError } from "@/api/fetcher";
 import type { LayerRead, LoadRead, LoadRequest } from "@/api/generated";
 import {
   getReferenceListLoadsQueryKey,
+  referenceCancelRunningLoad,
   useReferenceListLayers,
   useReferenceListLoads,
   useReferenceListStates,
@@ -42,10 +44,20 @@ const RESULT_DISPLAY_MS = 5000;
 const ALL_STATES = "ALL";
 
 /**
- * What one box shows: `waiting` for a requested load that hasn't started, the load
- * itself while it runs or once it has finished, or nothing.
+ * What one box shows: `waiting` for a requested load the page hasn't seen yet, the load
+ * itself while it's queued, running, or finished, or nothing.
  */
 type BoxState = LoadRead | "waiting" | undefined;
+
+/** Called with the run ids of the loads to cancel, to ask before canceling them. */
+type AskToCancel = (runIds: number[]) => void;
+
+/**
+ * Whether a load is still queued or running, so it can be canceled.
+ */
+function isActive(load: LoadRead | undefined): load is LoadRead {
+  return load?.status === "queued" || load?.status === "running";
+}
 
 /**
  * Key for one box in the load table.
@@ -90,9 +102,13 @@ function errorMessages(error: unknown): string[] {
   return [error instanceof Error ? error.message : String(error)];
 }
 
+/** The word a box's last-updated line starts with, by how its newest load ended. */
+const ENDED_AS: Record<string, string> = { failed: "Failed", canceled: "Canceled" };
+
 /**
  * When a box was last loaded, for a box with nothing running: `Updated 3 days ago`,
- * `Failed 2026-11-12 09:14` when its newest load failed, or `Never loaded`.
+ * `Failed 2026-11-12 09:14` or `Canceled 2026-11-12 09:14` when its newest load failed or
+ * was canceled, or `Never loaded`.
  */
 function LastUpdated({ load }: { load: LoadRead | undefined }) {
   const dateSettings = useDateSettings();
@@ -100,28 +116,63 @@ function LastUpdated({ load }: { load: LoadRead | undefined }) {
     return <Text size="xs">Never loaded</Text>;
   }
   const when = formatDate(load.finished_at, dateSettings);
-  return <Text size="xs">{`${load.status === "failed" ? "Failed" : "Updated"} ${when}`}</Text>;
+  return <Text size="xs">{`${ENDED_AS[load.status] ?? "Updated"} ${when}`}</Text>;
+}
+
+interface CancelButtonProps {
+  runIds: number[];
+  name: string;
+  askToCancel: AskToCancel;
+}
+
+/**
+ * The Cancel button under a box's waiting or running loads.
+ *
+ * Args:
+ *   runIds: The loads it cancels.
+ *   name: What it cancels, such as `wetlands for NC`, for its accessible name.
+ *   askToCancel: Asks before canceling.
+ */
+function CancelButton({ runIds, name, askToCancel }: CancelButtonProps) {
+  return (
+    <Button
+      variant="default"
+      size="compact-xs"
+      aria-label={`Cancel ${name}`}
+      onClick={() => askToCancel(runIds)}
+    >
+      Cancel
+    </Button>
+  );
 }
 
 interface LoadStatusProps {
   load: BoxState;
   label: string;
+  name: string;
+  askToCancel: AskToCancel;
 }
 
 /**
  * One box's load: waiting, a bar and what it's doing while running, then the result.
+ * While it's waiting or running, a Cancel button cancels it.
  *
  * While downloading, unzipping, or copying, the bar fills as the stage goes, such as
  * `Unzipping: 340.0 MB of 1.2 GB`. When the stage has no count, it stays full and moving.
  */
-function LoadStatus({ load, label }: LoadStatusProps) {
+function LoadStatus({ load, label, name, askToCancel }: LoadStatusProps) {
   if (load === undefined) return null;
 
-  if (load === "waiting") {
+  if (load === "waiting" || load.status === "queued") {
     return (
-      <Text size="sm" c="var(--color-med-dk-gray)">
-        waiting
-      </Text>
+      <Stack gap={4} align="start">
+        <Text size="sm" c="var(--color-med-dk-gray)">
+          waiting
+        </Text>
+        {load !== "waiting" && (
+          <CancelButton runIds={[load.id]} name={name} askToCancel={askToCancel} />
+        )}
+      </Stack>
     );
   }
 
@@ -132,7 +183,18 @@ function LoadStatus({ load, label }: LoadStatusProps) {
       <Stack gap={4}>
         <Progress value={percent ?? 100} striped animated aria-label={`${label} running`} />
         {text !== null && <Text size="xs">{text}</Text>}
+        <Group>
+          <CancelButton runIds={[load.id]} name={name} askToCancel={askToCancel} />
+        </Group>
       </Stack>
+    );
+  }
+
+  if (load.status === "canceled") {
+    return (
+      <Text size="sm" c="var(--color-med-dk-gray)">
+        canceled
+      </Text>
     );
   }
 
@@ -162,22 +224,27 @@ function LoadStatus({ load, label }: LoadStatusProps) {
 interface AllStatesStatusProps {
   boxes: [string, BoxState][];
   label: string;
+  name: string;
+  askToCancel: AskToCancel;
 }
 
 /**
- * The All states box: how many states are done while loads run, then a summary with
- * each failed state's error.
+ * The All states box: how many states are done while loads run, with a Cancel button for
+ * every state still waiting or running, then a summary with each failed state's error.
  *
  * Args:
  *   boxes: Each state's code and what its own box would show.
  *   label: The box's label, for the progress bar.
+ *   name: What its Cancel button cancels, such as `wetlands for All states`.
+ *   askToCancel: Asks before canceling.
  */
-function AllStatesStatus({ boxes, label }: AllStatesStatusProps) {
+function AllStatesStatus({ boxes, label, name, askToCancel }: AllStatesStatusProps) {
   const shown = boxes.filter(([, box]) => box !== undefined);
   if (shown.length === 0) return null;
 
-  const done = shown.filter(([, box]) => box !== "waiting" && box?.status !== "running");
+  const done = shown.filter(([, box]) => box !== "waiting" && !isActive(box));
   if (done.length < shown.length) {
+    const active = shown.flatMap(([, box]) => (box !== "waiting" && isActive(box) ? [box.id] : []));
     return (
       <Stack gap={4}>
         <Progress
@@ -187,6 +254,11 @@ function AllStatesStatus({ boxes, label }: AllStatesStatusProps) {
           aria-label={`${label} running`}
         />
         <Text size="xs">{`${done.length} of ${shown.length} states done`}</Text>
+        {active.length > 0 && (
+          <Group>
+            <CancelButton runIds={active} name={name} askToCancel={askToCancel} />
+          </Group>
+        )}
       </Stack>
     );
   }
@@ -194,7 +266,10 @@ function AllStatesStatus({ boxes, label }: AllStatesStatusProps) {
   const failed = done.flatMap(([state, box]) =>
     box !== undefined && box !== "waiting" && box.status === "failed" ? [{ state, box }] : [],
   );
-  if (failed.length === 0) {
+  const canceled = done.filter(
+    ([, box]) => box !== undefined && box !== "waiting" && box.status === "canceled",
+  ).length;
+  if (failed.length === 0 && canceled === 0) {
     return (
       <Stack gap={0}>
         <Text size="sm" c="var(--color-dk-green)">
@@ -205,10 +280,13 @@ function AllStatesStatus({ boxes, label }: AllStatesStatusProps) {
     );
   }
 
+  const succeeded = done.length - failed.length - canceled;
   return (
     <Stack gap={0}>
       <Text size="sm" c="var(--color-rust)">
-        {`${done.length - failed.length} succeeded, ${failed.length} failed`}
+        {canceled === 0
+          ? `${succeeded} succeeded, ${failed.length} failed`
+          : `${succeeded} succeeded, ${failed.length} failed, ${canceled} canceled`}
       </Text>
       {failed.map(({ state, box }) => (
         <Text key={state} size="xs">{`${state}: ${box.error ?? "no error recorded"}`}</Text>
@@ -227,9 +305,12 @@ function AllStatesStatus({ boxes, label }: AllStatesStatusProps) {
  * Picking All states shows one All states row; a box checked there loads that layer
  * for every state.
  *
- * The page shows only loads that are running or that were requested from it. Results
+ * The page shows only loads that are waiting, running, or requested from it. Results
  * stay until 5 seconds after the last load finishes, then the page clears, the same as
  * a reload.
+ *
+ * Cancel, on a waiting or running box, on the All states box, or Cancel all in the footer,
+ * asks first, then cancels those loads.
  */
 export function ReferenceAdminPage() {
   const queryClient = useQueryClient();
@@ -239,6 +320,11 @@ export function ReferenceAdminPage() {
   // Boxes to follow: each box's last load start time when it was requested, so the
   // page can tell the new load from the old one. null when it had no load before.
   const [followed, setFollowed] = useState<Map<string, string | null>>(new Map());
+  // The run ids the Cancel dialog asks about, or null when it's closed.
+  const [toCancel, setToCancel] = useState<number[] | null>(null);
+  const [canceling, setCanceling] = useState(false);
+  // Why each load the last Cancel asked for wasn't canceled, such as `hydro.wetlands in NC: ...`.
+  const [cancelErrors, setCancelErrors] = useState<string[]>([]);
 
   const states = useReferenceListStates();
   const layers = useReferenceListLayers();
@@ -250,16 +336,16 @@ export function ReferenceAdminPage() {
 
   const loadsByBox = new Map(allLoads.map((load) => [boxKey(load.layer, load.state), load]));
   const runningKeys = allLoads
-    .filter((load) => load.status === "running")
+    .filter((load) => isActive(load))
     .map((load) => boxKey(load.layer, load.state));
 
   /**
-   * What a box shows. A running load always shows; a finished one only when the box
-   * is followed and the load is newer than the one before the request.
+   * What a box shows. A waiting or running load always shows; a finished one only when
+   * the box is followed and the load is newer than the one before the request.
    */
   function boxState(key: string): BoxState {
     const load = loadsByBox.get(key);
-    if (!followed.has(key)) return load?.status === "running" ? load : undefined;
+    if (!followed.has(key)) return isActive(load) ? load : undefined;
     if (load === undefined || load.started_at === followed.get(key)) return "waiting";
     return load;
   }
@@ -267,20 +353,7 @@ export function ReferenceAdminPage() {
   const followedKeys = [...followed.keys()];
   const active = runningKeys.length > 0 || followedKeys.some((key) => boxState(key) === "waiting");
 
-  const startLoads = useReferenceStartLoads({
-    mutation: {
-      onSuccess: async (_response, { data }) => {
-        const next = new Map(followed);
-        for (const { layer, state } of data) {
-          const key = boxKey(layer, state);
-          next.set(key, loadsByBox.get(key)?.started_at ?? null);
-        }
-        setFollowed(next);
-        setSelected(new Set());
-        await queryClient.invalidateQueries({ queryKey: getReferenceListLoadsQueryKey() });
-      },
-    },
-  });
+  const startLoads = useReferenceStartLoads();
 
   // Follow loads found running, such as after a reload, so their result shows too.
   // Set during render (React's pattern for adjusting state when data changes); it runs
@@ -390,12 +463,62 @@ export function ReferenceAdminPage() {
         }
       }
     }
-    startLoads.mutate({ data });
+    // Each box's last load start time before the request, read now: by the time the
+    // request answers, the page may already show the load it queued.
+    const before = new Map(
+      data.map(({ layer, state }) => {
+        const key = boxKey(layer, state);
+        return [key, loadsByBox.get(key)?.started_at ?? null] as const;
+      }),
+    );
+    startLoads.mutate(
+      { data },
+      {
+        onSuccess: async () => {
+          setFollowed((current) => new Map([...current, ...before]));
+          setSelected(new Set());
+          await queryClient.invalidateQueries({ queryKey: getReferenceListLoadsQueryKey() });
+        },
+      },
+    );
   }
 
   function rowName(state: string): string {
     return state === ALL_STATES ? "All states" : state;
   }
+
+  // Every load on the page that's still waiting or running, for Cancel all.
+  const activeIds = allLoads.filter((load) => isActive(load)).map((load) => load.id);
+
+  /**
+   * Cancel the loads the dialog asked about, then close it and show their new status.
+   * A load that ended before its cancel arrived (409) is left as it ended. Any other
+   * failure is listed by layer and state, so it's clear which loads are still running.
+   */
+  async function cancelLoads() {
+    if (toCancel === null) return;
+    setCanceling(true);
+    setCancelErrors([]);
+    const errors = await Promise.all(
+      toCancel.map(async (runId) => {
+        try {
+          await referenceCancelRunningLoad(runId);
+          return null;
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 409) return null;
+          const load = allLoads.find((item) => item.id === runId);
+          const name = load === undefined ? `Load ${runId}` : `${load.layer} in ${load.state}`;
+          return `${name}: ${errorMessages(error).join("; ")}`;
+        }
+      }),
+    );
+    setCancelErrors(errors.filter((message) => message !== null));
+    setCanceling(false);
+    setToCancel(null);
+    await queryClient.invalidateQueries({ queryKey: getReferenceListLoadsQueryKey() });
+  }
+
+  const cancelCount = toCancel?.length ?? 0;
 
   return (
     <>
@@ -438,6 +561,21 @@ export function ReferenceAdminPage() {
               Clear states
             </Button>
           </Group>
+
+          {cancelErrors.length > 0 && (
+            <Alert
+              color="var(--color-rust)"
+              title="These loads weren't canceled"
+              withCloseButton
+              onClose={() => setCancelErrors([])}
+            >
+              <List>
+                {cancelErrors.map((message) => (
+                  <List.Item key={message}>{message}</List.Item>
+                ))}
+              </List>
+            </Alert>
+          )}
 
           {startLoads.isError && (
             <Alert color="var(--color-rust)" title="The loads didn't start">
@@ -516,11 +654,18 @@ export function ReferenceAdminPage() {
                                         boxState(boxKey(layer.name, code)),
                                       ])}
                                       label={label}
+                                      name={`${layer.title} for ${rowName(state)}`}
+                                      askToCancel={setToCancel}
                                     />
                                   ) : boxState(key) === undefined ? (
                                     <LastUpdated load={loadsByBox.get(key)} />
                                   ) : (
-                                    <LoadStatus load={boxState(key)} label={label} />
+                                    <LoadStatus
+                                      load={boxState(key)}
+                                      label={label}
+                                      name={`${layer.title} for ${rowName(state)}`}
+                                      askToCancel={setToCancel}
+                                    />
                                   )}
                                 </Stack>
                               </Table.Td>
@@ -553,11 +698,37 @@ export function ReferenceAdminPage() {
           >
             Clear
           </Button>
+          {activeIds.length > 0 && (
+            <Button variant="default" onClick={() => setToCancel(activeIds)}>
+              Cancel all
+            </Button>
+          )}
           <Button onClick={sendLoads} disabled={selected.size === 0} loading={startLoads.isPending}>
             Load
           </Button>
         </footer>
       )}
+
+      <Modal
+        opened={toCancel !== null}
+        onClose={() => setToCancel(null)}
+        title={cancelCount === 1 ? "Cancel this load?" : `Cancel ${cancelCount} loads?`}
+      >
+        <Stack>
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => setToCancel(null)} disabled={canceling}>
+              Keep loading
+            </Button>
+            <Button
+              color="var(--color-rust)"
+              onClick={() => void cancelLoads()}
+              loading={canceling}
+            >
+              {cancelCount === 1 ? "Cancel load" : "Cancel loads"}
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
     </>
   );
 }

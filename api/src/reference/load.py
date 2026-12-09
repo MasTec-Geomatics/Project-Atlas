@@ -24,8 +24,9 @@ Each load goes through the same steps:
    table the first time, adds any new provider field as a column, and never drops one.
    It also creates the state's view, such as ``energy.pipelines_tx``, for QGIS. Users see
    the previous data until that transaction commits.
-4. Record the run in ``public.load_runs``, with its stage (downloading, unzipping,
-   copying, swapping) and how far along the stage is, for the admin page.
+4. Record the run in ``public.load_runs``: ``queued`` from the moment it's asked for, then
+   ``running`` with its stage (downloading, unzipping, copying, swapping) and how far
+   along the stage is, for the admin page, then how it ended.
 5. Delete the kept downloads once no running load needs them. After a failed load they
    stay, for the next load to use.
 
@@ -45,6 +46,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -53,7 +55,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -114,6 +116,20 @@ DOWNLOAD_TIMEOUT = httpx.Timeout(DOWNLOAD_TIMEOUT_SECONDS)
 # When the running load has to finish, from ``time.monotonic()``. Set by ``run_layer`` for
 # its thread. Downloads and GDAL tools outside a load get their own deadline.
 LOAD_DEADLINE: ContextVar[float | None] = ContextVar("load_deadline", default=None)
+
+# Set when the running load is canceled. Set by ``run_layer`` for its thread. Downloads and
+# GDAL tools stop soon after it's set.
+LOAD_CANCEL: ContextVar[threading.Event | None] = ContextVar("load_cancel", default=None)
+
+# The cancel event of each load running in this API process, by run id.
+RUNNING_LOADS: dict[int, threading.Event] = {}
+RUNNING_LOADS_LOCK = threading.Lock()
+
+# Seconds between a GDAL tool's checks for its load's cancel or deadline.
+STOP_CHECK_INTERVAL = 0.5
+
+# The PostgreSQL advisory lock held while a request checks and records its queued loads.
+QUEUE_LOCK_KEY = 4_120_011
 
 # Downloads kept between Check link and the load, so a file is downloaded once.
 DOWNLOADS_DIR = settings.reference_work_dir / "downloads"
@@ -176,6 +192,23 @@ HOST_LOAD_LIMITS = settings.reference_host_load_limits
 
 class LoadError(Exception):
     """A load failed for a reason the maintainer has to look at."""
+
+
+class LoadAlreadyActiveError(LoadError):
+    """A layer and state asked for already has a queued or running load.
+
+    Attributes:
+        problems: One message per layer and state, such as
+            ``hydro.wetlands in TX is already loading``.
+    """
+
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+class LoadCanceledError(Exception):
+    """The load was canceled from the admin page. Not a failure, so not a ``LoadError``."""
 
 
 class LoadsFailedError(LoadError):
@@ -315,7 +348,51 @@ def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
     ]
 
 
-def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
+def queue_runs(engine: Engine, plans: Sequence[Sequence[Load]]) -> list[int]:
+    """Record each layer and state as a ``queued`` load, and return their run ids.
+
+    Committed right away, so every load is on the admin page, and can be canceled, before
+    it has room to start.
+
+    Args:
+        engine: Engine for the reference database.
+        plans: The loads for each layer and state, from ``plan_loads``.
+
+    Returns:
+        Each layer and state's run id, in the order of ``plans``.
+
+    Raises:
+        LoadAlreadyActiveError: A layer and state already has a queued or running load.
+            Nothing is recorded.
+    """
+    with Session(engine) as session, session.begin():
+        # One request at a time checks and records loads, across every API process, so two
+        # requests can't both queue the same layer and state.
+        session.execute(select(func.pg_advisory_xact_lock(QUEUE_LOCK_KEY)))
+        active = set(
+            session.execute(
+                select(LoadRun.layer, LoadRun.state).where(
+                    LoadRun.status.in_(("queued", "running"))
+                )
+            ).tuples()
+        )
+        asked = [(loads[0].layer, loads[0].state) for loads in plans]
+        loading = [
+            f"{layer} in {state} is already loading"
+            for layer, state in asked
+            if (layer, state) in active
+        ]
+        if loading:
+            raise LoadAlreadyActiveError(loading)
+        runs = [LoadRun(layer=layer, state=state, status="queued") for layer, state in asked]
+        session.add_all(runs)
+        session.flush()
+        return [run.id for run in runs]
+
+
+def run_loads(
+    engine: Engine, plans: Sequence[Sequence[Load]], run_ids: Sequence[int] | None = None
+) -> None:
     """Run each layer and state's loads, several at once, downloading each link only once.
 
     ``boundaries.states`` loads run first, because loads cut at the state line read the
@@ -326,21 +403,31 @@ def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
     it, then read the same kept file. A link's download is deleted once every load using
     it has finished, unless one of them failed.
 
+    A load canceled while it's queued never starts.
+
     Args:
         engine: Engine for the reference database.
         plans: The loads for each layer and state, from ``plan_loads``.
+        run_ids: Each layer and state's queued run, from ``queue_runs``, in the order of
+            ``plans``. ``None`` queues them here.
 
     Raises:
         LoadsFailedError: One or more loads failed. Each is recorded as ``failed``, and
             the other loads still run. The failed loads are listed in the order asked.
     """
-    outlines = [loads for loads in plans if loads[0].layer == STATES_LAYER]
-    others = [loads for loads in plans if loads[0].layer != STATES_LAYER]
-    LINKS.add(plans)
     errors: dict[int, str] = {}
+    if run_ids is None:
+        run_of = queue_each(engine, plans, errors)
+    else:
+        run_of = {id(loads): run_id for loads, run_id in zip(plans, run_ids, strict=True)}
+    queued = [loads for loads in plans if id(loads) in run_of]
+    outlines = [loads for loads in queued if loads[0].layer == STATES_LAYER]
+    others = [loads for loads in queued if loads[0].layer != STATES_LAYER]
+    LINKS.add(queued)
     for group in (outlines, others):
         futures = [
-            SCHEDULER.submit(load_hosts(loads), partial(run_plan, engine, loads)) for loads in group
+            SCHEDULER.submit(load_hosts(loads), partial(run_plan, engine, loads, run_of[id(loads)]))
+            for loads in group
         ]
         for loads, future in zip(group, futures, strict=True):
             error = future_error(future)
@@ -355,18 +442,48 @@ def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
         )
 
 
+def queue_each(
+    engine: Engine, plans: Sequence[Sequence[Load]], errors: dict[int, str]
+) -> dict[int, int]:
+    """Record each layer and state as a ``queued`` load, one at a time.
+
+    A load whose row can't be recorded is logged, and its error is added to ``errors``,
+    so the other loads still run.
+
+    Args:
+        engine: Engine for the reference database.
+        plans: The loads for each layer and state, from ``plan_loads``.
+        errors: Each failed layer and state's error, by ``id()`` of its loads. Filled in.
+
+    Returns:
+        Each recorded layer and state's run id, by ``id()`` of its loads.
+    """
+    run_of: dict[int, int] = {}
+    for loads in plans:
+        layer, state = loads[0].layer, loads[0].state
+        try:
+            [run_of[id(loads)]] = queue_runs(engine, [loads])
+        except SQLAlchemyError as error:
+            log.exception("load_not_started", layer=layer, state=state)
+            errors[id(loads)] = f"{layer} in {state} failed: {readable_error(error)}"
+    return run_of
+
+
 def future_error(future: Future[None]) -> str | None:
-    """Wait for a load and return why it failed, or ``None`` when it succeeded."""
+    """Wait for a load and return why it failed, or ``None`` when it succeeded or was canceled."""
     error = future.exception()
-    return None if error is None else readable_error(error)
+    if error is None or isinstance(error, LoadCanceledError):
+        return None
+    return readable_error(error)
 
 
-def run_plan(engine: Engine, loads: Sequence[Load]) -> None:
+def run_plan(engine: Engine, loads: Sequence[Load], run_id: int) -> None:
     """Run one layer and state's loads, then release the links it used.
 
     Args:
         engine: Engine for the reference database.
         loads: The layer and state's loads, one per source.
+        run_id: The load's queued ``public.load_runs`` row.
 
     Raises:
         LoadError: The load failed, or anything else ``run_layer`` raised.
@@ -374,7 +491,7 @@ def run_plan(engine: Engine, loads: Sequence[Load]) -> None:
     succeeded = False
     downloaded: list[tuple[str, str]] = []
     try:
-        downloaded = run_layer(engine, loads)
+        downloaded = run_layer(engine, loads, run_id)
         succeeded = True
     finally:
         LINKS.finish(loads, downloaded, succeeded=succeeded)
@@ -488,6 +605,24 @@ class KeyLocks:
 download_lock = KeyLocks()
 
 
+@contextmanager
+def lock_or_cancel(lock: threading.Lock) -> Iterator[None]:
+    """Hold a lock, waiting for it in short steps so a canceled load stops waiting.
+
+    Args:
+        lock: The lock to hold, such as a download's ``download_lock``.
+
+    Raises:
+        LoadCanceledError: The load was canceled while it waited for the lock.
+    """
+    while not lock.acquire(timeout=STOP_CHECK_INTERVAL):
+        check_canceled()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 class LinkUsers:
     """Count the running loads that use each link, across every request.
 
@@ -519,7 +654,7 @@ class LinkUsers:
             succeeded: Whether the load succeeded.
         """
         # Deleted while holding the lock, so a request can't count itself as a user and
-        # find the kept file between the last-user check and the delete.
+        # find the kept file after the last-user check, just before it's deleted.
         with self._lock:
             for url, key in downloaded:
                 self._keys[url].add(key)
@@ -562,9 +697,64 @@ def deadline() -> float:
     return LOAD_DEADLINE.get() or time.monotonic() + settings.reference_load_timeout
 
 
+def check_canceled() -> None:
+    """Stop the running load if it was canceled.
+
+    Raises:
+        LoadCanceledError: The load's cancel event is set.
+    """
+    cancel = LOAD_CANCEL.get()
+    if cancel is not None and cancel.is_set():
+        raise LoadCanceledError("The load was canceled.")
+
+
+def cancel_run(engine: Engine, run_id: int) -> bool:
+    """Cancel a queued or running load.
+
+    A queued load is recorded as ``canceled`` at once and never starts. A running load
+    stops soon after, and records itself as ``canceled``.
+
+    Args:
+        engine: Engine for the reference database.
+        run_id: The load's ``public.load_runs`` row.
+
+    Returns:
+        ``False`` when the load isn't queued, or isn't running in this API process.
+    """
+    with engine.begin() as connection:
+        result = connection.execute(
+            update(LoadRun)
+            .where(LoadRun.id == run_id, LoadRun.status == "queued")
+            .values(status="canceled", finished_at=func.now())
+        )
+    if result.rowcount:
+        log.info("load_canceled", run_id=run_id, queued=True)
+        return True
+    return cancel_load(run_id)
+
+
+def cancel_load(run_id: int) -> bool:
+    """Cancel a load running in this API process.
+
+    Args:
+        run_id: The load's ``public.load_runs`` row.
+
+    Returns:
+        ``False`` when no load with that run id is running here, or it's already
+        swapping in.
+    """
+    # Set under the lock, so it can't land after the load's last check before its swap.
+    with RUNNING_LOADS_LOCK:
+        cancel = RUNNING_LOADS.get(run_id)
+        if cancel is None:
+            return False
+        cancel.set()
+    return True
+
+
 def too_long_message() -> str:
     """Return the message for a load stopped at its deadline."""
-    hours = settings.reference_load_timeout / 3600
+    hours: float = settings.reference_load_timeout / 3600
     return (
         f"The load took longer than {hours:g} hours and was stopped. "
         f"The provider's server may be stalled; try the load again later."
@@ -590,7 +780,12 @@ class LayerRun:
         self.versions: list[str] = []
 
     def record(self, stage_name: str, done: int | None, total: int | None) -> None:
-        """Record the stage the load is in and how far along it is."""
+        """Record the stage the load is in and how far along it is.
+
+        Raises:
+            LoadCanceledError: The load was canceled.
+        """
+        check_canceled()
         record_progress(self.engine, [self.run_id], stage_name, done, total)
 
     def stage_source(self, source: Load, source_dir: Path) -> None:
@@ -599,7 +794,11 @@ class LayerRun:
         Args:
             source: One of the layer's loads.
             source_dir: Temporary folder for this source's files.
+
+        Raises:
+            LoadCanceledError: The load was canceled.
         """
+        check_canceled()
         if source.access_type == "share":
             for county_load, county_dataset, key in share_datasets(source, source_dir, self.record):
                 self.downloaded.append((source.url, key))
@@ -635,7 +834,7 @@ class LayerRun:
         )
 
 
-def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+def run_layer(engine: Engine, loads: Sequence[Load], run_id: int) -> list[tuple[str, str]]:
     """Download and stage each source of one layer and state, then swap them in together.
 
     Downloads and GDAL tools are stopped once the load has run for
@@ -644,9 +843,11 @@ def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
     Args:
         engine: Engine for the reference database.
         loads: The layer and state's loads, one per source.
+        run_id: The load's queued ``public.load_runs`` row.
 
     Returns:
-        The link and download key of each file downloaded, for deleting them later.
+        The link and download key of each file downloaded, for deleting them later. Empty
+        when the load was canceled before it started.
 
     Raises:
         LoadError: A download, staging, or the swap failed, or the load ran past its
@@ -655,22 +856,42 @@ def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
     """
     token = LOAD_DEADLINE.set(time.monotonic() + settings.reference_load_timeout)
     try:
-        return run_layer_until_deadline(engine, loads)
+        return run_layer_until_deadline(engine, loads, run_id)
     finally:
         LOAD_DEADLINE.reset(token)
 
 
-def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+def run_layer_until_deadline(
+    engine: Engine, loads: Sequence[Load], run_id: int
+) -> list[tuple[str, str]]:
     """Run ``run_layer``'s steps, with ``LOAD_DEADLINE`` already set for this load."""
     layer, state = loads[0].layer, loads[0].state
+    run_log = log.bind(layer=layer, state=state, run_id=run_id)
+    # Registered before the load is marked running, so a cancel always finds it.
+    cancel = threading.Event()
+    with RUNNING_LOADS_LOCK:
+        RUNNING_LOADS[run_id] = cancel
     try:
-        run_id = start_run(engine, layer, state)
-    except SQLAlchemyError:
-        log.exception("load_not_started", layer=layer, state=state)
+        started = start_run(engine, run_id)
+    except SQLAlchemyError as error:
+        run_log.exception("load_not_started")
+        with RUNNING_LOADS_LOCK:
+            RUNNING_LOADS.pop(run_id, None)
+        # Recorded, so the page doesn't show a queued load that no worker will run. When the
+        # database is down this fails too, and the API's next start records it instead.
+        try:
+            finish_run(engine, run_id, status="failed", error=readable_error(error))
+        except SQLAlchemyError:
+            run_log.exception("load_failure_not_recorded")
         raise
+    if not started:
+        with RUNNING_LOADS_LOCK:
+            RUNNING_LOADS.pop(run_id, None)
+        run_log.info("load_skipped", reason="canceled while queued")
+        return []
     run = LayerRun(engine, run_id)
-    run_log = log.bind(layer=layer, state=state, run_id=run.run_id)
     run_log.info("load_started", sources=len(loads))
+    cancel_token = LOAD_CANCEL.set(cancel)
     try:
         settings.reference_work_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
@@ -682,6 +903,12 @@ def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tupl
                 run.stage_source(source, source_dir)
         if not run.staged:
             raise LoadError(f"No source for {layer} in {state} had any data to load")
+        # The last chance to cancel: once the swap starts, it finishes. The load leaves the
+        # running loads under the same lock a cancel takes, so a cancel either lands before
+        # this check or finds no load to cancel.
+        with RUNNING_LOADS_LOCK:
+            check_canceled()
+            RUNNING_LOADS.pop(run_id, None)
         set_stage(engine, [run.run_id], "swapping")
         rows_loaded = swap(engine, layer, state, run.staged)
         source_version = "; ".join(run.versions) or None
@@ -693,6 +920,13 @@ def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tupl
             rows_loaded=rows_loaded,
         )
         run_log.info("load_succeeded", rows_loaded=rows_loaded, source_version=source_version)
+    except LoadCanceledError:
+        run_log.info("load_canceled")
+        try:
+            finish_run(engine, run.run_id, status="canceled")
+        except SQLAlchemyError:
+            run_log.exception("load_cancel_not_recorded")
+        raise
     except BaseException as error:
         # BaseException so Ctrl+C is recorded too, instead of leaving a 'running' row.
         # Logged first: when the database is down, recording the failure fails too.
@@ -703,6 +937,9 @@ def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tupl
             run_log.exception("load_failure_not_recorded")
         raise
     finally:
+        LOAD_CANCEL.reset(cancel_token)
+        with RUNNING_LOADS_LOCK:
+            RUNNING_LOADS.pop(run_id, None)
         try:
             drop_staged(engine, {name for _, name in run.staged})
         except SQLAlchemyError:
@@ -805,7 +1042,7 @@ def download_share_file(
     Returns:
         Path to the kept file.
     """
-    with download_lock(key):
+    with lock_or_cancel(download_lock(key)):
         kept = kept_download(key)
         if kept.exists():
             if on_progress is not None:
@@ -900,7 +1137,7 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
     Raises:
         LoadError: The link did not return the file.
     """
-    with download_lock(url):
+    with lock_or_cancel(download_lock(url)):
         kept = kept_download(url)
         version_file = kept.with_suffix(".version")
         if kept.exists():
@@ -917,7 +1154,11 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
         # nothing at all is stopped at the deadline too, not after the read timeout.
         timeout = httpx.Timeout(min(DOWNLOAD_TIMEOUT_SECONDS, max(ends - time.monotonic(), 0.1)))
         try:
-            with httpx.stream("GET", url, follow_redirects=True, timeout=timeout) as response:
+            with (
+                DownloadStopper() as stopper,
+                httpx.Client(timeout=timeout, follow_redirects=True) as client,
+                client.stream("GET", url, extensions={"trace": stopper.trace}) as response,
+            ):
                 if response.is_error:
                     raise LoadError(f"Download failed: HTTP {response.status_code} from {url}")
                 source_version = response.headers.get("last-modified") or response.headers.get(
@@ -929,6 +1170,11 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
             if time.monotonic() >= ends:
                 raise LoadError(too_long_message()) from error
             raise
+        except httpx.HTTPError:
+            unfinished.unlink(missing_ok=True)
+            # A canceled load closes the connection, which ends the request with an error.
+            check_canceled()
+            raise
         except BaseException:
             unfinished.unlink(missing_ok=True)
             raise
@@ -936,6 +1182,77 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
         version_file.write_text(source_version or "")
         unfinished.rename(kept)
         return kept, source_version
+
+
+# The httpx trace steps that hand over a connection's socket: once it opens, and again
+# once TLS starts on it.
+SOCKET_EVENTS = ("connection.connect_tcp.complete", "connection.start_tls.complete")
+
+
+class DownloadStopper:
+    """Close a download's connection when its load is canceled.
+
+    A provider can take minutes to send even the response headers, and nothing checks for
+    a cancel while the download waits for them. Closing the connection ends that wait at
+    once, with an error the download turns into ``LoadCanceledError``.
+
+    Used as ``with DownloadStopper() as stopper:`` around the request, with
+    ``stopper.trace`` as the request's ``trace`` extension, which hands it each
+    connection's socket as it opens. A thread checks the load's cancel every
+    ``STOP_CHECK_INTERVAL`` seconds.
+    """
+
+    def __init__(self) -> None:
+        self._cancel = LOAD_CANCEL.get()
+        self._sockets: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self._finished = threading.Event()
+        self._watcher = threading.Thread(target=self._watch, daemon=True)
+
+    def __enter__(self) -> DownloadStopper:
+        if self._cancel is not None:
+            self._watcher.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._finished.set()
+        if self._watcher.is_alive():
+            self._watcher.join()
+
+    def trace(self, event: str, info: dict[str, Any]) -> None:
+        """Keep each connection's socket as it opens. Called by httpx for each step.
+
+        For an ``https`` link the socket is kept again once TLS starts, because starting
+        TLS replaces the plain socket, which can then no longer be shut down.
+
+        Args:
+            event: The step, such as ``connection.connect_tcp.complete``.
+            info: The step's details. ``return_value`` is the open connection.
+        """
+        if event not in SOCKET_EVENTS:
+            return
+        connection = info.get("return_value")
+        opened = None if connection is None else connection.get_extra_info("socket")
+        if not isinstance(opened, socket.socket):
+            return
+        with self._lock:
+            self._sockets.append(opened)
+        if self._cancel is not None and self._cancel.is_set():
+            self._close()
+
+    def _watch(self) -> None:
+        """Close the connections once the load is canceled."""
+        while not self._finished.wait(STOP_CHECK_INTERVAL):
+            if self._cancel is not None and self._cancel.is_set():
+                self._close()
+                return
+
+    def _close(self) -> None:
+        """Shut each connection down, which ends any read waiting on it."""
+        with self._lock:
+            for opened in self._sockets:
+                with suppress(OSError):
+                    opened.shutdown(socket.SHUT_RDWR)
 
 
 def write_download(response: httpx.Response, path: Path, on_progress: Counted | None) -> None:
@@ -953,6 +1270,7 @@ def write_download(response: httpx.Response, path: Path, on_progress: Counted | 
     ends = deadline()
     with path.open("wb") as file:
         for chunk in response.iter_raw():
+            check_canceled()
             if time.monotonic() > ends:
                 raise LoadError(too_long_message())
             file.write(chunk)
@@ -1201,7 +1519,9 @@ def run_gdal(
         The tool's standard output.
 
     Raises:
-        LoadError: The tool is not installed or exited with an error.
+        LoadError: The tool is not installed, exited with an error, or ran past the load's
+            deadline.
+        LoadCanceledError: The load was canceled while the tool ran.
     """
     executable = shutil.which(tool)
     if executable is None:
@@ -1231,33 +1551,88 @@ def run_gdal(
             bufsize=0,
             start_new_session=True,
         )
-        # Stops the tool, and anything it started, at the load's deadline. Its output then
+        # Stops the tool when the load is canceled or reaches its deadline. Its output then
         # ends, so reading its progress stops too.
-        timed_out = threading.Event()
-
-        def stop() -> None:
-            timed_out.set()
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-
-        stopper = threading.Timer(seconds_left, stop)
-        stopper.start()
-        try:
+        with ToolStopper(process, seconds_left) as stopper:
             if on_progress is not None and process.stdout is not None:
                 printed = read_progress(process.stdout, on_progress)
             exit_code = process.wait()
-        finally:
-            stopper.cancel()
         if on_progress is None:
             output.seek(0)
             printed = output.read().decode(errors="replace")
         errors.seek(0)
         error_text = errors.read().decode(errors="replace")
-    if timed_out.is_set():
-        raise LoadError(too_long_message())
+    stopper.raise_if_stopped()
     if exit_code != 0:
         raise LoadError(explain_gdal_error(error_text))
     return printed
+
+
+def stop_process(process: subprocess.Popen[bytes]) -> None:
+    """Stop a GDAL tool and anything it started."""
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+class ToolStopper:
+    """Stop a running GDAL tool, and anything it started, when its load is canceled or due.
+
+    Used as ``with ToolStopper(process, seconds_left):`` around waiting for the tool. A
+    thread checks the load's cancel and deadline every ``STOP_CHECK_INTERVAL`` seconds.
+    Leaving the block also stops the tool if it's still running, such as when a progress
+    report finds the load canceled.
+
+    Attributes:
+        process: The running tool.
+        canceled: Set when the tool was stopped because the load was canceled.
+        timed_out: Set when the tool was stopped at the load's deadline.
+    """
+
+    def __init__(self, process: subprocess.Popen[bytes], seconds_left: float) -> None:
+        self.process = process
+        self.canceled = threading.Event()
+        self.timed_out = threading.Event()
+        self._cancel = LOAD_CANCEL.get()
+        self._ends = time.monotonic() + seconds_left
+        self._finished = threading.Event()
+        self._watcher = threading.Thread(target=self._watch, daemon=True)
+
+    def __enter__(self) -> ToolStopper:
+        self._watcher.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._finished.set()
+        self._watcher.join()
+        if self.process.poll() is None:
+            stop_process(self.process)
+            self.process.wait()
+
+    def _watch(self) -> None:
+        """Stop the tool once the load is canceled or reaches its deadline."""
+        while not self._finished.wait(
+            min(STOP_CHECK_INTERVAL, max(self._ends - time.monotonic(), 0))
+        ):
+            if self._cancel is not None and self._cancel.is_set():
+                self.canceled.set()
+            elif time.monotonic() >= self._ends:
+                self.timed_out.set()
+            else:
+                continue
+            stop_process(self.process)
+            return
+
+    def raise_if_stopped(self) -> None:
+        """Raise the reason the tool was stopped, if it was.
+
+        Raises:
+            LoadCanceledError: The load was canceled.
+            LoadError: The load reached its deadline.
+        """
+        if self.canceled.is_set():
+            raise LoadCanceledError("The load was canceled.")
+        if self.timed_out.is_set():
+            raise LoadError(too_long_message())
 
 
 def explain_gdal_error(stderr: str) -> str:
@@ -1524,13 +1899,23 @@ def drop_staged(engine: Engine, staged_names: set[str]) -> None:
             Table(name, MetaData(), schema=STAGING_SCHEMA).drop(connection, checkfirst=True)
 
 
-def start_run(engine: Engine, layer: str, state: str) -> int:
-    """Record a ``running`` load and return its id. Committed right away so it's visible."""
-    with Session(engine) as session, session.begin():
-        run = LoadRun(layer=layer, state=state, status="running")
-        session.add(run)
-        session.flush()
-        return run.id
+def start_run(engine: Engine, run_id: int) -> bool:
+    """Record a queued load as ``running``, from now. Committed right away so it's visible.
+
+    Args:
+        engine: Engine for the reference database.
+        run_id: The load's ``public.load_runs`` row.
+
+    Returns:
+        ``False`` when the load is no longer queued, because it was canceled.
+    """
+    with engine.begin() as connection:
+        result = connection.execute(
+            update(LoadRun)
+            .where(LoadRun.id == run_id, LoadRun.status == "queued")
+            .values(status="running", started_at=func.now())
+        )
+    return bool(result.rowcount)
 
 
 def set_stage(engine: Engine, run_ids: Sequence[int], stage_name: str) -> None:
@@ -1556,10 +1941,10 @@ def record_progress(
 
 
 def fail_interrupted_runs(engine: Engine) -> int:
-    """Record loads still ``running`` as failed. Run when the API starts.
+    """Record loads still ``queued`` or ``running`` as failed. Run when the API starts.
 
-    A load runs inside the API, so one still ``running`` when the API starts was stopped
-    partway by the API stopping. Its layer rows were not changed.
+    A load runs inside the API, so one still ``queued`` or ``running`` when the API starts
+    was stopped by the API stopping. Its layer rows were not changed.
 
     Args:
         engine: Engine for the reference database.
@@ -1570,7 +1955,7 @@ def fail_interrupted_runs(engine: Engine) -> int:
     with engine.begin() as connection:
         result = connection.execute(
             update(LoadRun)
-            .where(LoadRun.status == "running")
+            .where(LoadRun.status.in_(("queued", "running")))
             .values(
                 status="failed",
                 stage=None,

@@ -4,6 +4,7 @@
 - ``/layers``: every layer, one column each in the **Load** table.
 - ``/loads``: load a list of layer and state pairs, the admin page's **Load** button, and
   read the last load of each layer and state.
+- ``/loads/{run_id}/cancel``: cancel a running load, the **Cancel** button.
 - ``/sources``: list, add, and edit sources.
 - ``/sources/check``: open a link and list its layers and fields, before saving. The
   answer streams back as the link downloads and unzips, so the page can show how far
@@ -33,12 +34,15 @@ from src.core.database import reference_engine
 from src.reference.load import (
     CheckedLink,
     Load,
+    LoadAlreadyActiveError,
     LoadError,
     LoadsFailedError,
+    cancel_run,
     check_link,
     check_sources,
     is_layer_name,
     plan_loads,
+    queue_runs,
     run_loads,
 )
 from src.reference.models.public import LoadRun, Source, SourceCheck
@@ -95,9 +99,10 @@ class LoadRead(BaseModel):
     """The last load of one layer and state.
 
     Attributes:
+        id: The load's run id, for canceling it.
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, such as ``TX``.
-        status: ``running``, ``succeeded``, or ``failed``.
+        status: ``queued``, ``running``, ``succeeded``, ``failed``, or ``canceled``.
         stage: While running: ``downloading``, ``unzipping``, ``copying``, or ``swapping``.
         progress_done: How far along the stage is: bytes while downloading or unzipping,
             percent while copying.
@@ -106,12 +111,13 @@ class LoadRead(BaseModel):
         rows_loaded: Rows in the layer for the state after the load, once it succeeded.
         source_version: The source's version or last-updated date, once it succeeded.
         error: Why the load failed.
-        started_at: When the load started.
+        started_at: When the load started, or when it was asked for while it's queued.
         finished_at: When the load ended, or ``None`` while it's running.
     """
 
     model_config = ConfigDict(from_attributes=True)
 
+    id: int
     layer: str
     state: str
     status: str
@@ -359,7 +365,9 @@ def get_reference_engine() -> Engine:
 ReferenceEngine = Annotated[Engine, Depends(get_reference_engine)]
 
 
-def run_background_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
+def run_background_loads(
+    engine: Engine, plans: Sequence[Sequence[Load]], run_ids: Sequence[int]
+) -> None:
     """Run the requested loads in the background.
 
     Each load records its outcome in ``public.load_runs`` and logs any failure, so a
@@ -368,9 +376,10 @@ def run_background_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> Non
     Args:
         engine: Engine for the reference database.
         plans: The loads for each layer and state.
+        run_ids: Each layer and state's queued run, in the order of ``plans``.
     """
     try:
-        run_loads(engine, plans)
+        run_loads(engine, plans, run_ids)
     except LoadsFailedError as error:
         log.warning("background_load_failed", failed=error.failed, total=len(plans))
     except LoadError, httpx.HTTPError, OSError, SQLAlchemyError:
@@ -453,8 +462,9 @@ def start_loads(
     """Load a list of layer and state pairs. Returns right away; loads run in the background.
 
     Pairs that share a link, such as several states from one national file, are loaded
-    from a single download. Results are recorded in ``public.load_runs``, one row per
-    layer and state.
+    from a single download. Each pair is recorded in ``public.load_runs`` as ``queued``
+    before this answers, one row per layer and state, and the row then records how the
+    load went.
 
     Args:
         body: The layer and state pairs to load. Repeated pairs are loaded once.
@@ -465,8 +475,9 @@ def start_loads(
         The layer and state pairs being loaded.
 
     Raises:
-        HTTPException: 422 listing every pair that can't be loaded. Nothing is started
-            when any pair has a problem.
+        HTTPException: 422 listing every pair that can't be loaded, including a pair that
+            already has a queued or running load. Nothing is started when any pair has a
+            problem.
     """
     pairs = list(dict.fromkeys((item.layer, item.state) for item in body))
     problems: list[str] = []
@@ -481,8 +492,40 @@ def start_loads(
     if problems:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problems)
 
-    background_tasks.add_task(run_background_loads, engine, plans)
+    try:
+        run_ids = queue_runs(engine, plans)
+    except LoadAlreadyActiveError as error:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, error.problems) from error
+    background_tasks.add_task(run_background_loads, engine, plans, run_ids)
     return LoadsStarted(loads=[LoadRequest(layer=layer, state=state) for layer, state in pairs])
+
+
+@router.post("/loads/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED)
+def cancel_running_load(run_id: int, engine: ReferenceEngine) -> None:
+    """Cancel a queued or running load, the **Cancel** button. Returns right away.
+
+    A queued load is recorded as ``canceled`` at once and never starts. A running load
+    stops at its next download piece or progress report, or at once while a GDAL tool
+    runs, and is recorded as ``canceled``. Either way its layer's rows are unchanged. A
+    load that has started swapping finishes instead.
+
+    Args:
+        run_id: The load's ``public.load_runs`` row.
+        engine: Engine for the reference database.
+
+    Raises:
+        HTTPException: 404 when there's no such load, 409 when it isn't queued or running,
+            or has started swapping.
+    """
+    with Session(engine) as session:
+        run = session.get(LoadRun, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"There's no load {run_id}.")
+    if not cancel_run(engine, run_id):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"Load {run_id} isn't queued or running, or has started swapping.",
+        )
 
 
 @router.get("/sources")
@@ -596,9 +639,9 @@ def check_source(body: CheckRequest) -> StreamingResponse:
     """Open a link and list its layers and fields, without saving anything.
 
     A file link is downloaded into the kept downloads folder, where the load finds it, so
-    the file is downloaded only once. The answer streams back one JSON line at a time: the
-    download's progress, then the unzip's, then reading, then the result or why it
-    failed.
+    the file is downloaded only once. The answer streams back one JSON line at a time: how
+    far the download is, then how far the zip is unzipped, then reading, then the result
+    or why it failed.
 
     Args:
         body: The link to check.
