@@ -17,5 +17,9 @@ export default defineConfig({
         },
       },
     },
+    hooks: {
+      // Format the client with the project's formatter, the same way PyCharm formats it.
+      afterAllFilesWrite: "vp fmt",
+    },
   },
 });
