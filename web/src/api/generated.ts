@@ -1100,8 +1100,9 @@ export const getReferenceStartLoadsUrl = () => {
  *     The layer and state pairs being loaded.
  *
  * Raises:
- *     HTTPException: 422 listing every pair that can't be loaded. Nothing is started
- *         when any pair has a problem.
+ *     HTTPException: 422 listing every pair that can't be loaded, including a pair that
+ *         already has a queued or running load. Nothing is started when any pair has a
+ *         problem.
  * @summary Start Loads
  */
 export const referenceStartLoads = async (
@@ -1178,8 +1179,9 @@ export type ReferenceStartLoadsMutationVariables = { data: LoadRequest[] };
  *     The layer and state pairs being loaded.
  *
  * Raises:
- *     HTTPException: 422 listing every pair that can't be loaded. Nothing is started
- *         when any pair has a problem.
+ *     HTTPException: 422 listing every pair that can't be loaded, including a pair that
+ *         already has a queued or running load. Nothing is started when any pair has a
+ *         problem.
  * @summary Start Loads
  */
 export const useReferenceStartLoads = <TError = ErrorType<HTTPValidationError>, TContext = unknown>(
@@ -1240,7 +1242,8 @@ export const getReferenceCancelRunningLoadUrl = (runId: number) => {
  *     engine: Engine for the reference database.
  *
  * Raises:
- *     HTTPException: 404 when there's no such load, 409 when it isn't queued or running.
+ *     HTTPException: 404 when there's no such load, 409 when it isn't queued or running,
+ *         or has started swapping.
  * @summary Cancel Running Load
  */
 export const referenceCancelRunningLoad = async (
@@ -1312,7 +1315,8 @@ export type ReferenceCancelRunningLoadMutationVariables = { runId: number };
  *     engine: Engine for the reference database.
  *
  * Raises:
- *     HTTPException: 404 when there's no such load, 409 when it isn't queued or running.
+ *     HTTPException: 404 when there's no such load, 409 when it isn't queued or running,
+ *         or has started swapping.
  * @summary Cancel Running Load
  */
 export const useReferenceCancelRunningLoad = <

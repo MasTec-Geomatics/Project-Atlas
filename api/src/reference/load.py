@@ -55,7 +55,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -128,6 +128,9 @@ RUNNING_LOADS_LOCK = threading.Lock()
 # Seconds between a GDAL tool's checks for its load's cancel or deadline.
 STOP_CHECK_INTERVAL = 0.5
 
+# The PostgreSQL advisory lock held while a request checks and records its queued loads.
+QUEUE_LOCK_KEY = 4_120_011
+
 # Downloads kept between Check link and the load, so a file is downloaded once.
 DOWNLOADS_DIR = settings.reference_work_dir / "downloads"
 
@@ -189,6 +192,19 @@ HOST_LOAD_LIMITS = settings.reference_host_load_limits
 
 class LoadError(Exception):
     """A load failed for a reason the maintainer has to look at."""
+
+
+class LoadAlreadyActiveError(LoadError):
+    """A layer and state asked for already has a queued or running load.
+
+    Attributes:
+        problems: One message per layer and state, such as
+            ``hydro.wetlands in TX is already loading``.
+    """
+
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("; ".join(problems))
+        self.problems = problems
 
 
 class LoadCanceledError(Exception):
@@ -344,11 +360,31 @@ def queue_runs(engine: Engine, plans: Sequence[Sequence[Load]]) -> list[int]:
 
     Returns:
         Each layer and state's run id, in the order of ``plans``.
+
+    Raises:
+        LoadAlreadyActiveError: A layer and state already has a queued or running load.
+            Nothing is recorded.
     """
     with Session(engine) as session, session.begin():
-        runs = [
-            LoadRun(layer=loads[0].layer, state=loads[0].state, status="queued") for loads in plans
+        # One request at a time checks and records loads, across every API process, so two
+        # requests can't both queue the same layer and state.
+        session.execute(select(func.pg_advisory_xact_lock(QUEUE_LOCK_KEY)))
+        active = set(
+            session.execute(
+                select(LoadRun.layer, LoadRun.state).where(
+                    LoadRun.status.in_(("queued", "running"))
+                )
+            ).tuples()
+        )
+        asked = [(loads[0].layer, loads[0].state) for loads in plans]
+        loading = [
+            f"{layer} in {state} is already loading"
+            for layer, state in asked
+            if (layer, state) in active
         ]
+        if loading:
+            raise LoadAlreadyActiveError(loading)
+        runs = [LoadRun(layer=layer, state=state, status="queued") for layer, state in asked]
         session.add_all(runs)
         session.flush()
         return [run.id for run in runs]
@@ -569,6 +605,24 @@ class KeyLocks:
 download_lock = KeyLocks()
 
 
+@contextmanager
+def lock_or_cancel(lock: threading.Lock) -> Iterator[None]:
+    """Hold a lock, waiting for it in short steps so a canceled load stops waiting.
+
+    Args:
+        lock: The lock to hold, such as a download's ``download_lock``.
+
+    Raises:
+        LoadCanceledError: The load was canceled while it waited for the lock.
+    """
+    while not lock.acquire(timeout=STOP_CHECK_INTERVAL):
+        check_canceled()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 class LinkUsers:
     """Count the running loads that use each link, across every request.
 
@@ -686,13 +740,15 @@ def cancel_load(run_id: int) -> bool:
         run_id: The load's ``public.load_runs`` row.
 
     Returns:
-        ``False`` when no load with that run id is running here.
+        ``False`` when no load with that run id is running here, or it's already
+        swapping in.
     """
+    # Set under the lock, so it can't land after the load's last check before its swap.
     with RUNNING_LOADS_LOCK:
         cancel = RUNNING_LOADS.get(run_id)
-    if cancel is None:
-        return False
-    cancel.set()
+        if cancel is None:
+            return False
+        cancel.set()
     return True
 
 
@@ -841,8 +897,12 @@ def run_layer_until_deadline(
                 run.stage_source(source, source_dir)
         if not run.staged:
             raise LoadError(f"No source for {layer} in {state} had any data to load")
-        # The last chance to cancel: once the swap starts, it finishes.
-        check_canceled()
+        # The last chance to cancel: once the swap starts, it finishes. The load leaves the
+        # running loads under the same lock a cancel takes, so a cancel either lands before
+        # this check or finds no load to cancel.
+        with RUNNING_LOADS_LOCK:
+            check_canceled()
+            RUNNING_LOADS.pop(run_id, None)
         set_stage(engine, [run.run_id], "swapping")
         rows_loaded = swap(engine, layer, state, run.staged)
         source_version = "; ".join(run.versions) or None
@@ -976,7 +1036,7 @@ def download_share_file(
     Returns:
         Path to the kept file.
     """
-    with download_lock(key):
+    with lock_or_cancel(download_lock(key)):
         kept = kept_download(key)
         if kept.exists():
             if on_progress is not None:
@@ -1071,7 +1131,7 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
     Raises:
         LoadError: The link did not return the file.
     """
-    with download_lock(url):
+    with lock_or_cancel(download_lock(url)):
         kept = kept_download(url)
         version_file = kept.with_suffix(".version")
         if kept.exists():

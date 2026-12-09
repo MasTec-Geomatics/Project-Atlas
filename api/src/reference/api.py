@@ -34,6 +34,7 @@ from src.core.database import reference_engine
 from src.reference.load import (
     CheckedLink,
     Load,
+    LoadAlreadyActiveError,
     LoadError,
     LoadsFailedError,
     cancel_run,
@@ -474,8 +475,9 @@ def start_loads(
         The layer and state pairs being loaded.
 
     Raises:
-        HTTPException: 422 listing every pair that can't be loaded. Nothing is started
-            when any pair has a problem.
+        HTTPException: 422 listing every pair that can't be loaded, including a pair that
+            already has a queued or running load. Nothing is started when any pair has a
+            problem.
     """
     pairs = list(dict.fromkeys((item.layer, item.state) for item in body))
     problems: list[str] = []
@@ -490,7 +492,10 @@ def start_loads(
     if problems:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problems)
 
-    run_ids = queue_runs(engine, plans)
+    try:
+        run_ids = queue_runs(engine, plans)
+    except LoadAlreadyActiveError as error:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, error.problems) from error
     background_tasks.add_task(run_background_loads, engine, plans, run_ids)
     return LoadsStarted(loads=[LoadRequest(layer=layer, state=state) for layer, state in pairs])
 
@@ -509,14 +514,18 @@ def cancel_running_load(run_id: int, engine: ReferenceEngine) -> None:
         engine: Engine for the reference database.
 
     Raises:
-        HTTPException: 404 when there's no such load, 409 when it isn't queued or running.
+        HTTPException: 404 when there's no such load, 409 when it isn't queued or running,
+            or has started swapping.
     """
     with Session(engine) as session:
         run = session.get(LoadRun, run_id)
     if run is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"There's no load {run_id}.")
     if not cancel_run(engine, run_id):
-        raise HTTPException(status.HTTP_409_CONFLICT, f"Load {run_id} isn't queued or running.")
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"Load {run_id} isn't queued or running, or has started swapping.",
+        )
 
 
 @router.get("/sources")

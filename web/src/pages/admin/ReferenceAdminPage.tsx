@@ -323,6 +323,8 @@ export function ReferenceAdminPage() {
   // The run ids the Cancel dialog asks about, or null when it's closed.
   const [toCancel, setToCancel] = useState<number[] | null>(null);
   const [canceling, setCanceling] = useState(false);
+  // Why each load the last Cancel asked for wasn't canceled, such as `hydro.wetlands in NC: ...`.
+  const [cancelErrors, setCancelErrors] = useState<string[]>([]);
 
   const states = useReferenceListStates();
   const layers = useReferenceListLayers();
@@ -351,20 +353,7 @@ export function ReferenceAdminPage() {
   const followedKeys = [...followed.keys()];
   const active = runningKeys.length > 0 || followedKeys.some((key) => boxState(key) === "waiting");
 
-  const startLoads = useReferenceStartLoads({
-    mutation: {
-      onSuccess: async (_response, { data }) => {
-        const next = new Map(followed);
-        for (const { layer, state } of data) {
-          const key = boxKey(layer, state);
-          next.set(key, loadsByBox.get(key)?.started_at ?? null);
-        }
-        setFollowed(next);
-        setSelected(new Set());
-        await queryClient.invalidateQueries({ queryKey: getReferenceListLoadsQueryKey() });
-      },
-    },
-  });
+  const startLoads = useReferenceStartLoads();
 
   // Follow loads found running, such as after a reload, so their result shows too.
   // Set during render (React's pattern for adjusting state when data changes); it runs
@@ -474,7 +463,24 @@ export function ReferenceAdminPage() {
         }
       }
     }
-    startLoads.mutate({ data });
+    // Each box's last load start time before the request, read now: by the time the
+    // request answers, the page may already show the load it queued.
+    const before = new Map(
+      data.map(({ layer, state }) => {
+        const key = boxKey(layer, state);
+        return [key, loadsByBox.get(key)?.started_at ?? null] as const;
+      }),
+    );
+    startLoads.mutate(
+      { data },
+      {
+        onSuccess: async () => {
+          setFollowed((current) => new Map([...current, ...before]));
+          setSelected(new Set());
+          await queryClient.invalidateQueries({ queryKey: getReferenceListLoadsQueryKey() });
+        },
+      },
+    );
   }
 
   function rowName(state: string): string {
@@ -486,12 +492,27 @@ export function ReferenceAdminPage() {
 
   /**
    * Cancel the loads the dialog asked about, then close it and show their new status.
-   * A load that ended before its cancel arrived is left as it ended.
+   * A load that ended before its cancel arrived (409) is left as it ended. Any other
+   * failure is listed by layer and state, so it's clear which loads are still running.
    */
   async function cancelLoads() {
     if (toCancel === null) return;
     setCanceling(true);
-    await Promise.allSettled(toCancel.map((runId) => referenceCancelRunningLoad(runId)));
+    setCancelErrors([]);
+    const errors = await Promise.all(
+      toCancel.map(async (runId) => {
+        try {
+          await referenceCancelRunningLoad(runId);
+          return null;
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 409) return null;
+          const load = allLoads.find((item) => item.id === runId);
+          const name = load === undefined ? `Load ${runId}` : `${load.layer} in ${load.state}`;
+          return `${name}: ${errorMessages(error).join("; ")}`;
+        }
+      }),
+    );
+    setCancelErrors(errors.filter((message) => message !== null));
     setCanceling(false);
     setToCancel(null);
     await queryClient.invalidateQueries({ queryKey: getReferenceListLoadsQueryKey() });
@@ -540,6 +561,21 @@ export function ReferenceAdminPage() {
               Clear states
             </Button>
           </Group>
+
+          {cancelErrors.length > 0 && (
+            <Alert
+              color="var(--color-rust)"
+              title="These loads weren't canceled"
+              withCloseButton
+              onClose={() => setCancelErrors([])}
+            >
+              <List>
+                {cancelErrors.map((message) => (
+                  <List.Item key={message}>{message}</List.Item>
+                ))}
+              </List>
+            </Alert>
+          )}
 
           {startLoads.isError && (
             <Alert color="var(--color-rust)" title="The loads didn't start">
