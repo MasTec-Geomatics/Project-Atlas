@@ -4,6 +4,7 @@
  * Project Atlas
  * OpenAPI spec version: 0.1.0
  */
+import { useMutation, useQuery } from "@tanstack/react-query";
 import type {
   DataTag,
   DefinedInitialDataOptions,
@@ -18,11 +19,9 @@ import type {
   UseQueryOptions,
   UseQueryResult,
 } from "@tanstack/react-query";
-import { useMutation, useQuery } from "@tanstack/react-query";
 
-import type { ErrorType } from "./fetcher";
 import { customFetch } from "./fetcher";
-
+import type { ErrorType } from "./fetcher";
 export type CheckEventStage = (typeof CheckEventStage)[keyof typeof CheckEventStage];
 
 export const CheckEventStage = {
