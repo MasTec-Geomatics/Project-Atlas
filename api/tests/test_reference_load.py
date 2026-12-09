@@ -976,6 +976,23 @@ def test_server_that_never_answers_is_explained() -> None:
     )
 
 
+# What ogr2ogr printed when a provider's server never finished connecting, from a real
+# failed load during TCEQ's outage.
+CONNECT_TIMEOUT = (
+    "ERROR 1: Connection timed out after 60001 milliseconds\n"
+    "ERROR 1: Unable to open datasource `ESRIJSON:https://gisweb.tceq.texas.gov/arcgis/rest/"
+    "services/Public/Surface_Water/MapServer/2/query?where=1%3D1&f=json' "
+    "with the following drivers.\n  -> `MEM'\n"
+)
+
+
+def test_connect_timeout_is_explained_as_no_answer() -> None:
+    """A server that never finished connecting didn't answer; nothing was dropped."""
+    assert explain_gdal_error(CONNECT_TIMEOUT) == (
+        "The provider's server didn't answer. The site may be down; try the load again later."
+    )
+
+
 def test_unreadable_file_is_explained() -> None:
     """A file GDAL can't open says the link didn't give data it can read."""
     stderr = "ERROR 4: /tmp/work/dataset.shp not recognized as being in a supported file format.\n"

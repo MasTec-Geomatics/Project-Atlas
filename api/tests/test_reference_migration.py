@@ -220,6 +220,22 @@ def test_usgs_hydrography_links_are_current(reference_engine: Engine) -> None:
     assert links == [USGS_3DHP, USGS_3DHP]
 
 
+def test_usgs_hydrography_reads_the_geopackage_tables(reference_engine: Engine) -> None:
+    """Flowlines and waterbodies read the table names the 3DHP GeoPackage really holds."""
+    remigrate(reference_engine)
+    with reference_engine.connect() as connection:
+        layers = connection.execute(
+            select(Source.layer, Source.source_layer)
+            .where(Source.layer.in_(["hydro.flowlines", "hydro.waterbodies"]))
+            .order_by(Source.layer)
+        ).all()
+
+    assert [tuple(row) for row in layers] == [
+        ("hydro.flowlines", "hydro_3dhp_all_flowline"),
+        ("hydro.waterbodies", "hydro_3dhp_all_waterbody"),
+    ]
+
+
 def source_link(engine: Engine, layer: str) -> str | None:
     """Return the link of a layer's first source."""
     with engine.connect() as connection:
