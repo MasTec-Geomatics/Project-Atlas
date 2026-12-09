@@ -62,7 +62,9 @@ through these steps together, so the file is downloaded and staged once:
 3. **Swap** each state into the final table in its own transaction, using the field mapping and `keep`, and cutting at
    the state line when `clip_to_state` is set. Only that state's rows are replaced (ADR 0021).
 4. **Record** each state's run in `public.load_runs`: layer, state, status, source version, row count, error, start and
-   finish times.
+   finish times. The success record and the data swap commit together. Progress updates can resume after a database
+   disconnect while a download or copy continues. If the database remains unavailable when a run ends, Atlas logs
+   the failure and reconciles unfinished runs when the API next starts with a working database connection.
 
 If the download or staging fails, every state that uses that link is recorded as `failed`.
 
