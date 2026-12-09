@@ -43,21 +43,26 @@ last load, without downloading them, and records the answer in ``public.source_c
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
 import time
+import traceback
 import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
@@ -95,7 +100,7 @@ from sqlalchemy import (
 from sqlalchemy import column as sql_column
 from sqlalchemy import table as sql_table
 from sqlalchemy.dialects.postgresql import distinct_on
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, TimeoutError
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateView, DropView
 
@@ -111,7 +116,9 @@ STAGING_SCHEMA = "staging"
 # Connect and read timeouts. Read is per chunk, so large downloads are not cut off. A
 # server that keeps sending a little at a time is stopped by the load's deadline instead.
 DOWNLOAD_TIMEOUT_SECONDS = 60.0
-DOWNLOAD_TIMEOUT = httpx.Timeout(DOWNLOAD_TIMEOUT_SECONDS)
+DOWNLOAD_ATTEMPTS = 4
+MAX_RETRY_DELAY = 120
+RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 
 # When the running load has to finish, from ``time.monotonic()``. Set by ``run_layer`` for
 # its thread. Downloads and GDAL tools outside a load get their own deadline.
@@ -192,6 +199,48 @@ HOST_LOAD_LIMITS = settings.reference_host_load_limits
 
 class LoadError(Exception):
     """A load failed for a reason the maintainer has to look at."""
+
+    def __init__(self, message: str, *, category: str = "invalid_source_definition") -> None:
+        super().__init__(message)
+        self.category = category
+
+
+class LoadDeadlineError(LoadError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, category="load_deadline_exceeded")
+
+
+class ProviderRequestError(LoadError):
+    def __init__(self, error: httpx.HTTPError) -> None:
+        self.status: int | None = None
+        if isinstance(error, httpx.HTTPStatusError):
+            self.status = error.response.status_code
+            category, message = provider_status(self.status)
+            message = f"{message} (HTTP {self.status})."
+        elif isinstance(error, httpx.TimeoutException):
+            category, message = "provider_timeout", "The provider request timed out."
+        elif isinstance(error, (httpx.UnsupportedProtocol, httpx.LocalProtocolError)):
+            category = "invalid_source_definition"
+            message = "The provider URL could not be used. Check the source link."
+        elif isinstance(error, (httpx.DecodingError, httpx.TooManyRedirects)):
+            category = "invalid_source_response"
+            message = "The provider returned an unreadable response."
+        else:
+            category = "connection_failure"
+            message = "The provider connection failed. Check connectivity and TLS settings."
+        super().__init__(message, category=category)
+
+
+def provider_status(status: int) -> tuple[str, str]:
+    if status in {401, 403}:
+        return "authorization_failure", "The provider denied access. Check the access requirements"
+    if status == 429:
+        return "rate_limited", "The provider is rate limiting requests. Try again later"
+    if status in {408, 504}:
+        return "provider_timeout", "The provider request timed out"
+    if status >= 500:
+        return "provider_unavailable", "The provider returned a server error. Try again later"
+    return "invalid_source_definition", "The provider rejected the request. Check the source link"
 
 
 class LoadAlreadyActiveError(LoadError):
@@ -333,7 +382,7 @@ def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
         Load(
             layer=layer,
             state=state,
-            url=fill(source.download_url, state),
+            url=source_url(fill(source.download_url, state)),
             access_type=source.access_type,
             format=source.format,
             source_layer=None if source.source_layer is None else fill(source.source_layer, state),
@@ -464,7 +513,7 @@ def queue_each(
         try:
             [run_of[id(loads)]] = queue_runs(engine, [loads])
         except SQLAlchemyError as error:
-            log.exception("load_not_started", layer=layer, state=state)
+            log.error("load_not_started", layer=layer, state=state, **failure_details(error))
             errors[id(loads)] = f"{layer} in {state} failed: {readable_error(error)}"
     return run_of
 
@@ -500,6 +549,17 @@ def run_plan(engine: Engine, loads: Sequence[Load], run_id: int) -> None:
 def load_hosts(loads: Sequence[Load]) -> list[str]:
     """Return the provider servers a layer and state's loads read from, in name order."""
     return sorted({urlparse(load.url).hostname or "" for load in loads})
+
+
+def source_url(url: str) -> str:
+    """Validate a provider URL without changing the source query or path."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme in {"http", "https"} and parsed.hostname and parsed.port != 0:
+            return url
+    except ValueError as error:
+        raise LoadError("The provider URL is invalid. Check the source link.") from error
+    raise LoadError("The source must have an HTTP or HTTPS URL with a hostname.")
 
 
 def host_limit(host: str) -> int:
@@ -615,9 +675,13 @@ def lock_or_cancel(lock: threading.Lock) -> Iterator[None]:
     Raises:
         LoadCanceledError: The load was canceled while it waited for the lock.
     """
-    while not lock.acquire(timeout=STOP_CHECK_INTERVAL):
-        check_canceled()
+    ends = deadline()
+    while True:
+        check_load_deadline(ends)
+        if lock.acquire(timeout=min(STOP_CHECK_INTERVAL, max(0, ends - time.monotonic()))):
+            break
     try:
+        check_load_deadline(ends)
         yield
     finally:
         lock.release()
@@ -675,21 +739,86 @@ class LinkUsers:
 LINKS = LinkUsers()
 
 
+def is_database_connectivity_error(error: BaseException) -> bool:
+    """Identify connection or pool failures rather than errors executing valid SQL."""
+    if isinstance(error, TimeoutError):
+        return True
+    if not isinstance(error, DBAPIError):
+        return False
+    sqlstate = getattr(error.orig, "sqlstate", "") or ""
+    return (
+        error.connection_invalidated
+        or sqlstate.startswith("08")
+        or sqlstate in {"57P01", "57P02", "57P03"}
+        or (isinstance(error, OperationalError) and not sqlstate)
+    )
+
+
+def failure_category(error: BaseException) -> str:
+    if isinstance(error, LoadCanceledError):
+        return "user_cancellation"
+    if isinstance(error, LoadError):
+        return error.category
+    if is_database_connectivity_error(error):
+        return "database_connectivity_failure"
+    if isinstance(error, SQLAlchemyError):
+        return "database_processing_failure"
+    if isinstance(error, (zipfile.BadZipFile, json.JSONDecodeError)):
+        return "invalid_source_response"
+    if isinstance(error, httpx.HTTPError):
+        return ProviderRequestError(error).category
+    if isinstance(error, httpx.InvalidURL):
+        return "invalid_source_definition"
+    return "unexpected_application_failure"
+
+
+def redact_source_links(message: str) -> str:
+    """Remove URL paths, user information and query values from diagnostics."""
+    return re.sub(r"""https?://[^\s`'"<>]+""", "[source URL]", message, flags=re.IGNORECASE)
+
+
 def readable_error(error: BaseException) -> str:
-    """Return the message to show for a failed load.
-
-    A database error shows only the database's own first line, such as ``numeric field
-    overflow``, without the SQL statement it ran.
-
-    Args:
-        error: What the load raised.
-
-    Returns:
-        The message to show on the admin page.
-    """
+    """Return an actionable message without emitting connection details or SQL."""
+    if is_database_connectivity_error(error):
+        return "The reference database connection failed. Check connectivity and TLS configuration."
     if isinstance(error, DBAPIError) and error.orig is not None:
-        return str(error.orig).splitlines()[0]
-    return str(error) or repr(error)
+        # Keep PostgreSQL's primary description, excluding query details and input values.
+        diagnostic = getattr(error.orig, "diag", None)
+        primary = getattr(diagnostic, "message_primary", None)
+        if primary and getattr(error.orig, "sqlstate", None) not in {"P0001"}:
+            return (
+                "The reference database rejected a processing operation. Check the database logs."
+            )
+        return redact_source_links((primary or str(error.orig)).split("\n", 1)[0])
+    if isinstance(error, httpx.HTTPError):
+        return str(ProviderRequestError(error))
+    if isinstance(error, httpx.InvalidURL):
+        return "The provider URL is invalid. Check the source link."
+    if isinstance(error, (zipfile.BadZipFile, json.JSONDecodeError)):
+        return "The provider returned malformed data. Check the source link."
+    if isinstance(error, (LoadError, LoadCanceledError)):
+        return redact_source_links(str(error))
+    if isinstance(error, SQLAlchemyError):
+        return "The reference database could not process the operation."
+    return "The loader encountered an unexpected error. Check the API log for the run."
+
+
+def failure_details(error: BaseException) -> dict[str, Any]:
+    """Provide diagnostic context without logging raw exceptions or request URLs."""
+    frames = traceback.extract_tb(error.__traceback__)
+    details: dict[str, Any] = {
+        "error_category": failure_category(error),
+        "error": readable_error(error),
+        "error_type": type(error).__name__,
+    }
+    if frames:
+        details["error_location"] = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}"
+    if isinstance(error, ProviderRequestError):
+        details["http_status"] = error.status
+        details["cause_type"] = type(error.__cause__).__name__
+    if isinstance(error, DBAPIError):
+        details["sqlstate"] = getattr(error.orig, "sqlstate", None)
+    return details
 
 
 def deadline() -> float:
@@ -778,6 +907,7 @@ class LayerRun:
         self.staged: list[tuple[Load, str]] = []
         self.downloaded: list[tuple[str, str]] = []
         self.versions: list[str] = []
+        self.progress_unavailable = False
 
     def record(self, stage_name: str, done: int | None, total: int | None) -> None:
         """Record the stage the load is in and how far along it is.
@@ -786,7 +916,21 @@ class LayerRun:
             LoadCanceledError: The load was canceled.
         """
         check_canceled()
-        record_progress(self.engine, [self.run_id], stage_name, done, total)
+        try:
+            record_progress(self.engine, [self.run_id], stage_name, done, total)
+        except SQLAlchemyError as error:
+            if not is_database_connectivity_error(error):
+                raise
+            if not self.progress_unavailable:
+                log.warning(
+                    "load_progress_unavailable",
+                    run_id=self.run_id,
+                    stage=stage_name,
+                    error_type=type(error).__name__,
+                )
+            self.progress_unavailable = True
+        else:
+            self.progress_unavailable = False
 
     def stage_source(self, source: Load, source_dir: Path) -> None:
         """Download or open one source and stage it, or each of its county files.
@@ -866,7 +1010,7 @@ def run_layer_until_deadline(
 ) -> list[tuple[str, str]]:
     """Run ``run_layer``'s steps, with ``LOAD_DEADLINE`` already set for this load."""
     layer, state = loads[0].layer, loads[0].state
-    run_log = log.bind(layer=layer, state=state, run_id=run_id)
+    run_log = log.bind(layer=layer, state=state, run_id=run_id, providers=load_hosts(loads))
     # Registered before the load is marked running, so a cancel always finds it.
     cancel = threading.Event()
     with RUNNING_LOADS_LOCK:
@@ -874,15 +1018,15 @@ def run_layer_until_deadline(
     try:
         started = start_run(engine, run_id)
     except SQLAlchemyError as error:
-        run_log.exception("load_not_started")
+        run_log.error("load_not_started", **failure_details(error))
         with RUNNING_LOADS_LOCK:
             RUNNING_LOADS.pop(run_id, None)
         # Recorded, so the page doesn't show a queued load that no worker will run. When the
         # database is down this fails too, and the API's next start records it instead.
         try:
             finish_run(engine, run_id, status="failed", error=readable_error(error))
-        except SQLAlchemyError:
-            run_log.exception("load_failure_not_recorded")
+        except SQLAlchemyError as recording_error:
+            run_log.error("load_failure_not_recorded", **failure_details(recording_error))
         raise
     if not started:
         with RUNNING_LOADS_LOCK:
@@ -907,34 +1051,35 @@ def run_layer_until_deadline(
         # running loads under the same lock a cancel takes, so a cancel either lands before
         # this check or finds no load to cancel.
         with RUNNING_LOADS_LOCK:
-            check_canceled()
+            check_load_deadline(deadline())
             RUNNING_LOADS.pop(run_id, None)
         set_stage(engine, [run.run_id], "swapping")
-        rows_loaded = swap(engine, layer, state, run.staged)
         source_version = "; ".join(run.versions) or None
-        finish_run(
-            engine,
-            run.run_id,
-            status="succeeded",
-            source_version=source_version,
-            rows_loaded=rows_loaded,
-        )
-        run_log.info("load_succeeded", rows_loaded=rows_loaded, source_version=source_version)
+        with engine.begin() as connection:
+            rows_loaded = swap(connection, layer, state, run.staged)
+            finalize_run(
+                connection,
+                run.run_id,
+                status="succeeded",
+                source_version=source_version,
+                rows_loaded=rows_loaded,
+            )
+        run_log.info("load_succeeded", rows_loaded=rows_loaded)
     except LoadCanceledError:
-        run_log.info("load_canceled")
+        run_log.info("load_canceled", error_category="user_cancellation")
         try:
             finish_run(engine, run.run_id, status="canceled")
-        except SQLAlchemyError:
-            run_log.exception("load_cancel_not_recorded")
+        except SQLAlchemyError as recording_error:
+            run_log.error("load_cancel_not_recorded", **failure_details(recording_error))
         raise
     except BaseException as error:
         # BaseException so Ctrl+C is recorded too, instead of leaving a 'running' row.
         # Logged first: when the database is down, recording the failure fails too.
-        run_log.exception("load_failed")
+        run_log.error("load_failed", **failure_details(error))
         try:
             finish_run(engine, run.run_id, status="failed", error=readable_error(error))
-        except SQLAlchemyError:
-            run_log.exception("load_failure_not_recorded")
+        except SQLAlchemyError as recording_error:
+            run_log.error("load_failure_not_recorded", **failure_details(recording_error))
         raise
     finally:
         LOAD_CANCEL.reset(cancel_token)
@@ -942,8 +1087,8 @@ def run_layer_until_deadline(
             RUNNING_LOADS.pop(run_id, None)
         try:
             drop_staged(engine, {name for _, name in run.staged})
-        except SQLAlchemyError:
-            run_log.exception("staging_tables_not_dropped")
+        except SQLAlchemyError as recording_error:
+            run_log.error("staging_tables_not_dropped", **failure_details(recording_error))
     return run.downloaded
 
 
@@ -1010,7 +1155,7 @@ def share_datasets(
     if load.file_name is None or load.source_layer is None:
         raise LoadError(f"A share source for {load.layer} needs a file name and a layer name")
     try:
-        with open_share(load.url, DOWNLOAD_TIMEOUT) as share:
+        with load_share(load.url) as share:
             for name, county in matching_files(share, load.file_name):
                 key = share_key(load.url, name)
                 downloaded = download_share_file(
@@ -1025,7 +1170,128 @@ def share_datasets(
                 county_load = replace(load, source_layer=None)
                 yield county_load, None if dataset is None else str(dataset), key
     except ShareError as error:
-        raise LoadError(str(error)) from error
+        raise LoadError(str(error), category="invalid_source_response") from error
+
+
+def check_load_deadline(ends: float) -> None:
+    check_canceled()
+    if time.monotonic() >= ends:
+        raise LoadDeadlineError(too_long_message())
+
+
+def retry_after(value: str | None) -> float:
+    if value is None:
+        return 0
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        date = parsedate_to_datetime(value)
+    except ValueError, OverflowError:
+        return 0
+    return max(0, (date - datetime.now(UTC)).total_seconds()) if date.tzinfo else 0
+
+
+def wait_to_retry(delay: float, ends: float) -> None:
+    cancel = LOAD_CANCEL.get()
+    remaining = min(delay, max(0, ends - time.monotonic()))
+    if cancel is None:
+        time.sleep(remaining)
+    else:
+        cancel.wait(remaining)
+    check_load_deadline(ends)
+
+
+def retry_request[T](request: Callable[[float], T], ends: float) -> T:
+    """Retry a provider read within the time available to this load."""
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        check_load_deadline(ends)
+        try:
+            result = request(ends)
+        except httpx.InvalidURL as error:
+            raise LoadError("The provider URL is invalid. Check the source link.") from error
+        except httpx.HTTPError as error:
+            check_load_deadline(ends)
+            if isinstance(error, httpx.HTTPStatusError):
+                status = error.response.status_code
+                retryable = status in RETRYABLE_STATUS
+                minimum_delay = retry_after(error.response.headers.get("retry-after"))
+            else:
+                retryable = isinstance(
+                    error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+                )
+                # TLS verification failures require a configuration or provider fix.
+                cause: BaseException | None = error
+                while cause is not None:
+                    if isinstance(cause, ssl.SSLCertVerificationError):
+                        retryable = False
+                        break
+                    cause = cause.__cause__
+                minimum_delay = 0
+            if not retryable or attempt == DOWNLOAD_ATTEMPTS - 1 or minimum_delay > MAX_RETRY_DELAY:
+                raise ProviderRequestError(error) from error
+            interval = 2**attempt
+            delay = max(minimum_delay, random.uniform(interval / 2, interval))  # noqa: S311
+            wait_to_retry(delay, ends)
+        else:
+            check_load_deadline(ends)
+            return result
+    raise AssertionError("A request should succeed or raise on its final attempt")
+
+
+def request_timeout(ends: float) -> httpx.Timeout:
+    return httpx.Timeout(min(DOWNLOAD_TIMEOUT_SECONDS, max(ends - time.monotonic(), 0.001)))
+
+
+@contextmanager
+def load_share(url: str) -> Iterator[Share]:
+    """Open the listing with a fresh session on each retry."""
+    ends = deadline()
+    with ExitStack() as stack:
+        token = LOAD_DEADLINE.set(ends)
+        stack.callback(LOAD_DEADLINE.reset, token)
+
+        def connect(ends: float) -> Share:
+            with ExitStack() as attempt:
+                stopper = attempt.enter_context(DownloadStopper(ends))
+                share = attempt.enter_context(open_share(url, request_timeout(ends), stopper.trace))
+                stack.enter_context(attempt.pop_all())
+                return share
+
+        yield retry_request(connect, ends)
+
+
+def keep_download(
+    kept: Path,
+    transfer: Callable[[Path, float], str | None],
+    *,
+    expect_zip: bool,
+    version_file: Path | None = None,
+) -> str | None:
+    """Publish a download only after its full body and metadata are written."""
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    unfinished = kept.with_suffix(".part")
+
+    def attempt(ends: float) -> str | None:
+        try:
+            return transfer(unfinished, ends)
+        except BaseException:
+            unfinished.unlink(missing_ok=True)
+            raise
+
+    try:
+        result = retry_request(attempt, deadline())
+        if expect_zip and not zipfile.is_zipfile(unfinished):
+            raise LoadError(
+                "The provider did not return a valid ZIP archive.",
+                category="invalid_source_response",
+            )
+        if version_file is not None:
+            version_file.write_text(result or "")
+        unfinished.replace(kept)
+        return result
+    finally:
+        unfinished.unlink(missing_ok=True)
 
 
 def download_share_file(
@@ -1044,21 +1310,21 @@ def download_share_file(
     """
     with lock_or_cancel(download_lock(key)):
         kept = kept_download(key)
-        if kept.exists():
+        expect_zip = name.lower().endswith(".zip")
+        if kept.exists() and (not expect_zip or zipfile.is_zipfile(kept)):
             if on_progress is not None:
                 size = kept.stat().st_size
                 on_progress(size, size)
             return kept
 
-        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        unfinished = kept.with_suffix(".part")
-        try:
-            with stream_file(share, name) as response:
+        def transfer(unfinished: Path, ends: float) -> None:
+            with (
+                DownloadStopper(ends) as stopper,
+                stream_file(share, name, request_timeout(ends), stopper.trace) as response,
+            ):
                 write_download(response, unfinished, on_progress)
-        except BaseException:
-            unfinished.unlink(missing_ok=True)
-            raise
-        unfinished.rename(kept)
+
+        keep_download(kept, transfer, expect_zip=expect_zip)
         return kept
 
 
@@ -1100,7 +1366,9 @@ def open_dataset(
         return SERVICE_PREFIXES.get(load.format, "") + load.url, None
     suffix = DATASET_SUFFIXES.get(load.format)
     if suffix is None:
-        raise LoadError(f"Files in format '{load.format}' can't be loaded")
+        raise LoadError(
+            f"Files in format '{load.format}' can't be loaded", category="unsupported_data_format"
+        )
     downloaded, source_version = download(load.url, for_stage(progress, "downloading"))
     dataset = find_dataset(
         downloaded, work_dir, [suffix], load.url, for_stage(progress, "unzipping")
@@ -1140,48 +1408,34 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
     with lock_or_cancel(download_lock(url)):
         kept = kept_download(url)
         version_file = kept.with_suffix(".version")
-        if kept.exists():
+        expect_zip = link_suffix(url).lower() == ".zip"
+        if kept.exists() and (not expect_zip or zipfile.is_zipfile(kept)):
             if on_progress is not None:
                 size = kept.stat().st_size
                 on_progress(size, size)
-            version = version_file.read_text() if version_file.exists() else ""
-            return kept, version or None
+            cached_version = version_file.read_text() if version_file.exists() else ""
+            return kept, cached_version or None
 
-        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        unfinished = kept.with_suffix(".part")
-        ends = deadline()
-        # No single wait for the server runs past the deadline, so a server that sends
-        # nothing at all is stopped at the deadline too, not after the read timeout.
-        timeout = httpx.Timeout(min(DOWNLOAD_TIMEOUT_SECONDS, max(ends - time.monotonic(), 0.1)))
-        try:
+        def transfer(unfinished: Path, ends: float) -> str | None:
             with (
-                DownloadStopper() as stopper,
-                httpx.Client(timeout=timeout, follow_redirects=True) as client,
-                client.stream("GET", url, extensions={"trace": stopper.trace}) as response,
+                DownloadStopper(ends) as stopper,
+                httpx.Client(timeout=request_timeout(ends), follow_redirects=True) as client,
+                client.stream(
+                    "GET",
+                    url,
+                    headers={"Accept-Encoding": "identity"},
+                    extensions={"trace": stopper.trace},
+                ) as response,
             ):
-                if response.is_error:
-                    raise LoadError(f"Download failed: HTTP {response.status_code} from {url}")
+                response.raise_for_status()
                 source_version = response.headers.get("last-modified") or response.headers.get(
                     "etag"
                 )
                 write_download(response, unfinished, on_progress)
-        except httpx.TimeoutException as error:
-            unfinished.unlink(missing_ok=True)
-            if time.monotonic() >= ends:
-                raise LoadError(too_long_message()) from error
-            raise
-        except httpx.HTTPError:
-            unfinished.unlink(missing_ok=True)
-            # A canceled load closes the connection, which ends the request with an error.
-            check_canceled()
-            raise
-        except BaseException:
-            unfinished.unlink(missing_ok=True)
-            raise
+            return source_version
 
-        version_file.write_text(source_version or "")
-        unfinished.rename(kept)
-        return kept, source_version
+        version = keep_download(kept, transfer, expect_zip=expect_zip, version_file=version_file)
+        return kept, version
 
 
 # The httpx trace steps that hand over a connection's socket: once it opens, and again
@@ -1190,28 +1444,28 @@ SOCKET_EVENTS = ("connection.connect_tcp.complete", "connection.start_tls.comple
 
 
 class DownloadStopper:
-    """Close a download's connection when its load is canceled.
+    """Close a download's connection when its load is canceled or expires.
 
     A provider can take minutes to send even the response headers, and nothing checks for
     a cancel while the download waits for them. Closing the connection ends that wait at
     once, with an error the download turns into ``LoadCanceledError``.
 
-    Used as ``with DownloadStopper() as stopper:`` around the request, with
+    Used as ``with DownloadStopper(ends) as stopper:`` around the request, with
     ``stopper.trace`` as the request's ``trace`` extension, which hands it each
     connection's socket as it opens. A thread checks the load's cancel every
     ``STOP_CHECK_INTERVAL`` seconds.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, ends: float) -> None:
         self._cancel = LOAD_CANCEL.get()
+        self._ends = ends
         self._sockets: list[socket.socket] = []
         self._lock = threading.Lock()
         self._finished = threading.Event()
         self._watcher = threading.Thread(target=self._watch, daemon=True)
 
     def __enter__(self) -> DownloadStopper:
-        if self._cancel is not None:
-            self._watcher.start()
+        self._watcher.start()
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -1237,13 +1491,20 @@ class DownloadStopper:
             return
         with self._lock:
             self._sockets.append(opened)
-        if self._cancel is not None and self._cancel.is_set():
+        if self._stopped():
             self._close()
+
+    def _stopped(self) -> bool:
+        return time.monotonic() >= self._ends or (
+            self._cancel is not None and self._cancel.is_set()
+        )
 
     def _watch(self) -> None:
         """Close the connections once the load is canceled."""
-        while not self._finished.wait(STOP_CHECK_INTERVAL):
-            if self._cancel is not None and self._cancel.is_set():
+        while not self._finished.wait(
+            min(STOP_CHECK_INTERVAL, max(0, self._ends - time.monotonic()))
+        ):
+            if self._stopped():
                 self._close()
                 return
 
@@ -1264,6 +1525,16 @@ def write_download(response: httpx.Response, path: Path, on_progress: Counted | 
         on_progress: Called about once a second with the bytes downloaded and the total,
             and once when the download is complete.
     """
+    if response.status_code == 206 or "content-range" in response.headers:
+        raise LoadError(
+            "The provider sent a partial file without a range request.",
+            category="invalid_source_response",
+        )
+    if response.headers.get("content-type", "").lower().startswith("text/html"):
+        raise LoadError(
+            "The provider sent a web page in place of the data file.",
+            category="invalid_source_response",
+        )
     length = response.headers.get("content-length")
     total = int(length) if length is not None and length.isdigit() else None
     reported_at = time.monotonic()
@@ -1272,11 +1543,17 @@ def write_download(response: httpx.Response, path: Path, on_progress: Counted | 
         for chunk in response.iter_raw():
             check_canceled()
             if time.monotonic() > ends:
-                raise LoadError(too_long_message())
+                raise LoadDeadlineError(too_long_message())
             file.write(chunk)
             if on_progress is not None and time.monotonic() - reported_at >= PROGRESS_INTERVAL:
                 on_progress(response.num_bytes_downloaded, total)
                 reported_at = time.monotonic()
+    if (
+        total is not None
+        and response.num_bytes_downloaded != total
+        and response.headers.get("content-encoding", "identity") == "identity"
+    ):
+        raise httpx.RemoteProtocolError("The response ended before the declared Content-Length")
     if on_progress is not None:
         on_progress(response.num_bytes_downloaded, total)
 
@@ -1320,6 +1597,11 @@ def find_dataset(
             outside the folder it's unzipped into.
     """
     if not zipfile.is_zipfile(downloaded):
+        if link_suffix(url).lower() == ".zip":
+            raise LoadError(
+                "The provider did not return a valid ZIP archive.",
+                category="invalid_source_response",
+            )
         linked = work_dir / f"dataset{link_suffix(url) or suffixes[0]}"
         linked.symlink_to(downloaded)
         return linked
@@ -1351,6 +1633,7 @@ def unzip(archive_path: Path, folder: Path, on_progress: Counted | None = None) 
     """
     folder.mkdir(parents=True, exist_ok=True)
     inside = folder.resolve()
+    ends = deadline()
     with zipfile.ZipFile(archive_path) as archive:
         members = archive.infolist()
         total = sum(member.file_size for member in members)
@@ -1366,6 +1649,7 @@ def unzip(archive_path: Path, folder: Path, on_progress: Counted | None = None) 
             target.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(member) as source, target.open("wb") as destination:
                 while chunk := source.read(UNZIP_CHUNK_SIZE):
+                    check_load_deadline(ends)
                     destination.write(chunk)
                     done += len(chunk)
                     if on_progress is not None and (
@@ -1409,9 +1693,9 @@ def stage(
     database_password = url.password
     # make_conninfo quotes any value with spaces, such as a certificate path, the way libpq
     # reads it. The password stays out of it and goes in PGPASSWORD instead.
-    tls = {name: value for name, value in url.query.items() if isinstance(value, str)}
+    options = {name: value for name, value in url.query.items() if isinstance(value, str)}
     connection = "PG:" + make_conninfo(
-        host=url.host, port=url.port or 5432, dbname=url.database, user=url.username, **tls
+        host=url.host, port=url.port or 5432, dbname=url.database, user=url.username, **options
     )
     source_layer = [] if load.source_layer is None else [load.source_layer]
     inside = [] if extent is None else ["-spat", *map(str, extent), "-spat_srs", "EPSG:4326"]
@@ -1468,33 +1752,76 @@ GDAL_LOW_SPEED_LIMIT = "1"
 # GDAL error lines that are never the reason a load failed.
 GDAL_NOISE = ("cannot open shared object file",)
 
-# Errors with a known cause, and what to tell people instead.
-GDAL_EXPLANATIONS: list[tuple[tuple[str, ...], str]] = [
+# Known CPL and libcurl diagnostics, in order of specificity.
+GDAL_EXPLANATIONS: list[tuple[tuple[str, ...], str, str]] = [
     (
-        ("reset by server", "Connection reset", "Operation timed out"),
+        (
+            "ssl syscall error",
+            "server closed the connection unexpectedly",
+            "connection to server",
+            "unable to establish pg connection",
+            "pgconnectdb",
+            "ssl connection has been closed",
+        ),
+        "database_connectivity_failure",
+        "GDAL lost or could not open the reference database connection. "
+        "Check connectivity and TLS configuration.",
+    ),
+    (
+        ("copy statement failed", "insert feature failed", "pgexec", "pqexec", "sql command"),
+        "database_processing_failure",
+        "The reference database rejected data during GDAL staging. Check the database logs.",
+    ),
+    (
+        (
+            "missing 'features' member",
+            "failed to read esrijson",
+            "json parsing error",
+            "unexpected content type",
+            "serviceexception",
+        ),
+        "invalid_source_response",
+        "The provider returned an invalid geospatial response. "
+        "Use Check link to inspect the source.",
+    ),
+    (
+        ("reset by server", "connection reset", "empty reply from server"),
+        "connection_failure",
         "The provider's server dropped the connection partway through. "
         "This is usually temporary; try the load again later.",
     ),
     (
-        # curl prints "Connection timed out" only while it is still connecting, so the
-        # server never answered.
-        ("Failed to connect", "Could not connect", "Couldn't connect", "Connection timed out"),
+        ("connection timed out",),
+        "provider_timeout",
         "The provider's server didn't answer. The site may be down; try the load again later.",
     ),
     (
-        ("Could not resolve host", "Couldn't resolve host"),
+        ("operation timed out", "operation too slow"),
+        "provider_timeout",
+        "The provider stopped responding before its request completed. Try again later.",
+    ),
+    (
+        ("failed to connect", "could not connect", "couldn't connect"),
+        "connection_failure",
+        "The provider's server didn't answer. The site may be down; try the load again later.",
+    ),
+    (
+        ("could not resolve host", "couldn't resolve host"),
+        "connection_failure",
         "The provider's server couldn't be found. Check the link, or try again later.",
     ),
     (
-        ("HTTP error code : 5", "HTTP error code: 5"),
-        "The provider's server had an error. This is usually temporary; try the load again later.",
-    ),
-    (
-        ("not recognized as being in a supported file format", "Unable to open datasource"),
+        ("not recognized as being in a supported file format", "unable to open datasource"),
+        "invalid_source_response",
         "The link didn't give data that can be read. Open it with Check link to see what "
         "it returns.",
     ),
 ]
+GDAL_HTTP_STATUS = re.compile(r"HTTP(?: response| error)? code\s*:\s*(\d{3})", re.IGNORECASE)
+GDAL_MISSING_LAYER = re.compile(
+    r"couldn.t fetch requested layer|layer .* not found|no such layer", re.IGNORECASE
+)
+GDAL_MISSING_FIELD = re.compile(r"field .* not found", re.IGNORECASE)
 
 
 def run_gdal(
@@ -1538,9 +1865,9 @@ def run_gdal(
         "GDAL_HTTP_LOW_SPEED_TIME": GDAL_LOW_SPEED_TIME,
         "GDAL_HTTP_LOW_SPEED_LIMIT": GDAL_LOW_SPEED_LIMIT,
     }
-    seconds_left = deadline() - time.monotonic()
-    if seconds_left <= 0:
-        raise LoadError(too_long_message())
+    ends = deadline()
+    check_load_deadline(ends)
+    seconds_left = ends - time.monotonic()
     progress = [] if on_progress is None else ["-progress"]
 
     # Output goes to files, so a tool that prints a lot can't fill a pipe and stop.
@@ -1565,8 +1892,10 @@ def run_gdal(
         errors.seek(0)
         error_text = errors.read().decode(errors="replace")
     stopper.raise_if_stopped()
-    if exit_code != 0:
-        raise LoadError(explain_gdal_error(error_text))
+    check_load_deadline(ends)
+    errors_found = gdal_error_lines(error_text)
+    if exit_code != 0 or errors_found:
+        raise gdal_failure(errors_found)
     return printed
 
 
@@ -1634,36 +1963,44 @@ class ToolStopper:
         if self.canceled.is_set():
             raise LoadCanceledError("The load was canceled.")
         if self.timed_out.is_set():
-            raise LoadError(too_long_message())
+            raise LoadDeadlineError(too_long_message())
+
+
+def gdal_error_lines(stderr: str) -> list[str]:
+    return [
+        line.split(":", 1)[1].strip().split(" with the following drivers", 1)[0]
+        for line in stderr.splitlines()
+        if line.startswith("ERROR")
+        and ":" in line
+        and not any(noise in line for noise in GDAL_NOISE)
+    ]
+
+
+def gdal_failure(errors: list[str]) -> LoadError:
+    message = " ".join(errors)
+    if status := GDAL_HTTP_STATUS.search(message):
+        code = int(status[1])
+        category, explanation = provider_status(code)
+        return LoadError(f"{explanation} (HTTP {code}).", category=category)
+    if GDAL_MISSING_LAYER.search(message):
+        return LoadError(
+            "The configured source layer was not found. Use Check link to list available layers.",
+            category="missing_source_layer",
+        )
+    if GDAL_MISSING_FIELD.search(message):
+        return LoadError(redact_source_links(message), category="missing_source_field")
+    for causes, category, explanation in GDAL_EXPLANATIONS:
+        if any(cause in message.lower() for cause in causes):
+            return LoadError(explanation, category=category)
+    return LoadError(
+        "GDAL could not process the dataset. Check the source link, layer and format.",
+        category="unexpected_application_failure",
+    )
 
 
 def explain_gdal_error(stderr: str) -> str:
-    """Turn what a GDAL tool printed when it failed into a message people can read.
-
-    GDAL lists every driver it tried and warns about libraries it didn't need, so only
-    its ``ERROR`` lines are kept. Errors with a known cause are explained in plain words.
-
-    Args:
-        stderr: What the tool printed to standard error.
-
-    Returns:
-        The message to show on the admin page.
-    """
-    errors = [
-        line.split(":", 1)[1].strip()
-        for line in stderr.splitlines()
-        if line.startswith("ERROR") and ":" in line
-    ]
-    errors = [
-        error.split(" with the following drivers")[0]
-        for error in errors
-        if not any(noise in error for noise in GDAL_NOISE)
-    ]
-    message = " ".join(errors)
-    for causes, explanation in GDAL_EXPLANATIONS:
-        if any(cause in message for cause in causes):
-            return explanation
-    return message or stderr.strip() or "The GDAL tool failed without saying why."
+    """Turn GDAL's diagnostics into a message for the administration interface."""
+    return str(gdal_failure(gdal_error_lines(stderr)))
 
 
 def read_progress(output: IO[bytes], on_progress: Counted) -> str:
@@ -1798,7 +2135,8 @@ def staged_rows(
     if missing:
         raise LoadError(
             f"A source for {load.layer} has no fields {missing}. "
-            f"The provider may have renamed them; the layer was not touched."
+            f"The provider may have renamed them; the layer was not touched.",
+            category="missing_source_field",
         )
     kept: list[ColumnElement[bool]] = [
         staged.c[field].in_(values) for field, values in keep.items()
@@ -1831,14 +2169,14 @@ def staged_rows(
     )
 
 
-def swap(engine: Engine, layer: str, state: str, staged: Sequence[tuple[Load, str]]) -> int:
+def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[Load, str]]) -> int:
     """Replace the state's rows in a layer with its staged sources, in one transaction.
 
     The layer table is created the first time, and any new provider field is added as a
     column. The state's view, such as ``energy.pipelines_tx``, is created or replaced.
 
     Args:
-        engine: Engine for the reference database.
+        connection: Open transaction for the swap and success record.
         layer: Layer name, such as ``energy.pipelines``.
         state: Two-letter state code, such as ``TX``.
         staged: Each load and the name of the table it was staged into.
@@ -1850,33 +2188,32 @@ def swap(engine: Engine, layer: str, state: str, staged: Sequence[tuple[Load, st
         LoadError: A kept field is missing, or the state's outline is needed and not
             loaded.
     """
-    with engine.begin() as connection:
-        # One swap of a layer at a time, so two states loading at once don't both create
-        # the table or add the same column. Released when the transaction ends.
-        connection.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
-        staged_tables = [
-            Table(name, MetaData(), schema=STAGING_SCHEMA, autoload_with=connection)
-            for _, name in staged
-        ]
-        if any(load.clip_to_state for load, _ in staged) and not has_outline(connection, state):
-            raise LoadError(
-                f"{layer} is cut at the state line. "
-                f"Load {STATES.schema}.{STATES.name} for {state} first."
-            )
-        table = add_columns(connection, layer_table(connection, layer), staged_tables)
+    # One swap of a layer at a time, so two states loading at once don't both create
+    # the table or add the same column. Released when the transaction ends.
+    connection.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
+    staged_tables = [
+        Table(name, MetaData(), schema=STAGING_SCHEMA, autoload_with=connection)
+        for _, name in staged
+    ]
+    if any(load.clip_to_state for load, _ in staged) and not has_outline(connection, state):
+        raise LoadError(
+            f"{layer} is cut at the state line. "
+            f"Load {STATES.schema}.{STATES.name} for {state} first."
+        )
+    table = add_columns(connection, layer_table(connection, layer), staged_tables)
 
-        in_state = table.c.state == state
-        connection.execute(delete(table).where(in_state))
-        for (load, _), staged_table in zip(staged, staged_tables, strict=True):
-            columns, rows = staged_rows(load, staged_table, table)
-            connection.execute(insert(table).from_select(columns, rows))
+    in_state = table.c.state == state
+    connection.execute(delete(table).where(in_state))
+    for (load, _), staged_table in zip(staged, staged_tables, strict=True):
+        columns, rows = staged_rows(load, staged_table, table)
+        connection.execute(insert(table).from_select(columns, rows))
 
-        view_schema, view_name = state_view_name(layer, state).split(".")
-        view = Table(view_name, MetaData(), schema=view_schema)
-        connection.execute(DropView(view, if_exists=True))
-        connection.execute(CreateView(select(table).where(in_state), view_name, schema=view_schema))
-        rows_loaded = connection.scalar(select(func.count()).select_from(table).where(in_state))
-        return rows_loaded or 0
+    view_schema, view_name = state_view_name(layer, state).split(".")
+    view = Table(view_name, MetaData(), schema=view_schema)
+    connection.execute(DropView(view, if_exists=True))
+    connection.execute(CreateView(select(table).where(in_state), view_name, schema=view_schema))
+    rows_loaded = connection.scalar(select(func.count()).select_from(table).where(in_state))
+    return rows_loaded or 0
 
 
 def has_outline(connection: Connection, state: str) -> bool:
@@ -1896,6 +2233,8 @@ def drop_staged(engine: Engine, staged_names: set[str]) -> None:
         engine: Engine for the reference database.
         staged_names: Names of the staging tables.
     """
+    if not staged_names:
+        return
     with engine.begin() as connection:
         for name in staged_names:
             Table(name, MetaData(), schema=STAGING_SCHEMA).drop(connection, checkfirst=True)
@@ -1977,26 +2316,41 @@ def finish_run(
     run_id: int,
     *,
     status: str,
+    error: str | None = None,
+) -> None:
+    """Record a failed or canceled load once its work has stopped."""
+    with engine.begin() as connection:
+        finalize_run(connection, run_id, status=status, error=error)
+
+
+def finalize_run(
+    connection: Connection,
+    run_id: int,
+    *,
+    status: str,
     source_version: str | None = None,
     rows_loaded: int | None = None,
     error: str | None = None,
 ) -> None:
-    """Record how a load ended."""
-    with engine.begin() as connection:
-        connection.execute(
-            update(LoadRun)
-            .where(LoadRun.id == run_id)
-            .values(
-                status=status,
-                stage=None,
-                progress_done=None,
-                progress_total=None,
-                source_version=source_version,
-                rows_loaded=rows_loaded,
-                error=error,
-                finished_at=func.now(),
-            )
+    """Record the outcome inside the caller's transaction."""
+    result = connection.execute(
+        update(LoadRun)
+        # A disconnect during commit can leave the client unsure whether the swap and
+        # its success row committed. A later failure update must preserve a terminal row.
+        .where(LoadRun.id == run_id, LoadRun.status.in_(("queued", "running")))
+        .values(
+            status=status,
+            stage=None,
+            progress_done=None,
+            progress_total=None,
+            source_version=source_version,
+            rows_loaded=rows_loaded,
+            error=error,
+            finished_at=func.now(),
         )
+    )
+    if status == "succeeded" and result.rowcount != 1:
+        raise LoadError("The load run changed before the replacement data could be committed.")
 
 
 @dataclass(frozen=True)
@@ -2061,7 +2415,7 @@ def check_link(
     if state not in STATE_FIPS:
         raise LoadError(f"Unknown state code '{state}'")
 
-    filled_url = fill(url, state)
+    filled_url = source_url(fill(url, state))
     settings.reference_work_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
         prefix="reference-check-", dir=settings.reference_work_dir
@@ -2084,17 +2438,29 @@ def check_link(
             dataset = str(found)
         if progress is not None:
             progress("reading", None, None)
-        info: dict[str, Any] = json.loads(run_gdal("ogrinfo", ["-json", "-so", "-al", dataset]))
+        osm = []
+        if format_ == "OSM" or (
+            access_type == "file"
+            and urlparse(filled_url).path.lower().endswith((".osm", ".osm.pbf"))
+        ):
+            osm = ["-oo", f"CONFIG_FILE={OSM_CONFIG}"]
+        output = run_gdal("ogrinfo", ["-json", "-so", "-al", *osm, dataset])
+        try:
+            info: dict[str, Any] = json.loads(output)
+            layers = [
+                SourceLayer(
+                    name=item["name"], fields=[field["name"] for field in item.get("fields", [])]
+                )
+                for item in info["layers"]
+            ]
+            driver = info["driverShortName"]
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            raise LoadError(
+                "GDAL could not read the provider's layer and field metadata.",
+                category="invalid_source_response",
+            ) from error
 
-    return CheckedLink(
-        format=info.get("driverShortName", ""),
-        layers=[
-            SourceLayer(
-                name=item["name"], fields=[field["name"] for field in item.get("fields", [])]
-            )
-            for item in info.get("layers", [])
-        ],
-    )
+    return CheckedLink(format=driver, layers=layers)
 
 
 def check_share_file(url: str, file_name: str, work_dir: Path, progress: Progress | None) -> Path:
@@ -2115,13 +2481,13 @@ def check_share_file(url: str, file_name: str, work_dir: Path, progress: Progres
     if not file_name:
         raise LoadError("A share link needs a file name, such as pipeline{county}.zip")
     try:
-        with open_share(url, DOWNLOAD_TIMEOUT) as share:
+        with load_share(url) as share:
             name, _ = matching_files(share, file_name)[0]
             downloaded = download_share_file(
                 share, share_key(url, name), name, for_stage(progress, "downloading")
             )
     except ShareError as error:
-        raise LoadError(str(error)) from error
+        raise LoadError(str(error), category="invalid_source_response") from error
     folder = work_dir / "share"
     unzip(downloaded, folder, for_stage(progress, "unzipping"))
     return folder
@@ -2138,13 +2504,20 @@ def current_version(url: str) -> tuple[str | None, str | None]:
     Returns:
         The ``Last-Modified`` (or ``ETag``) header, and the reason it couldn't be read.
     """
+
+    def request(ends: float) -> str | None:
+        with (
+            DownloadStopper(ends) as stopper,
+            httpx.Client(follow_redirects=True, timeout=request_timeout(ends)) as client,
+            client.stream("GET", url, extensions={"trace": stopper.trace}) as response,
+        ):
+            response.raise_for_status()
+            return response.headers.get("last-modified") or response.headers.get("etag")
+
     try:
-        with httpx.stream("GET", url, follow_redirects=True, timeout=DOWNLOAD_TIMEOUT) as response:
-            if response.is_error:
-                return None, f"HTTP {response.status_code} from {url}"
-            return response.headers.get("last-modified") or response.headers.get("etag"), None
-    except httpx.HTTPError as error:
-        return None, str(error) or repr(error)
+        return retry_request(request, deadline()), None
+    except (LoadError, httpx.InvalidURL) as error:
+        return None, readable_error(error)
 
 
 def source_check(

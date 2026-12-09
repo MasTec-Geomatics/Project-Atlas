@@ -345,6 +345,9 @@ def configure_logging(app_env: AppEnv, root_level: LogLevel, log_dir: Path) -> N
                 },
             },
             "loggers": {
+                # HTTPX logs complete request URLs; httpcore DEBUG includes response headers.
+                "httpx": {"level": "WARNING"},
+                "httpcore": {"level": "WARNING"},
                 # Uvicorn installs its own handlers; send its records through the root instead.
                 "uvicorn": {"handlers": [], "propagate": True},
                 "uvicorn.error": {"handlers": [], "propagate": True},

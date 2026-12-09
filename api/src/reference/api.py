@@ -40,9 +40,11 @@ from src.reference.load import (
     cancel_run,
     check_link,
     check_sources,
+    failure_details,
     is_layer_name,
     plan_loads,
     queue_runs,
+    readable_error,
     run_loads,
 )
 from src.reference.models.public import LoadRun, Source, SourceCheck
@@ -382,8 +384,8 @@ def run_background_loads(
         run_loads(engine, plans, run_ids)
     except LoadsFailedError as error:
         log.warning("background_load_failed", failed=error.failed, total=len(plans))
-    except LoadError, httpx.HTTPError, OSError, SQLAlchemyError:
-        log.exception("background_load_failed", total=len(plans))
+    except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
+        log.error("background_load_failed", total=len(plans), **failure_details(error))
 
 
 def check_layer_and_state(layer: str, state: str | None) -> None:
@@ -675,7 +677,10 @@ def check_source(body: CheckRequest) -> StreamingResponse:
             )
             send(CheckEvent(stage="done", result=check_result(checked)))
         except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
-            send(CheckEvent(stage="failed", error=str(error) or repr(error)))
+            log.warning(
+                "source_check_failed", layer=body.layer, state=body.state, **failure_details(error)
+            )
+            send(CheckEvent(stage="failed", error=readable_error(error)))
 
     return stream_events(run)
 
@@ -710,8 +715,8 @@ def run_source_checks(engine: ReferenceEngine) -> StreamingResponse:
             count = check_sources(engine, progress=report)
             send(SourcesCheckEvent(stage="done", checked=count, total=count))
         except (httpx.HTTPError, OSError, SQLAlchemyError) as error:
-            log.exception("source_checks_failed")
-            send(SourcesCheckEvent(stage="failed", error=str(error) or repr(error)))
+            log.error("source_checks_failed", **failure_details(error))
+            send(SourcesCheckEvent(stage="failed", error=readable_error(error)))
 
     return stream_events(run)
 

@@ -18,6 +18,7 @@ from sqlalchemy import (
     Engine,
     Executable,
     TableClause,
+    create_engine,
     func,
     insert,
     inspect,
@@ -27,7 +28,7 @@ from sqlalchemy import (
 )
 from sqlalchemy import column as sql_column
 from sqlalchemy import table as sql_table
-from sqlalchemy.exc import DataError
+from sqlalchemy.exc import DataError, OperationalError
 
 from src.reference import load
 from src.reference.load import (
@@ -642,11 +643,66 @@ def test_failure_is_logged_when_the_database_refuses_it(
 
     assert events(caplog)[-2:] == ["load_failed", "load_failure_not_recorded"]
     failed = find(caplog, "load_failed")
-    assert (failed["layer"], failed["state"], bool(failed["exc_info"])) == (
+    assert (failed["layer"], failed["state"], failed["error_category"]) == (
         "boundaries.states",
         "TX",
-        True,
+        "invalid_source_definition",
     )
+    assert failed["http_status"] == 404
+    assert failed["error_location"].startswith("load.py:")
+    assert "exc_info" not in failed
+    recording_failure = find(caplog, "load_failure_not_recorded")
+    assert recording_failure["error_category"] == "database_processing_failure"
+
+
+def test_failed_success_record_rolls_back_the_swap(
+    clean_engine: Engine, provider: Provider
+) -> None:
+    """If writing success fails, the old rows and their view survive the failed load."""
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    states = loaded_table("boundaries.states", "name")
+    view = loaded_table("boundaries.states_tx", "name")
+    with clean_engine.begin() as connection:
+        connection.execute(update(states).values(name="Previously loaded Texas"))
+
+    with (
+        database_refuses(clean_engine, "public.load_runs", "UPDATE", "NEW.status = 'succeeded'"),
+        pytest.raises(LoadsFailedError),
+    ):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+
+    assert rows(clean_engine, select(states.c.name)) == [("Previously loaded Texas",)]
+    assert rows(clean_engine, select(view.c.name)) == [("Previously loaded Texas",)]
+    assert rows(clean_engine, select(LoadRun.status).order_by(LoadRun.id)) == [
+        ("succeeded",),
+        ("failed",),
+    ]
+    assert inspect(clean_engine).get_table_names(schema="staging") == []
+
+
+def test_progress_recovers_after_database_disconnect(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed progress update leaves the copy running, and a later update can succeed."""
+    engine = create_engine("postgresql+psycopg://unused/db")
+    attempts: list[int | None] = []
+
+    def record(
+        database: Engine, run_ids: list[int], stage: str, done: int | None, total: int | None
+    ) -> None:
+        assert (database, run_ids, stage, total) == (engine, [74], "copying", 100)
+        attempts.append(done)
+        if done != 30:
+            raise OperationalError(None, None, Exception("SSL EOF"), connection_invalidated=True)
+
+    monkeypatch.setattr(load, "record_progress", record)
+    run = load.LayerRun(engine, 74)
+    for done in (10, 20, 30):
+        run.record("copying", done, 100)
+
+    assert attempts == [10, 20, 30]
+    assert events(caplog).count("load_progress_unavailable") == 1
+    assert not run.progress_unavailable
 
 
 def test_load_that_cannot_start_is_logged(
@@ -668,11 +724,13 @@ def test_load_that_cannot_start_is_logged(
         load_states(clean_engine, "boundaries.states", ["TX"])
 
     not_started = find(caplog, "load_not_started")
-    assert (not_started["layer"], not_started["state"], bool(not_started["exc_info"])) == (
+    assert (not_started["layer"], not_started["state"], not_started["error_category"]) == (
         "boundaries.states",
         "TX",
-        True,
+        "database_processing_failure",
     )
+    assert not_started["sqlstate"] == "P0001"
+    assert "exc_info" not in not_started
 
 
 def test_failed_loads_are_listed(clean_engine: Engine, provider: Provider) -> None:

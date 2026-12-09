@@ -184,7 +184,7 @@ def test_database_urls_default_to_prefer_tls(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
         "atlas": {"sslmode": "prefer"},
-        "reference": {"sslmode": "prefer"},
+        "reference": {"sslmode": "prefer", "connect_timeout": "15"},
     }
 
 
@@ -196,12 +196,13 @@ def test_database_urls_carry_tls_settings(tmp_path: Path) -> None:
         DATABASE_SSLMODE="verify-full",
         DATABASE_SSLROOTCERT="/etc/atlas/atlas-ca.crt",
         REFERENCE_DATABASE_SSLMODE="require",
+        REFERENCE_DATABASE_CONNECT_TIMEOUT="20",
     )
 
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
         "atlas": {"sslmode": "verify-full", "sslrootcert": "/etc/atlas/atlas-ca.crt"},
-        "reference": {"sslmode": "require"},
+        "reference": {"sslmode": "require", "connect_timeout": "20"},
     }
 
 
@@ -214,7 +215,7 @@ def test_empty_root_certificate_means_none(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
         "atlas": {"sslmode": "prefer"},
-        "reference": {"sslmode": "prefer"},
+        "reference": {"sslmode": "prefer", "connect_timeout": "15"},
     }
 
 
