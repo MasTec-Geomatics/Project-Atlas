@@ -1471,12 +1471,14 @@ GDAL_NOISE = ("cannot open shared object file",)
 # Errors with a known cause, and what to tell people instead.
 GDAL_EXPLANATIONS: list[tuple[tuple[str, ...], str]] = [
     (
-        ("reset by server", "Connection reset", "Connection timed out", "Operation timed out"),
+        ("reset by server", "Connection reset", "Operation timed out"),
         "The provider's server dropped the connection partway through. "
         "This is usually temporary; try the load again later.",
     ),
     (
-        ("Failed to connect", "Could not connect", "Couldn't connect"),
+        # curl prints "Connection timed out" only while it is still connecting, so the
+        # server never answered.
+        ("Failed to connect", "Could not connect", "Couldn't connect", "Connection timed out"),
         "The provider's server didn't answer. The site may be down; try the load again later.",
     ),
     (
