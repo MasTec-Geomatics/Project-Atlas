@@ -873,10 +873,16 @@ def run_layer_until_deadline(
         RUNNING_LOADS[run_id] = cancel
     try:
         started = start_run(engine, run_id)
-    except SQLAlchemyError:
+    except SQLAlchemyError as error:
         run_log.exception("load_not_started")
         with RUNNING_LOADS_LOCK:
             RUNNING_LOADS.pop(run_id, None)
+        # Recorded, so the page doesn't show a queued load that no worker will run. When the
+        # database is down this fails too, and the API's next start records it instead.
+        try:
+            finish_run(engine, run_id, status="failed", error=readable_error(error))
+        except SQLAlchemyError:
+            run_log.exception("load_failure_not_recorded")
         raise
     if not started:
         with RUNNING_LOADS_LOCK:
@@ -1178,6 +1184,11 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
         return kept, source_version
 
 
+# The httpx trace steps that hand over a connection's socket: once it opens, and again
+# once TLS starts on it.
+SOCKET_EVENTS = ("connection.connect_tcp.complete", "connection.start_tls.complete")
+
+
 class DownloadStopper:
     """Close a download's connection when its load is canceled.
 
@@ -1211,11 +1222,14 @@ class DownloadStopper:
     def trace(self, event: str, info: dict[str, Any]) -> None:
         """Keep each connection's socket as it opens. Called by httpx for each step.
 
+        For an ``https`` link the socket is kept again once TLS starts, because starting
+        TLS replaces the plain socket, which can then no longer be shut down.
+
         Args:
             event: The step, such as ``connection.connect_tcp.complete``.
             info: The step's details. ``return_value`` is the open connection.
         """
-        if event != "connection.connect_tcp.complete":
+        if event not in SOCKET_EVENTS:
             return
         connection = info.get("return_value")
         opened = None if connection is None else connection.get_extra_info("socket")
