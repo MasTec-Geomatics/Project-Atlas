@@ -25,7 +25,7 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, and_, func, select
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -63,10 +63,13 @@ class LoadRequest(BaseModel):
     Attributes:
         layer: Layer name, such as ``boundaries.places``.
         state: Two-letter state code, such as ``TX``.
+        federal_only: Whether to load only from the layer's federal sources, even when the
+            state has its own. The page's **All states (Federal only)** row sets it.
     """
 
     layer: str
     state: str = Field(pattern=STATE_PATTERN)
+    federal_only: bool = False
 
 
 class StateRead(BaseModel):
@@ -88,11 +91,14 @@ class LayerRead(BaseModel):
         name: Layer name, such as ``hydro.wetlands``. The page sends this to load it.
         title: The layer's table, such as ``wetlands``.
         group: The layer's schema, such as ``hydro``.
+        has_federal_source: Whether the layer has an enabled federal source, so it can be
+            loaded for all states.
     """
 
     name: str
     title: str
     group: str
+    has_federal_source: bool
 
 
 class LoadRead(BaseModel):
@@ -421,14 +427,30 @@ def list_layers(engine: ReferenceEngine) -> list[LayerRead]:
         engine: Engine for the reference database.
 
     Returns:
-        Each layer, with its table name as the title and its schema as the group.
+        Each layer, with its table name as the title, its schema as the group, and whether
+        it has an enabled federal source.
     """
+    query = (
+        select(
+            Source.layer,
+            func.bool_or(and_(Source.state.is_(None), Source.is_enabled.is_(True))),
+        )
+        .group_by(Source.layer)
+        .order_by(Source.layer)
+    )
     with Session(engine) as session:
-        names = session.scalars(select(Source.layer).distinct().order_by(Source.layer)).all()
+        found = session.execute(query).all()
     layers = []
-    for name in names:
+    for name, has_federal_source in found:
         schema, table_name = name.split(".")
-        layers.append(LayerRead(name=name, title=table_name, group=schema))
+        layers.append(
+            LayerRead(
+                name=name,
+                title=table_name,
+                group=schema,
+                has_federal_source=has_federal_source,
+            )
+        )
     return layers
 
 
@@ -466,6 +488,10 @@ def start_loads(
     before this answers, one row per layer and state, and the row then records how the
     load went.
 
+    A pair uses the state's own sources, or the layer's federal sources when the state has
+    none. A pair with ``federal_only`` set uses only the federal sources. Either way the
+    load replaces all of the state's rows in the layer.
+
     Args:
         body: The layer and state pairs to load. Repeated pairs are loaded once.
         background_tasks: FastAPI's background task list.
@@ -476,16 +502,21 @@ def start_loads(
 
     Raises:
         HTTPException: 422 listing every pair that can't be loaded, including a pair that
-            already has a queued or running load. Nothing is started when any pair has a
-            problem.
+            already has a queued or running load, or is asked for both with and without
+            ``federal_only``. Nothing is started when any pair has a problem.
     """
-    pairs = list(dict.fromkeys((item.layer, item.state) for item in body))
+    pairs: dict[tuple[str, str], bool] = {}
     problems: list[str] = []
+    for item in body:
+        if pairs.setdefault((item.layer, item.state), item.federal_only) != item.federal_only:
+            problems.append(
+                f"{item.layer} in {item.state} is asked for both with and without federal_only"
+            )
     plans: list[list[Load]] = []
 
-    for layer, state in pairs:
+    for (layer, state), federal_only in pairs.items():
         try:
-            plans.append(plan_loads(engine, layer, state))
+            plans.append(plan_loads(engine, layer, state, federal_only=federal_only))
         except LoadError as error:
             problems.append(str(error))
 
@@ -497,7 +528,12 @@ def start_loads(
     except LoadAlreadyActiveError as error:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, error.problems) from error
     background_tasks.add_task(run_background_loads, engine, plans, run_ids)
-    return LoadsStarted(loads=[LoadRequest(layer=layer, state=state) for layer, state in pairs])
+    return LoadsStarted(
+        loads=[
+            LoadRequest(layer=layer, state=state, federal_only=federal_only)
+            for (layer, state), federal_only in pairs.items()
+        ]
+    )
 
 
 @router.post("/loads/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED)

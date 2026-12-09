@@ -75,8 +75,8 @@ def test_load_pairs(api_engine: Engine, provider: Provider) -> None:
     assert response.status_code == 202
     assert response.json() == {
         "loads": [
-            {"layer": "boundaries.counties", "state": "TX"},
-            {"layer": "boundaries.counties", "state": "LA"},
+            {"layer": "boundaries.counties", "state": "TX", "federal_only": False},
+            {"layer": "boundaries.counties", "state": "LA", "federal_only": False},
         ]
     }
     assert load_runs(api_engine) == [
@@ -93,17 +93,22 @@ def test_load_pairs(api_engine: Engine, provider: Provider) -> None:
     ]
 
 
-def test_state_source_is_used(api_engine: Engine, provider: Provider) -> None:
-    """A state's sources are used for it; other states use the federal source."""
+def add_federal_and_texas_wetlands(engine: Engine, provider: Provider) -> None:
+    """Serve a federal and a Texas wetlands file, and add a source for each."""
     write_zip(provider.folder, "wetlands_us", WETLANDS)
     write_zip(provider.folder, "wetlands_tx", TEXAS_WETLANDS)
-    add_source(api_engine, layer="hydro.wetlands", download_url=f"{provider.url}/wetlands_us.zip")
+    add_source(engine, layer="hydro.wetlands", download_url=f"{provider.url}/wetlands_us.zip")
     add_source(
-        api_engine,
+        engine,
         layer="hydro.wetlands",
         state="TX",
         download_url=f"{provider.url}/wetlands_tx.zip",
     )
+
+
+def test_state_source_is_used(api_engine: Engine, provider: Provider) -> None:
+    """A state's sources are used for it; other states use the federal source."""
+    add_federal_and_texas_wetlands(api_engine, provider)
 
     client.post(
         URL,
@@ -122,6 +127,66 @@ def test_state_source_is_used(api_engine: Engine, provider: Provider) -> None:
     ) == [("LA", "L1UBH"), ("LA", "PEM1C"), ("TX", "PFO1A")]
 
 
+def test_federal_only_replaces_state_source_rows(api_engine: Engine, provider: Provider) -> None:
+    """A federal-only load ignores the state's source and replaces the rows it loaded."""
+    add_federal_and_texas_wetlands(api_engine, provider)
+    wetlands = loaded_table("hydro.wetlands", "state", "attribute")
+    texas = (
+        select(wetlands.c.attribute).where(wetlands.c.state == "TX").order_by(wetlands.c.attribute)
+    )
+    client.post(URL, json=[{"layer": "hydro.wetlands", "state": "TX"}])
+    assert rows(api_engine, texas) == [("PFO1A",)]
+    asked = [{"layer": "hydro.wetlands", "state": "TX", "federal_only": True}]
+
+    response = client.post(URL, json=asked)
+
+    assert response.status_code == 202
+    assert response.json() == {"loads": asked}
+    assert rows(api_engine, texas) == [("L1UBH",), ("PEM1C",)]
+    assert len(provider.requests("wetlands_tx.zip")) == 1
+
+
+def test_federal_only_needs_an_enabled_federal_source(
+    api_engine: Engine, provider: Provider
+) -> None:
+    """Neither a state source nor a disabled federal one is used, and nothing is started."""
+    link = f"{provider.url}/wetlands.zip"
+    add_counties(api_engine, provider)
+    add_source(api_engine, layer="hydro.wetlands", state="TX", download_url=link)
+    add_source(api_engine, layer="hydro.wetlands", download_url=link, is_enabled=False)
+
+    response = client.post(
+        URL,
+        json=[
+            {"layer": "boundaries.counties", "state": "TX", "federal_only": True},
+            {"layer": "hydro.wetlands", "state": "TX", "federal_only": True},
+        ],
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": ["No enabled federal source for hydro.wetlands in TX"]}
+    assert load_runs(api_engine) == []
+
+
+def test_pair_with_and_without_federal_only(api_engine: Engine, provider: Provider) -> None:
+    """A pair asked for both ways answers 422, instead of picking one, and starts nothing."""
+    add_counties(api_engine, provider)
+
+    response = client.post(
+        URL,
+        json=[
+            {"layer": "boundaries.counties", "state": "TX"},
+            {"layer": "boundaries.counties", "state": "TX", "federal_only": True},
+        ],
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": ["boundaries.counties in TX is asked for both with and without federal_only"]
+    }
+    assert load_runs(api_engine) == []
+
+
 def test_duplicate_pairs_load_once(api_engine: Engine, provider: Provider) -> None:
     """The same layer and state sent twice is loaded once."""
     add_counties(api_engine, provider)
@@ -134,7 +199,9 @@ def test_duplicate_pairs_load_once(api_engine: Engine, provider: Provider) -> No
         ],
     )
 
-    assert response.json() == {"loads": [{"layer": "boundaries.counties", "state": "TX"}]}
+    assert response.json() == {
+        "loads": [{"layer": "boundaries.counties", "state": "TX", "federal_only": False}]
+    }
     assert load_runs(api_engine) == [("boundaries.counties", "TX", "succeeded")]
     assert len(provider.requests("tl_2026_us_county.zip")) == 1
 
@@ -254,9 +321,30 @@ def test_layers_come_from_the_sources(api_engine: Engine, provider: Provider) ->
 
     assert response.status_code == 200
     assert response.json() == [
-        {"name": "energy.pipelines", "title": "pipelines", "group": "energy"},
-        {"name": "hydro.wetlands", "title": "wetlands", "group": "hydro"},
+        {
+            "name": "energy.pipelines",
+            "title": "pipelines",
+            "group": "energy",
+            "has_federal_source": False,
+        },
+        {
+            "name": "hydro.wetlands",
+            "title": "wetlands",
+            "group": "hydro",
+            "has_federal_source": True,
+        },
     ]
+
+
+def test_disabled_federal_source_does_not_count(api_engine: Engine, provider: Provider) -> None:
+    """A layer whose only federal source is disabled is listed without a federal source."""
+    link = f"{provider.url}/data.zip"
+    add_source(api_engine, layer="hydro.wetlands", download_url=link, is_enabled=False)
+    add_source(api_engine, layer="hydro.wetlands", state="TX", download_url=link)
+
+    [layer] = client.get(LAYERS_URL).json()
+
+    assert layer["has_federal_source"] is False
 
 
 @pytest.mark.usefixtures("api_engine")

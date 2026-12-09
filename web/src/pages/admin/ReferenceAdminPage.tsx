@@ -40,8 +40,11 @@ const LOAD_STATUS_INTERVAL_MS = 3000;
 /** How long results stay on the page after the last load finishes. */
 const RESULT_DISPLAY_MS = 5000;
 
-/** The States option, and the table row, for every state at once. */
+/** The States option, and the table row, for every state at once, from federal sources. */
 const ALL_STATES = "ALL";
+
+/** What the page calls that option and row. */
+const ALL_STATES_LABEL = "All states (Federal only)";
 
 /**
  * What one box shows: `waiting` for a requested load the page hasn't seen yet, the load
@@ -235,7 +238,7 @@ interface AllStatesStatusProps {
  * Args:
  *   boxes: Each state's code and what its own box would show.
  *   label: The box's label, for the progress bar.
- *   name: What its Cancel button cancels, such as `wetlands for All states`.
+ *   name: What its Cancel button cancels, such as `wetlands for All states (Federal only)`.
  *   askToCancel: Asks before canceling.
  */
 function AllStatesStatus({ boxes, label, name, askToCancel }: AllStatesStatusProps) {
@@ -302,8 +305,9 @@ function AllStatesStatus({ boxes, label, name, askToCancel }: AllStatesStatusPro
  * one column per layer. The tables show once a state is picked. Each box can be
  * checked, and one Load button sends every checked box as one load request.
  *
- * Picking All states shows one All states row; a box checked there loads that layer
- * for every state.
+ * Picking All states (Federal only) shows one row for every state, with only the layers
+ * that have an enabled federal source. A box checked there loads that layer for every
+ * state from its federal sources, never from a state's own.
  *
  * The page shows only loads that are waiting, running, or requested from it. Results
  * stay until 5 seconds after the last load finishes, then the page clears, the same as
@@ -384,6 +388,9 @@ export function ReferenceAdminPage() {
   }, [active, followed]);
 
   const allStatesPicked = pickedStates.includes(ALL_STATES);
+  const shownLayers = allStatesPicked
+    ? allLayers.filter((layer) => layer.has_federal_source)
+    : allLayers;
   const rows = allStatesPicked
     ? [ALL_STATES]
     : [
@@ -395,7 +402,7 @@ export function ReferenceAdminPage() {
       ].sort();
 
   const stateOptions = [
-    { value: ALL_STATES, label: "All states" },
+    { value: ALL_STATES, label: ALL_STATES_LABEL },
     ...allStates.map((state) => ({ value: state.code, label: `${state.name} (${state.code})` })),
   ];
 
@@ -451,15 +458,24 @@ export function ReferenceAdminPage() {
     };
   }
 
-  const everyKey = allLayers.flatMap((layer) => rows.map((state) => boxKey(layer.name, state)));
+  const everyKey = shownLayers.flatMap((layer) => rows.map((state) => boxKey(layer.name, state)));
+  // Only boxes on the page count: a checked layer leaves the All states row when its
+  // federal source is disabled.
+  const selectedCount = everyKey.filter((key) => selected.has(key)).length;
 
   function sendLoads() {
     const data: LoadRequest[] = [];
     for (const state of rows) {
       const codes = state === ALL_STATES ? allStates.map((item) => item.code) : [state];
-      for (const layer of allLayers) {
+      for (const layer of shownLayers) {
         if (selected.has(boxKey(layer.name, state))) {
-          data.push(...codes.map((code) => ({ layer: layer.name, state: code })));
+          data.push(
+            ...codes.map((code) => ({
+              layer: layer.name,
+              state: code,
+              federal_only: state === ALL_STATES,
+            })),
+          );
         }
       }
     }
@@ -484,7 +500,7 @@ export function ReferenceAdminPage() {
   }
 
   function rowName(state: string): string {
-    return state === ALL_STATES ? "All states" : state;
+    return state === ALL_STATES ? ALL_STATES_LABEL : state;
   }
 
   // Every load on the page that's still waiting or running, for Cancel all.
@@ -543,7 +559,7 @@ export function ReferenceAdminPage() {
           <Group align="end">
             <MultiSelect
               label="States"
-              placeholder="State name or code, or All states"
+              placeholder={`State name or code, or ${ALL_STATES_LABEL}`}
               data={stateOptions}
               value={pickedStates}
               onChange={pickStates}
@@ -561,6 +577,14 @@ export function ReferenceAdminPage() {
               Clear states
             </Button>
           </Group>
+
+          {allStatesPicked && (
+            <Text size="sm">
+              {layers.isSuccess && shownLayers.length === 0
+                ? "No layer has an enabled federal source."
+                : "Loads every state from federal sources only, replacing any data loaded from a state's own source."}
+            </Text>
+          )}
 
           {cancelErrors.length > 0 && (
             <Alert
@@ -589,7 +613,7 @@ export function ReferenceAdminPage() {
         </section>
 
         {rows.length > 0 &&
-          groupLayers(allLayers).map(([group, layersInGroup]) => (
+          groupLayers(shownLayers).map(([group, layersInGroup]) => (
             <section key={group} className={classes.group}>
               <Title order={3}>{group}</Title>
               <Table.ScrollContainer minWidth={0} type="native">
@@ -683,7 +707,7 @@ export function ReferenceAdminPage() {
 
       {rows.length > 0 && (
         <footer className={classes.actions}>
-          <Text className={classes.selectedCount}>{`${selected.size} loads selected`}</Text>
+          <Text className={classes.selectedCount}>{`${selectedCount} loads selected`}</Text>
           <Button
             variant="default"
             onClick={() => setSelected(new Set(everyKey))}
@@ -694,7 +718,7 @@ export function ReferenceAdminPage() {
           <Button
             variant="default"
             onClick={() => setSelected(new Set())}
-            disabled={selected.size === 0}
+            disabled={selectedCount === 0}
           >
             Clear
           </Button>
@@ -703,7 +727,7 @@ export function ReferenceAdminPage() {
               Cancel all
             </Button>
           )}
-          <Button onClick={sendLoads} disabled={selected.size === 0} loading={startLoads.isPending}>
+          <Button onClick={sendLoads} disabled={selectedCount === 0} loading={startLoads.isPending}>
             Load
           </Button>
         </footer>

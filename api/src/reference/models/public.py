@@ -22,7 +22,7 @@ class Source(ReferenceBase):
     A source with no ``state`` is federal and covers every state. A source with a
     ``state`` covers only that state. A layer can have several sources for one state,
     such as one per county. A load uses the layer's sources for the state if it has any,
-    otherwise its federal sources.
+    otherwise its federal sources. A federal-only load uses only the federal sources.
 
     A ``share`` source is a GoAnywhere share page. Its ``file_name`` picks the files to
     load, such as ``pipeline{county}.zip``, and its ``source_layer`` names the layer in

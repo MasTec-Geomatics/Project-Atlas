@@ -5,8 +5,10 @@ There is one loader for every layer. Everything that differs between layers is d
 keep, and whether to cut the data at the state line.
 
 A load is one layer for one state. It uses every enabled source the layer has for that
-state, or the layer's federal sources when it has none for the state. ``{state}`` and
-``{fips}`` in a source's link, layer name, and keep values are filled in for the state.
+state, or the layer's federal sources when it has none for the state. A federal-only load,
+such as the admin page's **All states (Federal only)**, uses only the federal sources.
+``{state}`` and ``{fips}`` in a source's link, layer name, and keep values are filled in for
+the state.
 
 A ``share`` source is a GoAnywhere share page, such as the RRC's county downloads. Its
 ``file_name`` picks the files to load, with ``{county}`` standing for any county code,
@@ -280,24 +282,28 @@ def state_view_name(layer: str, state: str) -> str:
     return f"{layer}_{state.lower()}"
 
 
-def find_sources(engine: Engine, layer: str, state: str) -> list[Source]:
+def find_sources(
+    engine: Engine, layer: str, state: str, *, federal_only: bool = False
+) -> list[Source]:
     """Return the enabled sources a layer uses for a state.
 
     Args:
         engine: Engine for the reference database.
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, such as ``TX``.
+        federal_only: Whether to leave out the state's own sources.
 
     Returns:
         The layer's sources for the state, or its federal sources when it has none for
-        the state, in the order they were added.
+        the state or ``federal_only`` is set, in the order they were added.
     """
+    is_federal = Source.state.is_(None)
     query = (
         select(Source)
         .where(
             Source.layer == layer,
             Source.is_enabled.is_(True),
-            or_(Source.state == state, Source.state.is_(None)),
+            is_federal if federal_only else or_(Source.state == state, is_federal),
         )
         .order_by(Source.id)
     )
@@ -307,27 +313,31 @@ def find_sources(engine: Engine, layer: str, state: str) -> list[Source]:
     return for_state or sources
 
 
-def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
+def plan_loads(engine: Engine, layer: str, state: str, *, federal_only: bool = False) -> list[Load]:
     """Build the loads for one layer and state from its sources.
 
     Args:
         engine: Engine for the reference database.
         layer: Layer name, such as ``boundaries.places``.
         state: Two-letter state code, such as ``TX``.
+        federal_only: Whether to use only the layer's federal sources, even when the state
+            has its own.
 
     Returns:
         One load per source, with ``{state}`` and ``{fips}`` filled in.
 
     Raises:
-        LoadError: The layer or state is unknown, or the layer has no enabled source.
+        LoadError: The layer or state is unknown, or the layer has no enabled source, or
+            no enabled federal source when ``federal_only`` is set.
     """
     if not is_layer_name(layer):
         raise LoadError(f"No layer named '{layer}'")
     if state not in STATE_FIPS:
         raise LoadError(f"Unknown state code '{state}'")
-    sources = find_sources(engine, layer, state)
+    sources = find_sources(engine, layer, state, federal_only=federal_only)
     if not sources:
-        raise LoadError(f"No enabled source for {layer} in {state}")
+        kind = "federal source" if federal_only else "source"
+        raise LoadError(f"No enabled {kind} for {layer} in {state}")
 
     return [
         Load(

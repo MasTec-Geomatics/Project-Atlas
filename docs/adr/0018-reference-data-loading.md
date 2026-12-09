@@ -1,6 +1,6 @@
 # 0018. Reference Data Loading
 
-**Status:** Accepted **Date:** 2026-11-12 **Updated:** 2026-11-19
+**Status:** Accepted **Date:** 2026-11-12 **Updated:** 2026-12-09
 
 ## Context
 
@@ -42,9 +42,37 @@ Everything a provider controls is data in `public.sources`, never code:
 
 - A source with no `state` is a **federal source** and covers every state. A source with a `state` is a **state source**
   and covers only that state.
-- A load uses the state source if there is one, otherwise the federal source.
+- A load uses the state source if there is one, otherwise the federal source. A pair sent with `"federal_only": true`
+  uses only the federal source (see [All States](#all-states-federal-only)).
 - Atlas starts with federal sources for `boundaries.states`, `boundaries.counties`, `boundaries.places`, and
   `hydro.wetlands`, added by the migration.
+
+### All States (Federal Only)
+
+**All states (Federal only)** on the admin page loads a layer for every state from its enabled federal sources. State
+sources are never used, so every state's rows come from the same provider.
+
+- `GET /api/v1/reference/layers` returns `has_federal_source` for each layer, read from `public.sources`. The page shows
+  only the layers where it's true.
+- The page sends one pair per state with `"federal_only": true`, and the API picks the sources. A layer with no enabled
+  federal source answers `422`, and nothing is started.
+- The same pair sent both with and without `federal_only` answers `422`.
+- Picking states one by one still uses the state source first.
+
+**It replaces data loaded from state sources.** A load replaces all of a state's rows in the layer, whichever source they
+came from. After an all-states load of a layer that has a Texas source:
+
+- Texas's rows are the federal ones. Anything only the Texas source had, such as extra features or fields, is gone from
+  the layer and from its `_tx` view. Columns only the Texas source filled stay in the table, empty for the new rows, so
+  a QGIS style, filter, or query that reads them finds nothing.
+- The previous rows aren't kept. To go back, pick Texas on its own and load the layer again. That gets the provider's
+  current file, which may differ from the one loaded before.
+- A state whose federal load fails or is canceled keeps its previous rows, so a layer can hold federal rows for some
+  states and state-source rows for others until those states are loaded again.
+- `public.load_runs` doesn't record which kind of source a load used.
+- The change check compares each loaded version with the source a single-state load would use. For Texas that's the
+  Texas source, so the check can report an update when the federal file hasn't changed. If the Texas source is a service
+  or a share, the check skips Texas and doesn't report a newer federal file.
 
 ### The Loader
 

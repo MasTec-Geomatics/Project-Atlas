@@ -123,11 +123,14 @@ export interface HTTPValidationError {
  *     name: Layer name, such as ``hydro.wetlands``. The page sends this to load it.
  *     title: The layer's table, such as ``wetlands``.
  *     group: The layer's schema, such as ``hydro``.
+ *     has_federal_source: Whether the layer has an enabled federal source, so it can be
+ *         loaded for all states.
  */
 export interface LayerRead {
   name: string;
   title: string;
   group: string;
+  has_federal_source: boolean;
 }
 
 /**
@@ -170,11 +173,14 @@ export interface LoadRead {
  * Attributes:
  *     layer: Layer name, such as ``boundaries.places``.
  *     state: Two-letter state code, such as ``TX``.
+ *     federal_only: Whether to load only from the layer's federal sources, even when the
+ *         state has its own. The page's **All states (Federal only)** row sets it.
  */
 export interface LoadRequest {
   layer: string;
   /** @pattern ^[A-Z]{2}$ */
   state: string;
+  federal_only?: boolean;
 }
 
 /**
@@ -722,7 +728,8 @@ export const getReferenceListLayersUrl = () => {
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     Each layer, with its table name as the title and its schema as the group.
+ *     Each layer, with its table name as the title, its schema as the group, and whether
+ *     it has an enabled federal source.
  * @summary List Layers
  */
 export const referenceListLayers = async (
@@ -771,7 +778,8 @@ export type ReferenceListLayersQueryError = ErrorType<unknown>;
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     Each layer, with its table name as the title and its schema as the group.
+ *     Each layer, with its table name as the title, its schema as the group, and whether
+ *     it has an enabled federal source.
  * @summary List Layers
  */
 export function useReferenceListLayers<
@@ -801,7 +809,8 @@ export function useReferenceListLayers<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     Each layer, with its table name as the title and its schema as the group.
+ *     Each layer, with its table name as the title, its schema as the group, and whether
+ *     it has an enabled federal source.
  * @summary List Layers
  */
 export function useReferenceListLayers<
@@ -831,7 +840,8 @@ export function useReferenceListLayers<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     Each layer, with its table name as the title and its schema as the group.
+ *     Each layer, with its table name as the title, its schema as the group, and whether
+ *     it has an enabled federal source.
  * @summary List Layers
  */
 export function useReferenceListLayers<
@@ -853,7 +863,8 @@ export function useReferenceListLayers<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     Each layer, with its table name as the title and its schema as the group.
+ *     Each layer, with its table name as the title, its schema as the group, and whether
+ *     it has an enabled federal source.
  * @summary List Layers
  */
 export function useReferenceListLayers<
@@ -1091,6 +1102,10 @@ export const getReferenceStartLoadsUrl = () => {
  * before this answers, one row per layer and state, and the row then records how the
  * load went.
  *
+ * A pair uses the state's own sources, or the layer's federal sources when the state has
+ * none. A pair with ``federal_only`` set uses only the federal sources. Either way the
+ * load replaces all of the state's rows in the layer.
+ *
  * Args:
  *     body: The layer and state pairs to load. Repeated pairs are loaded once.
  *     background_tasks: FastAPI's background task list.
@@ -1101,8 +1116,8 @@ export const getReferenceStartLoadsUrl = () => {
  *
  * Raises:
  *     HTTPException: 422 listing every pair that can't be loaded, including a pair that
- *         already has a queued or running load. Nothing is started when any pair has a
- *         problem.
+ *         already has a queued or running load, or is asked for both with and without
+ *         ``federal_only``. Nothing is started when any pair has a problem.
  * @summary Start Loads
  */
 export const referenceStartLoads = async (
@@ -1170,6 +1185,10 @@ export type ReferenceStartLoadsMutationVariables = { data: LoadRequest[] };
  * before this answers, one row per layer and state, and the row then records how the
  * load went.
  *
+ * A pair uses the state's own sources, or the layer's federal sources when the state has
+ * none. A pair with ``federal_only`` set uses only the federal sources. Either way the
+ * load replaces all of the state's rows in the layer.
+ *
  * Args:
  *     body: The layer and state pairs to load. Repeated pairs are loaded once.
  *     background_tasks: FastAPI's background task list.
@@ -1180,8 +1199,8 @@ export type ReferenceStartLoadsMutationVariables = { data: LoadRequest[] };
  *
  * Raises:
  *     HTTPException: 422 listing every pair that can't be loaded, including a pair that
- *         already has a queued or running load. Nothing is started when any pair has a
- *         problem.
+ *         already has a queued or running load, or is asked for both with and without
+ *         ``federal_only``. Nothing is started when any pair has a problem.
  * @summary Start Loads
  */
 export const useReferenceStartLoads = <TError = ErrorType<HTTPValidationError>, TContext = unknown>(
