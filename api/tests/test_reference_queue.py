@@ -7,7 +7,8 @@
 - When the API starts, loads still queued are recorded as failed, the same as running ones.
 
 The loads read from the nginx provider server's ``/slow/`` address, which sends one byte a
-second (tests/nginx.conf), and only one load runs at a time, so the second load waits.
+second (tests/nginx.conf), and that server may run only one load at a time, so the second
+load waits.
 """
 
 import time
@@ -16,13 +17,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
 from src.app import app
-from src.core.config import settings
 from src.reference import load
 from tests.conftest import Provider
 from tests.test_reference_api import add_run
@@ -63,7 +64,7 @@ def wait_for(expected: dict[str, str]) -> dict[str, dict[str, Any]]:
 def second_load_waiting(
     api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[dict[str, dict[str, Any]]]:
-    """Press Load for two slow layers, with room for one load, and yield both loads.
+    """Press Load for two slow layers, on a server with room for one load, and yield both.
 
     The first load is running and the second is waiting. Leaving the block cancels both
     and waits for the Load request to finish.
@@ -71,7 +72,7 @@ def second_load_waiting(
     Yields:
         Each layer's load from the loads list, by layer name.
     """
-    monkeypatch.setattr(settings, "reference_max_loads", 1)
+    monkeypatch.setattr(load, "HOST_LOAD_LIMITS", {urlsplit(provider.slow_url).hostname: 1})
     for layer, file_name in ((FIRST, "first.zip"), (SECOND, "second.zip")):
         (provider.folder / file_name).write_bytes(b"x" * LARGE_FILE_SIZE)
         add_source(api_engine, layer=layer, download_url=f"{provider.slow_url}/{file_name}")

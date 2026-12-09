@@ -1,9 +1,9 @@
 """Tests for running loads at the same time (ADR 0018).
 
 The loads really run: they download from the provider server's paced address, which sends
-1 KB a second, so each load runs long enough for others to overlap it. The database records
-when each load starts and ends: a trigger copies every ``public.load_runs`` write, with the
-database's clock, into a table the test reads afterwards.
+1 KB a second, so each load runs long enough for others to overlap it. Each load's
+``public.load_runs`` row records when it started running and when it ended, from the
+database's clock, and the tests read those times after the loads end.
 """
 
 import threading
@@ -15,15 +15,17 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
 
 from src.core.config import settings
 from src.reference import load
 from src.reference.load import LoadsFailedError, plan_loads, run_loads
+from src.reference.models.public import LoadRun
 from src.reference.state_codes import STATE_NAMES
 from tests.conftest import Provider
 from tests.datasets import COUNTIES, STATES, WETLANDS, write_zip
-from tests.test_reference_load import add_source, rows
+from tests.test_reference_load import add_source
 
 
 @dataclass(frozen=True)
@@ -33,8 +35,8 @@ class Run:
     Attributes:
         layer: The layer.
         state: The state.
-        started: When its ``load_runs`` row was written as running.
-        ended: When its row was written as succeeded or failed.
+        started: When its ``load_runs`` row was marked running.
+        ended: When its row was marked succeeded or failed.
     """
 
     layer: str
@@ -43,15 +45,9 @@ class Run:
     ended: datetime
 
 
-def as_time(value: object) -> datetime:
-    """Return a ``timestamptz`` value read from the database as a ``datetime``."""
-    assert isinstance(value, datetime)
-    return value
-
-
 @contextmanager
 def recorded_runs(engine: Engine) -> Iterator[list[Run]]:
-    """Record when each load starts and ends, as the database sees its ``load_runs`` writes.
+    """Record when each load in the block ran, from its ``public.load_runs`` row.
 
     Args:
         engine: Engine for the test reference database.
@@ -59,50 +55,17 @@ def recorded_runs(engine: Engine) -> Iterator[list[Run]]:
     Yields:
         A list that's filled, when the block ends, with each load's run.
     """
-    with engine.begin() as connection:
-        connection.execute(
-            text(
-                "CREATE TABLE public.load_run_times (id bigserial PRIMARY KEY, run_id bigint, "
-                "layer text, state text, status text, at timestamptz)"
-            )
-        )
-        connection.execute(
-            text(
-                "CREATE FUNCTION public.copy_load_run_time() RETURNS trigger LANGUAGE plpgsql "
-                "AS $$ BEGIN INSERT INTO public.load_run_times (run_id, layer, state, status, at) "
-                "VALUES (NEW.id, NEW.layer, NEW.state, NEW.status, clock_timestamp()); "
-                "RETURN NEW; END $$"
-            )
-        )
-        connection.execute(
-            text(
-                "CREATE TRIGGER copy_load_run_time AFTER INSERT OR UPDATE OF status "
-                "ON public.load_runs FOR EACH ROW EXECUTE FUNCTION public.copy_load_run_time()"
-            )
-        )
     runs: list[Run] = []
-    try:
-        yield runs
-        times = rows(
-            engine,
-            text(
-                "SELECT layer, state, min(at), max(at) FROM public.load_run_times "
-                "GROUP BY run_id, layer, state ORDER BY min(at)"
-            ),
-        )
-        runs.extend(
-            Run(str(layer), str(state), as_time(started), as_time(ended))
-            for layer, state, started, ended in times
-        )
-    finally:
-        with engine.begin() as connection:
-            connection.execute(text("DROP TRIGGER copy_load_run_time ON public.load_runs"))
-            connection.execute(text("DROP FUNCTION public.copy_load_run_time()"))
-            connection.execute(text("DROP TABLE public.load_run_times"))
+    yield runs
+    with Session(engine) as session:
+        loaded = session.scalars(select(LoadRun).order_by(LoadRun.started_at)).all()
+    for run in loaded:
+        assert run.finished_at is not None, f"{run.layer} in {run.state} never ended"
+        runs.append(Run(run.layer, run.state, run.started_at, run.finished_at))
 
 
 # Every state code, so a test can take as many states as the configured limits need.
-STATE_CODES = sorted(STATE_NAMES)
+STATE_CODES: list[str] = sorted(STATE_NAMES)
 
 
 def host_of(url: str) -> str:
@@ -114,7 +77,7 @@ def most_at_once(runs: list[Run]) -> int:
     """The most of these loads that were running at the same moment."""
     changes = sorted(
         [(run.started, 1) for run in runs] + [(run.ended, -1) for run in runs],
-        key=lambda change: (change[0], change[1]),
+        key=lambda item: (item[0], item[1]),
     )
     running = most = 0
     for _, change in changes:

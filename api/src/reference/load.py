@@ -24,8 +24,9 @@ Each load goes through the same steps:
    table the first time, adds any new provider field as a column, and never drops one.
    It also creates the state's view, such as ``energy.pipelines_tx``, for QGIS. Users see
    the previous data until that transaction commits.
-4. Record the run in ``public.load_runs``, with its stage (downloading, unzipping,
-   copying, swapping) and how far along the stage is, for the admin page.
+4. Record the run in ``public.load_runs``: ``queued`` from the moment it's asked for, then
+   ``running`` with its stage (downloading, unzipping, copying, swapping) and how far
+   along the stage is, for the admin page, then how it ended.
 5. Delete the kept downloads once no running load needs them. After a failed load they
    stay, for the next load to use.
 
@@ -331,7 +332,31 @@ def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
     ]
 
 
-def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
+def queue_runs(engine: Engine, plans: Sequence[Sequence[Load]]) -> list[int]:
+    """Record each layer and state as a ``queued`` load, and return their run ids.
+
+    Committed right away, so every load is on the admin page, and can be canceled, before
+    it has room to start.
+
+    Args:
+        engine: Engine for the reference database.
+        plans: The loads for each layer and state, from ``plan_loads``.
+
+    Returns:
+        Each layer and state's run id, in the order of ``plans``.
+    """
+    with Session(engine) as session, session.begin():
+        runs = [
+            LoadRun(layer=loads[0].layer, state=loads[0].state, status="queued") for loads in plans
+        ]
+        session.add_all(runs)
+        session.flush()
+        return [run.id for run in runs]
+
+
+def run_loads(
+    engine: Engine, plans: Sequence[Sequence[Load]], run_ids: Sequence[int] | None = None
+) -> None:
     """Run each layer and state's loads, several at once, downloading each link only once.
 
     ``boundaries.states`` loads run first, because loads cut at the state line read the
@@ -342,21 +367,31 @@ def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
     it, then read the same kept file. A link's download is deleted once every load using
     it has finished, unless one of them failed.
 
+    A load canceled while it's queued never starts.
+
     Args:
         engine: Engine for the reference database.
         plans: The loads for each layer and state, from ``plan_loads``.
+        run_ids: Each layer and state's queued run, from ``queue_runs``, in the order of
+            ``plans``. ``None`` queues them here.
 
     Raises:
         LoadsFailedError: One or more loads failed. Each is recorded as ``failed``, and
             the other loads still run. The failed loads are listed in the order asked.
     """
-    outlines = [loads for loads in plans if loads[0].layer == STATES_LAYER]
-    others = [loads for loads in plans if loads[0].layer != STATES_LAYER]
-    LINKS.add(plans)
     errors: dict[int, str] = {}
+    if run_ids is None:
+        run_of = queue_each(engine, plans, errors)
+    else:
+        run_of = {id(loads): run_id for loads, run_id in zip(plans, run_ids, strict=True)}
+    queued = [loads for loads in plans if id(loads) in run_of]
+    outlines = [loads for loads in queued if loads[0].layer == STATES_LAYER]
+    others = [loads for loads in queued if loads[0].layer != STATES_LAYER]
+    LINKS.add(queued)
     for group in (outlines, others):
         futures = [
-            SCHEDULER.submit(load_hosts(loads), partial(run_plan, engine, loads)) for loads in group
+            SCHEDULER.submit(load_hosts(loads), partial(run_plan, engine, loads, run_of[id(loads)]))
+            for loads in group
         ]
         for loads, future in zip(group, futures, strict=True):
             error = future_error(future)
@@ -371,6 +406,33 @@ def run_loads(engine: Engine, plans: Sequence[Sequence[Load]]) -> None:
         )
 
 
+def queue_each(
+    engine: Engine, plans: Sequence[Sequence[Load]], errors: dict[int, str]
+) -> dict[int, int]:
+    """Record each layer and state as a ``queued`` load, one at a time.
+
+    A load whose row can't be recorded is logged, and its error is added to ``errors``,
+    so the other loads still run.
+
+    Args:
+        engine: Engine for the reference database.
+        plans: The loads for each layer and state, from ``plan_loads``.
+        errors: Each failed layer and state's error, by ``id()`` of its loads. Filled in.
+
+    Returns:
+        Each recorded layer and state's run id, by ``id()`` of its loads.
+    """
+    run_of: dict[int, int] = {}
+    for loads in plans:
+        layer, state = loads[0].layer, loads[0].state
+        try:
+            [run_of[id(loads)]] = queue_runs(engine, [loads])
+        except SQLAlchemyError as error:
+            log.exception("load_not_started", layer=layer, state=state)
+            errors[id(loads)] = f"{layer} in {state} failed: {readable_error(error)}"
+    return run_of
+
+
 def future_error(future: Future[None]) -> str | None:
     """Wait for a load and return why it failed, or ``None`` when it succeeded or was canceled."""
     error = future.exception()
@@ -379,12 +441,13 @@ def future_error(future: Future[None]) -> str | None:
     return readable_error(error)
 
 
-def run_plan(engine: Engine, loads: Sequence[Load]) -> None:
+def run_plan(engine: Engine, loads: Sequence[Load], run_id: int) -> None:
     """Run one layer and state's loads, then release the links it used.
 
     Args:
         engine: Engine for the reference database.
         loads: The layer and state's loads, one per source.
+        run_id: The load's queued ``public.load_runs`` row.
 
     Raises:
         LoadError: The load failed, or anything else ``run_layer`` raised.
@@ -392,7 +455,7 @@ def run_plan(engine: Engine, loads: Sequence[Load]) -> None:
     succeeded = False
     downloaded: list[tuple[str, str]] = []
     try:
-        downloaded = run_layer(engine, loads)
+        downloaded = run_layer(engine, loads, run_id)
         succeeded = True
     finally:
         LINKS.finish(loads, downloaded, succeeded=succeeded)
@@ -591,6 +654,31 @@ def check_canceled() -> None:
         raise LoadCanceledError("The load was canceled.")
 
 
+def cancel_run(engine: Engine, run_id: int) -> bool:
+    """Cancel a queued or running load.
+
+    A queued load is recorded as ``canceled`` at once and never starts. A running load
+    stops soon after, and records itself as ``canceled``.
+
+    Args:
+        engine: Engine for the reference database.
+        run_id: The load's ``public.load_runs`` row.
+
+    Returns:
+        ``False`` when the load isn't queued, or isn't running in this API process.
+    """
+    with engine.begin() as connection:
+        result = connection.execute(
+            update(LoadRun)
+            .where(LoadRun.id == run_id, LoadRun.status == "queued")
+            .values(status="canceled", finished_at=func.now())
+        )
+    if result.rowcount:
+        log.info("load_canceled", run_id=run_id, queued=True)
+        return True
+    return cancel_load(run_id)
+
+
 def cancel_load(run_id: int) -> bool:
     """Cancel a load running in this API process.
 
@@ -690,7 +778,7 @@ class LayerRun:
         )
 
 
-def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+def run_layer(engine: Engine, loads: Sequence[Load], run_id: int) -> list[tuple[str, str]]:
     """Download and stage each source of one layer and state, then swap them in together.
 
     Downloads and GDAL tools are stopped once the load has run for
@@ -699,9 +787,11 @@ def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
     Args:
         engine: Engine for the reference database.
         loads: The layer and state's loads, one per source.
+        run_id: The load's queued ``public.load_runs`` row.
 
     Returns:
-        The link and download key of each file downloaded, for deleting them later.
+        The link and download key of each file downloaded, for deleting them later. Empty
+        when the load was canceled before it started.
 
     Raises:
         LoadError: A download, staging, or the swap failed, or the load ran past its
@@ -710,25 +800,35 @@ def run_layer(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
     """
     token = LOAD_DEADLINE.set(time.monotonic() + settings.reference_load_timeout)
     try:
-        return run_layer_until_deadline(engine, loads)
+        return run_layer_until_deadline(engine, loads, run_id)
     finally:
         LOAD_DEADLINE.reset(token)
 
 
-def run_layer_until_deadline(engine: Engine, loads: Sequence[Load]) -> list[tuple[str, str]]:
+def run_layer_until_deadline(
+    engine: Engine, loads: Sequence[Load], run_id: int
+) -> list[tuple[str, str]]:
     """Run ``run_layer``'s steps, with ``LOAD_DEADLINE`` already set for this load."""
     layer, state = loads[0].layer, loads[0].state
-    try:
-        run_id = start_run(engine, layer, state)
-    except SQLAlchemyError:
-        log.exception("load_not_started", layer=layer, state=state)
-        raise
-    run = LayerRun(engine, run_id)
-    run_log = log.bind(layer=layer, state=state, run_id=run.run_id)
-    run_log.info("load_started", sources=len(loads))
+    run_log = log.bind(layer=layer, state=state, run_id=run_id)
+    # Registered before the load is marked running, so a cancel always finds it.
     cancel = threading.Event()
     with RUNNING_LOADS_LOCK:
         RUNNING_LOADS[run_id] = cancel
+    try:
+        started = start_run(engine, run_id)
+    except SQLAlchemyError:
+        run_log.exception("load_not_started")
+        with RUNNING_LOADS_LOCK:
+            RUNNING_LOADS.pop(run_id, None)
+        raise
+    if not started:
+        with RUNNING_LOADS_LOCK:
+            RUNNING_LOADS.pop(run_id, None)
+        run_log.info("load_skipped", reason="canceled while queued")
+        return []
+    run = LayerRun(engine, run_id)
+    run_log.info("load_started", sources=len(loads))
     cancel_token = LOAD_CANCEL.set(cancel)
     try:
         settings.reference_work_dir.mkdir(parents=True, exist_ok=True)
@@ -1725,13 +1825,23 @@ def drop_staged(engine: Engine, staged_names: set[str]) -> None:
             Table(name, MetaData(), schema=STAGING_SCHEMA).drop(connection, checkfirst=True)
 
 
-def start_run(engine: Engine, layer: str, state: str) -> int:
-    """Record a ``running`` load and return its id. Committed right away so it's visible."""
-    with Session(engine) as session, session.begin():
-        run = LoadRun(layer=layer, state=state, status="running")
-        session.add(run)
-        session.flush()
-        return run.id
+def start_run(engine: Engine, run_id: int) -> bool:
+    """Record a queued load as ``running``, from now. Committed right away so it's visible.
+
+    Args:
+        engine: Engine for the reference database.
+        run_id: The load's ``public.load_runs`` row.
+
+    Returns:
+        ``False`` when the load is no longer queued, because it was canceled.
+    """
+    with engine.begin() as connection:
+        result = connection.execute(
+            update(LoadRun)
+            .where(LoadRun.id == run_id, LoadRun.status == "queued")
+            .values(status="running", started_at=func.now())
+        )
+    return bool(result.rowcount)
 
 
 def set_stage(engine: Engine, run_ids: Sequence[int], stage_name: str) -> None:
@@ -1757,10 +1867,10 @@ def record_progress(
 
 
 def fail_interrupted_runs(engine: Engine) -> int:
-    """Record loads still ``running`` as failed. Run when the API starts.
+    """Record loads still ``queued`` or ``running`` as failed. Run when the API starts.
 
-    A load runs inside the API, so one still ``running`` when the API starts was stopped
-    partway by the API stopping. Its layer rows were not changed.
+    A load runs inside the API, so one still ``queued`` or ``running`` when the API starts
+    was stopped by the API stopping. Its layer rows were not changed.
 
     Args:
         engine: Engine for the reference database.
@@ -1771,7 +1881,7 @@ def fail_interrupted_runs(engine: Engine) -> int:
     with engine.begin() as connection:
         result = connection.execute(
             update(LoadRun)
-            .where(LoadRun.status == "running")
+            .where(LoadRun.status.in_(("queued", "running")))
             .values(
                 status="failed",
                 stage=None,

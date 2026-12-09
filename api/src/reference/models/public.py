@@ -55,6 +55,9 @@ class Source(ReferenceBase):
 class LoadRun(ReferenceBase):
     """One row per load of a layer for a state.
 
+    A load is ``queued`` from the moment it's asked for until it has room to start, then
+    ``running``, then ``succeeded``, ``failed``, or ``canceled``.
+
     While a load is running, ``stage`` is ``downloading``, ``unzipping``, ``copying`` (into
     staging), or ``swapping`` (into the final table). ``progress_done`` and
     ``progress_total`` say how far along the stage is: bytes while downloading or
@@ -65,7 +68,9 @@ class LoadRun(ReferenceBase):
 
     __tablename__ = "load_runs"
     __table_args__ = (
-        CheckConstraint("status IN ('running', 'succeeded', 'failed', 'canceled')", name="status"),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'succeeded', 'failed', 'canceled')", name="status"
+        ),
         CheckConstraint(
             "stage IN ('downloading', 'unzipping', 'copying', 'swapping')", name="stage"
         ),

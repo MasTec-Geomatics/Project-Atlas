@@ -1,0 +1,43 @@
+# Local development PostgreSQL instance (with PostGIS).
+# Holds the `atlas` and `reference` databases.
+#
+# The credentials come from Doppler, so start it with:
+#   doppler run -- docker compose -f deploy/local/compose.yaml up -d
+#
+# On first start, with an empty volume, it creates the `reference` database and its roles.
+name: project-atlas
+
+services:
+  postgis:
+    image: docker.io/postgis/postgis:18-3.6
+    container_name: postgres-postgis
+    environment:
+      POSTGRES_USER: ${DATABASE_USER:?}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?}
+      POSTGRES_DB: ${DATABASE_NAME:?}
+    ports:
+      - "5432:5432"
+    volumes:
+      # PostgreSQL 18+ images keep data under /var/lib/postgresql/18/docker.
+      - postgres-data:/var/lib/postgresql
+    configs:
+      - source: reference-setup
+        target: /docker-entrypoint-initdb.d/10-reference-setup.sql
+
+configs:
+  reference-setup:
+    content: |
+      -- The reference database and its roles (ADR 0019).
+      SELECT 'CREATE ROLE reference_reader NOLOGIN'
+      WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'reference_reader')\gexec
+
+      SELECT 'CREATE ROLE reference_maintainer NOLOGIN'
+      WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'reference_maintainer')\gexec
+
+      GRANT reference_reader TO reference_maintainer;
+
+      SELECT 'CREATE DATABASE reference'
+      WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'reference')\gexec
+
+volumes:
+  postgres-data:
