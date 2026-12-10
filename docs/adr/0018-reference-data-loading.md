@@ -145,20 +145,45 @@ states loaded federal-only.
 - **Pause change checks** while the older API is serving: stop the weekly check, and don't use **Check for updates** or
   act on its results. The newer API ignores checks the older one recorded. After upgrading again, run a check.
 - **If the schema has to be downgraded** below `7d1e5c0a9b42`, save the federal-only loads first. The downgrade drops the
-  column, and upgrading again marks every load as not federal-only:
+  column, and upgrading again marks every load as not federal-only.
 
-  ```sql
-  CREATE TABLE public.federal_only_runs AS SELECT id FROM public.load_runs WHERE federal_only;
-  ```
+To downgrade:
 
-  After upgrading again, and before any change check, put them back:
+1. Tell maintainers not to start loads, and wait for the queued and running ones to end. Stop the weekly check.
+2. Stop every API process, so no load can start after the list is saved. Then make sure none was left unfinished. This
+   must return 0; otherwise start the API again and go back to step 1:
 
-  ```sql
-  UPDATE public.load_runs SET federal_only = true WHERE id IN (SELECT id FROM public.federal_only_runs);
-  DROP TABLE public.federal_only_runs;
-  ```
+   ```sql
+   SELECT count(*) FROM public.load_runs WHERE status IN ('queued', 'running');
+   ```
 
-  If they weren't saved, load the affected layers again. Until then their update results can't be trusted.
+3. With the API still stopped, save the list, then downgrade:
+
+   ```sql
+   CREATE TABLE public.federal_only_runs AS SELECT id FROM public.load_runs WHERE federal_only;
+   ```
+
+4. Start the older API. Keep change checks paused.
+
+To upgrade again:
+
+1. Wait for loads to end, stop every API process, and upgrade the schema.
+2. With the API still stopped, put the list back:
+
+   ```sql
+   UPDATE public.load_runs SET federal_only = true WHERE id IN (SELECT id FROM public.federal_only_runs);
+   ```
+
+3. Make sure every saved load is marked. This must return 0:
+
+   ```sql
+   SELECT count(*) FROM public.federal_only_runs AS saved
+   LEFT JOIN public.load_runs AS run USING (id) WHERE run.federal_only IS NOT TRUE;
+   ```
+
+4. Drop `public.federal_only_runs`, start the new API, run a check, and start the weekly check again.
+
+If the list wasn't saved, load the affected layers again. Until then their update results can't be trusted.
 
 ### Maintainer Admin Page
 

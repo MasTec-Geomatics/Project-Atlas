@@ -35,13 +35,19 @@ def foreign_key_definition(constraint: ForeignKeyConstraint) -> tuple[object, ..
     """What a foreign key does, with ``public`` left out of the table it points to.
 
     PostgreSQL reads a key to a ``public`` table back as ``load_runs.id``, and the models
-    write ``public.load_runs.id``.
+    write ``public.load_runs.id``. The options are compared the way Alembic compares them:
+    ``NO ACTION`` is the same as none, and a key is deferred, deferrable, or neither.
     """
     targets = [
         (key.parent.name, key.target_fullname.removeprefix("public."))
         for key in constraint.elements
     ]
-    return targets, constraint.ondelete, constraint.onupdate
+    actions = [
+        None if action is None or action.upper() == "NO ACTION" else action.upper()
+        for action in (constraint.ondelete, constraint.onupdate)
+    ]
+    deferred = (constraint.initially or "").upper() == "DEFERRED"
+    return targets, actions, deferred, deferred or bool(constraint.deferrable)
 
 
 def include_object(
