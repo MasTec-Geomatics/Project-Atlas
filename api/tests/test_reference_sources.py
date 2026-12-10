@@ -22,6 +22,14 @@ client = TestClient(app)
 
 URL = "/api/v1/reference/sources"
 
+# What the checks endpoint answers with nothing loaded and nothing checked.
+NOT_CHECKED: dict[str, Any] = {
+    "checked_at": None,
+    "checked_count": 0,
+    "unchecked_count": 0,
+    "updates": [],
+}
+
 PLACES_SOURCE: dict[str, Any] = {
     "layer": "boundaries.places",
     "download_url": "https://example.com/tl_2026_{fips}_place.zip",
@@ -338,6 +346,8 @@ def test_updates_from_the_last_check(api_engine: Engine) -> None:
     pulled_text = "2026-11-01T00:00:00Z"
     assert response.json() == {
         "checked_at": "2026-11-09T00:00:00Z",
+        "checked_count": 3,
+        "unchecked_count": 0,
         "updates": [
             {
                 "layer": "boundaries.states",
@@ -368,7 +378,9 @@ def test_load_during_a_check_drops_its_result(api_engine: Engine, provider: Prov
 
     load.check_sources(api_engine, progress=load_again)
 
-    assert client.get(f"{URL}/checks").json()["updates"] == []
+    found = client.get(f"{URL}/checks").json()
+    assert found["checked_at"] is not None
+    assert (found["checked_count"], found["unchecked_count"], found["updates"]) == (0, 1, [])
 
 
 def test_check_without_its_load_is_not_shown(api_engine: Engine) -> None:
@@ -377,9 +389,9 @@ def test_check_without_its_load_is_not_shown(api_engine: Engine) -> None:
     add_run(api_engine, "hydro.wetlands", "TX", when)
     add_check(api_engine, "hydro.wetlands", "TX", when, run_id=None, update=True, error=None)
 
-    assert client.get(f"{URL}/checks").json() == {"checked_at": None, "updates": []}
+    assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
 
 
 def test_no_checks_yet(api_engine: Engine) -> None:
     """Before the first check, there's no check time and nothing to list."""
-    assert client.get(f"{URL}/checks").json() == {"checked_at": None, "updates": []}
+    assert client.get(f"{URL}/checks").json() == NOT_CHECKED

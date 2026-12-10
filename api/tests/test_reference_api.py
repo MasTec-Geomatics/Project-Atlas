@@ -22,7 +22,7 @@ from src.reference.models.public import LoadRun, Source
 from tests.conftest import Provider
 from tests.datasets import COUNTIES, WETLANDS, write_zip
 from tests.logs import find
-from tests.test_reference_load import add_source, loaded_table, rows
+from tests.test_reference_load import add_source, database_refuses, loaded_table, rows
 
 client = TestClient(app)
 
@@ -144,6 +144,22 @@ def test_federal_only_replaces_state_source_rows(api_engine: Engine, provider: P
     assert response.json() == {"loads": asked}
     assert rows(api_engine, texas) == [("L1UBH",), ("PEM1C",)]
     assert len(provider.requests("wetlands_tx.zip")) == 1
+
+
+def test_federal_only_swap_and_success_commit_together(
+    api_engine: Engine, provider: Provider
+) -> None:
+    """When the success can't be recorded, the state's rows and its last load both stay."""
+    add_federal_and_texas_wetlands(api_engine, provider)
+    client.post(URL, json=[{"layer": "hydro.wetlands", "state": "TX"}])
+
+    with database_refuses(api_engine, "public.load_runs", "UPDATE", "NEW.status = 'succeeded'"):
+        client.post(URL, json=[{"layer": "hydro.wetlands", "state": "TX", "federal_only": True}])
+
+    wetlands = loaded_table("hydro.wetlands", "attribute")
+    assert rows(api_engine, select(wetlands.c.attribute)) == [("PFO1A",)]
+    runs = select(LoadRun.status, LoadRun.federal_only).order_by(LoadRun.id)
+    assert rows(api_engine, runs) == [("succeeded", False), ("failed", True)]
 
 
 def test_federal_only_needs_an_enabled_federal_source(

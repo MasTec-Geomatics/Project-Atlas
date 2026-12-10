@@ -934,15 +934,16 @@ def run_layer_until_deadline(
             check_canceled()
             RUNNING_LOADS.pop(run_id, None)
         set_stage(engine, [run.run_id], "swapping")
-        rows_loaded = swap(engine, layer, state, run.staged)
         source_version = "; ".join(run.versions) or None
-        finish_run(
-            engine,
-            run.run_id,
-            status="succeeded",
-            source_version=source_version,
-            rows_loaded=rows_loaded,
-        )
+        with engine.begin() as connection:
+            rows_loaded = swap(connection, layer, state, run.staged)
+            finalize_run(
+                connection,
+                run.run_id,
+                status="succeeded",
+                source_version=source_version,
+                rows_loaded=rows_loaded,
+            )
         run_log.info("load_succeeded", rows_loaded=rows_loaded, source_version=source_version)
     except LoadCanceledError:
         run_log.info("load_canceled")
@@ -1855,14 +1856,14 @@ def staged_rows(
     )
 
 
-def swap(engine: Engine, layer: str, state: str, staged: Sequence[tuple[Load, str]]) -> int:
-    """Replace the state's rows in a layer with its staged sources, in one transaction.
+def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[Load, str]]) -> int:
+    """Replace the state's rows in a layer with its staged sources, in the caller's transaction.
 
     The layer table is created the first time, and any new provider field is added as a
     column. The state's view, such as ``energy.pipelines_tx``, is created or replaced.
 
     Args:
-        engine: Engine for the reference database.
+        connection: Open transaction for the swap and success record.
         layer: Layer name, such as ``energy.pipelines``.
         state: Two-letter state code, such as ``TX``.
         staged: Each load and the name of the table it was staged into.
@@ -1874,33 +1875,32 @@ def swap(engine: Engine, layer: str, state: str, staged: Sequence[tuple[Load, st
         LoadError: A kept field is missing, or the state's outline is needed and not
             loaded.
     """
-    with engine.begin() as connection:
-        # One swap of a layer at a time, so two states loading at once don't both create
-        # the table or add the same column. Released when the transaction ends.
-        connection.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
-        staged_tables = [
-            Table(name, MetaData(), schema=STAGING_SCHEMA, autoload_with=connection)
-            for _, name in staged
-        ]
-        if any(load.clip_to_state for load, _ in staged) and not has_outline(connection, state):
-            raise LoadError(
-                f"{layer} is cut at the state line. "
-                f"Load {STATES.schema}.{STATES.name} for {state} first."
-            )
-        table = add_columns(connection, layer_table(connection, layer), staged_tables)
+    # One swap of a layer at a time, so two states loading at once don't both create
+    # the table or add the same column. Released when the transaction ends.
+    connection.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
+    staged_tables = [
+        Table(name, MetaData(), schema=STAGING_SCHEMA, autoload_with=connection)
+        for _, name in staged
+    ]
+    if any(load.clip_to_state for load, _ in staged) and not has_outline(connection, state):
+        raise LoadError(
+            f"{layer} is cut at the state line. "
+            f"Load {STATES.schema}.{STATES.name} for {state} first."
+        )
+    table = add_columns(connection, layer_table(connection, layer), staged_tables)
 
-        in_state = table.c.state == state
-        connection.execute(delete(table).where(in_state))
-        for (load, _), staged_table in zip(staged, staged_tables, strict=True):
-            columns, rows = staged_rows(load, staged_table, table)
-            connection.execute(insert(table).from_select(columns, rows))
+    in_state = table.c.state == state
+    connection.execute(delete(table).where(in_state))
+    for (load, _), staged_table in zip(staged, staged_tables, strict=True):
+        columns, rows = staged_rows(load, staged_table, table)
+        connection.execute(insert(table).from_select(columns, rows))
 
-        view_schema, view_name = state_view_name(layer, state).split(".")
-        view = Table(view_name, MetaData(), schema=view_schema)
-        connection.execute(DropView(view, if_exists=True))
-        connection.execute(CreateView(select(table).where(in_state), view_name, schema=view_schema))
-        rows_loaded = connection.scalar(select(func.count()).select_from(table).where(in_state))
-        return rows_loaded or 0
+    view_schema, view_name = state_view_name(layer, state).split(".")
+    view = Table(view_name, MetaData(), schema=view_schema)
+    connection.execute(DropView(view, if_exists=True))
+    connection.execute(CreateView(select(table).where(in_state), view_name, schema=view_schema))
+    rows_loaded = connection.scalar(select(func.count()).select_from(table).where(in_state))
+    return rows_loaded or 0
 
 
 def has_outline(connection: Connection, state: str) -> bool:
@@ -2001,26 +2001,41 @@ def finish_run(
     run_id: int,
     *,
     status: str,
+    error: str | None = None,
+) -> None:
+    """Record a failed or canceled load once its work has stopped."""
+    with engine.begin() as connection:
+        finalize_run(connection, run_id, status=status, error=error)
+
+
+def finalize_run(
+    connection: Connection,
+    run_id: int,
+    *,
+    status: str,
     source_version: str | None = None,
     rows_loaded: int | None = None,
     error: str | None = None,
 ) -> None:
-    """Record how a load ended."""
-    with engine.begin() as connection:
-        connection.execute(
-            update(LoadRun)
-            .where(LoadRun.id == run_id)
-            .values(
-                status=status,
-                stage=None,
-                progress_done=None,
-                progress_total=None,
-                source_version=source_version,
-                rows_loaded=rows_loaded,
-                error=error,
-                finished_at=func.now(),
-            )
+    """Record the outcome inside the caller's transaction."""
+    result = connection.execute(
+        update(LoadRun)
+        # A disconnect during commit can leave the client unsure whether the swap and
+        # its success row committed. A later failure update must preserve a terminal row.
+        .where(LoadRun.id == run_id, LoadRun.status.in_(("queued", "running")))
+        .values(
+            status=status,
+            stage=None,
+            progress_done=None,
+            progress_total=None,
+            source_version=source_version,
+            rows_loaded=rows_loaded,
+            error=error,
+            finished_at=func.clock_timestamp(),
         )
+    )
+    if status == "succeeded" and result.rowcount != 1:
+        raise LoadError("The load run changed before the replacement data could be committed.")
 
 
 @dataclass(frozen=True)

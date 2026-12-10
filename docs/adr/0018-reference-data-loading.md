@@ -92,7 +92,7 @@ through these steps together, so the file is downloaded and staged once:
 3. **Swap** each state into the final table in its own transaction, using the field mapping and `keep`, and cutting at
    the state line when `clip_to_state` is set. Only that state's rows are replaced (ADR 0021).
 4. **Record** each state's run in `public.load_runs`: layer, state, status, source version, row count, error, start and
-   finish times.
+   finish times. The swap and its success record commit together, so a failed load always leaves the previous rows.
 
 If the download or staging fails, every state that uses that link is recorded as `failed`.
 
@@ -133,7 +133,8 @@ runs weekly and records the result in `public.source_checks`. A check never star
 
 Each result records the load it checked and counts only for that load. Once the layer is loaded again for the state, the
 result is no longer shown, even if the check was running during the load. The new load has no result until the next
-check, and never gets one if its sources are all services or shares.
+check, and never gets one if its sources are all services or shares. The admin page shows how many loads were checked
+and how many weren't.
 
 ### Rolling Back
 

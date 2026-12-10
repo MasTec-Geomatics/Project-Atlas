@@ -213,11 +213,17 @@ export interface SourceUpdateRead {
  * What the last change check found.
  *
  * Attributes:
- *     checked_at: When the last check ran, or ``None`` before the first one.
+ *     checked_at: When the last check ran, or ``None`` before the first one. Layers may
+ *         have been loaded again since.
+ *     checked_count: How many layers and states have a check of their newest load.
+ *     unchecked_count: How many don't: loaded since the last check, or loaded only from
+ *         services or shares, which can't be checked.
  *     updates: The loaded layers with a newer file or an error, by layer and state.
  */
 export interface SourceChecksRead {
   checked_at: string | null;
+  checked_count: number;
+  unchecked_count: number;
   updates: SourceUpdateRead[];
 }
 
@@ -1973,8 +1979,9 @@ export const getReferenceListSourceChecksUrl = () => {
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, and each loaded layer and state whose newest check found
- *     a newer file or an error, with when it was last loaded.
+ *     When the last check ran, how many layers and states have their newest load checked
+ *     and how many don't, and each one whose check found a newer file or an error, with
+ *     when it was last loaded.
  * @summary List Source Checks
  */
 export const referenceListSourceChecks = async (
@@ -2029,8 +2036,9 @@ export type ReferenceListSourceChecksQueryError = ErrorType<unknown>;
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, and each loaded layer and state whose newest check found
- *     a newer file or an error, with when it was last loaded.
+ *     When the last check ran, how many layers and states have their newest load checked
+ *     and how many don't, and each one whose check found a newer file or an error, with
+ *     when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<
@@ -2063,8 +2071,9 @@ export function useReferenceListSourceChecks<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, and each loaded layer and state whose newest check found
- *     a newer file or an error, with when it was last loaded.
+ *     When the last check ran, how many layers and states have their newest load checked
+ *     and how many don't, and each one whose check found a newer file or an error, with
+ *     when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<
@@ -2097,8 +2106,9 @@ export function useReferenceListSourceChecks<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, and each loaded layer and state whose newest check found
- *     a newer file or an error, with when it was last loaded.
+ *     When the last check ran, how many layers and states have their newest load checked
+ *     and how many don't, and each one whose check found a newer file or an error, with
+ *     when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<
@@ -2123,8 +2133,9 @@ export function useReferenceListSourceChecks<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, and each loaded layer and state whose newest check found
- *     a newer file or an error, with when it was last loaded.
+ *     When the last check ran, how many layers and states have their newest load checked
+ *     and how many don't, and each one whose check found a newer file or an error, with
+ *     when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<

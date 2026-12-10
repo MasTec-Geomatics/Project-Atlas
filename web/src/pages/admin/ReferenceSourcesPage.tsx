@@ -676,8 +676,13 @@ export function ReferenceSourcesPage() {
               {updatesError}
             </Alert>
           )}
-          {lastCheck?.checked_at && lastCheck.updates.length === 0 && (
-            <Text>No updates found for the layers checked.</Text>
+          {lastCheck && lastCheck.checked_count > 0 && lastCheck.updates.length === 0 && (
+            <Text>{`No updates found. Loads checked: ${lastCheck.checked_count}.`}</Text>
+          )}
+          {lastCheck?.checked_at && lastCheck.unchecked_count > 0 && (
+            <Text size="sm">
+              {`Loads not checked: ${lastCheck.unchecked_count}. They're newer than the last check, or come from a service or share.`}
+            </Text>
           )}
           {lastCheck && lastCheck.updates.length > 0 && (
             <Table.ScrollContainer minWidth={0} type="native">

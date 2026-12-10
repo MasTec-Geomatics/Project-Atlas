@@ -355,11 +355,17 @@ class SourceChecksRead(BaseModel):
     """What the last change check found.
 
     Attributes:
-        checked_at: When the last check ran, or ``None`` before the first one.
+        checked_at: When the last check ran, or ``None`` before the first one. Layers may
+            have been loaded again since.
+        checked_count: How many layers and states have a check of their newest load.
+        unchecked_count: How many don't: loaded since the last check, or loaded only from
+            services or shares, which can't be checked.
         updates: The loaded layers with a newer file or an error, by layer and state.
     """
 
     checked_at: datetime | None
+    checked_count: int
+    unchecked_count: int
     updates: list[SourceUpdateRead]
 
 
@@ -769,34 +775,46 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
         engine: Engine for the reference database.
 
     Returns:
-        When the last check ran, and each loaded layer and state whose newest check found
-        a newer file or an error, with when it was last loaded.
+        When the last check ran, how many layers and states have their newest load checked
+        and how many don't, and each one whose check found a newer file or an error, with
+        when it was last loaded.
     """
     loaded = (
-        select(LoadRun.id, LoadRun.finished_at)
+        select(LoadRun.id, LoadRun.layer, LoadRun.state, LoadRun.finished_at)
         .where(LoadRun.status == "succeeded")
         .ext(distinct_on(LoadRun.layer, LoadRun.state))
         .order_by(LoadRun.layer, LoadRun.state, LoadRun.started_at.desc())
         .subquery()
     )
+    last_check = (
+        select(func.max(SourceCheck.checked_at))
+        .where(SourceCheck.load_run_id.is_not(None))
+        .scalar_subquery()
+    )
+    # Each newest load with its own newest check, or with none. One query, so a load or check
+    # that finishes meanwhile can't make the counts, updates, and time disagree.
     newest = (
-        select(SourceCheck, loaded.c.finished_at)
-        .join(loaded, SourceCheck.load_run_id == loaded.c.id)
-        .ext(distinct_on(SourceCheck.layer, SourceCheck.state))
-        .order_by(SourceCheck.layer, SourceCheck.state, SourceCheck.checked_at.desc())
+        select(
+            loaded.c.layer,
+            loaded.c.state,
+            loaded.c.finished_at,
+            SourceCheck,
+            last_check.label("last_check"),
+        )
+        .outerjoin(SourceCheck, SourceCheck.load_run_id == loaded.c.id)
+        .ext(distinct_on(loaded.c.layer, loaded.c.state))
+        .order_by(loaded.c.layer, loaded.c.state, SourceCheck.checked_at.desc())
     )
     with Session(engine) as session:
-        checked_at = session.scalar(
-            select(func.max(SourceCheck.checked_at)).where(SourceCheck.load_run_id.is_not(None))
-        )
-        updates = [
-            SourceUpdateRead(
-                layer=check.layer,
-                state=check.state,
-                last_pulled=last_pulled,
-                error=check.error,
-            )
-            for check, last_pulled in session.execute(newest)
+        found = session.execute(newest).all()
+    checked = [row for row in found if row.SourceCheck is not None]
+    return SourceChecksRead(
+        checked_at=found[0].last_check if found else None,
+        checked_count=len(checked),
+        unchecked_count=len(found) - len(checked),
+        updates=[
+            SourceUpdateRead(layer=layer, state=state, last_pulled=last_pulled, error=check.error)
+            for layer, state, last_pulled, check, _ in checked
             if check.update_available or check.error is not None
-        ]
-    return SourceChecksRead(checked_at=checked_at, updates=updates)
+        ],
+    )
