@@ -32,6 +32,14 @@ PLACES_SOURCE: dict[str, Any] = {
 }
 
 
+NOT_CHECKED: dict[str, Any] = {
+    "checked_at": None,
+    "checked_count": 0,
+    "unchecked_count": 0,
+    "updates": [],
+}
+
+
 def test_add_federal_and_state_sources(api_engine: Engine) -> None:
     """A layer can have a federal source and sources for each state."""
     federal = client.post(URL, json=PLACES_SOURCE)
@@ -278,6 +286,127 @@ def test_run_source_checks_streams_each_source(api_engine: Engine, provider: Pro
     ]
 
 
+@pytest.mark.parametrize("access_type", ["file", "service", "share"])
+def test_federal_only_load_is_checked_against_the_federal_source(
+    api_engine: Engine, provider: Provider, access_type: str
+) -> None:
+    """After a federal-only load, the state's own source isn't checked, whatever its type."""
+    write_zip(provider.folder, "wetlands", WETLANDS)
+    add_source(api_engine, layer="hydro.wetlands", download_url=f"{provider.url}/wetlands.zip")
+    add_source(
+        api_engine,
+        layer="hydro.wetlands",
+        state="TX",
+        access_type=access_type,
+        download_url=f"{provider.url}/texas.zip",
+    )
+    run_loads(api_engine, [plan_loads(api_engine, "hydro.wetlands", "TX", federal_only=True)])
+
+    response = client.post(f"{URL}/checks")
+
+    assert check_events(response.text)[-1] == {"stage": "done", "checked": 1, "total": 1}
+    assert client.get(f"{URL}/checks").json()["updates"] == []
+    assert provider.requests("texas.zip") == []
+
+
+def test_update_results_follow_the_load_mode(api_engine: Engine, provider: Provider) -> None:
+    """Switching a pair's sources needs a new check, until one of the same file exists."""
+    load_wetlands(api_engine, provider, ["TX"])
+    write_zip(provider.folder, "texas", WETLANDS)
+    add_source(
+        api_engine, layer="hydro.wetlands", state="TX", download_url=f"{provider.url}/texas.zip"
+    )
+    for federal_only, checked in ((True, 0), (False, 0), (True, 1)):
+        plan = plan_loads(api_engine, "hydro.wetlands", "TX", federal_only=federal_only)
+        run_loads(api_engine, [plan])
+        before = client.get(f"{URL}/checks").json()
+        assert (before["checked_count"], before["unchecked_count"]) == (checked, 1 - checked)
+
+        assert load.check_sources(api_engine) == 1
+
+        after = client.get(f"{URL}/checks").json()
+        assert (after["checked_count"], after["unchecked_count"]) == (1, 0)
+        assert after["updates"] == []
+
+
+def test_check_planned_for_the_old_mode_does_not_hide_a_newer_result(
+    api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A state-source check that ends after a federal-only load and its check is passed over."""
+    load_wetlands(api_engine, provider, [])
+    write_zip(provider.folder, "texas", WETLANDS)
+    add_source(
+        api_engine, layer="hydro.wetlands", state="TX", download_url=f"{provider.url}/texas.zip"
+    )
+    run_loads(api_engine, [plan_loads(api_engine, "hydro.wetlands", "TX")])
+    ask = load.current_version
+
+    def switch_mode_first(url: str, retry_until: float) -> tuple[str | None, str | None, datetime]:
+        """Load federal-only and check that, before the older check asks the state source."""
+        monkeypatch.setattr(load, "current_version", ask)
+        plan = plan_loads(api_engine, "hydro.wetlands", "TX", federal_only=True)
+        run_loads(api_engine, [plan])
+        assert load.check_sources(api_engine) == 1
+        return ask(url, retry_until)
+
+    monkeypatch.setattr(load, "current_version", switch_mode_first)
+    assert load.check_sources(api_engine) == 1
+
+    checks = client.get(f"{URL}/checks").json()
+    assert (checks["checked_count"], checks["unchecked_count"]) == (1, 0)
+    assert checks["updates"] == []
+
+
+def test_failed_check_counts_only_for_the_load_before_it(
+    api_engine: Engine, provider: Provider
+) -> None:
+    """After a reload, a check that failed before it asks for a new one."""
+    load_wetlands(api_engine, provider, ["TX"])
+    (provider.folder / "wetlands.zip").unlink()
+    assert load.check_sources(api_engine) == 1
+    before = client.get(f"{URL}/checks").json()
+    assert (before["checked_count"], before["unchecked_count"]) == (1, 0)
+
+    write_zip(provider.folder, "wetlands", WETLANDS)
+    run_loads(api_engine, [plan_loads(api_engine, "hydro.wetlands", "TX")])
+
+    after = client.get(f"{URL}/checks").json()
+    assert (after["checked_count"], after["unchecked_count"]) == (0, 1)
+    [outdated] = after["updates"]
+    assert "predates the latest load" in outdated["error"]
+
+
+def test_update_says_whether_the_load_was_federal_only(
+    api_engine: Engine, provider: Provider
+) -> None:
+    """An update for a federal-only load says so, so it can be loaded the same way again."""
+    load_wetlands(api_engine, provider, ["LA"])
+    plan = plan_loads(api_engine, "hydro.wetlands", "TX", federal_only=True)
+    run_loads(api_engine, [plan])
+    [source] = client.get(URL).json()
+    client.patch(f"{URL}/{source['id']}", json={"source_layer": "wetlands"})
+
+    load.check_sources(api_engine)
+
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    assert [(row["state"], row["federal_only"], row["error"]) for row in updates] == [
+        ("LA", False, None),
+        ("TX", True, None),
+    ]
+
+
+def test_check_by_an_older_api_does_not_count_for_a_federal_only_load(
+    api_engine: Engine, provider: Provider
+) -> None:
+    """A check with no source fingerprint may have asked the state's own source."""
+    load_wetlands(api_engine, provider, [])
+    plan = plan_loads(api_engine, "hydro.wetlands", "TX", federal_only=True)
+    run_loads(api_engine, [plan])
+    add_check(api_engine, "hydro.wetlands", "TX", datetime.now(UTC), update=True, error=None)
+
+    assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
+
+
 def test_run_source_checks_with_nothing_loaded(api_engine: Engine) -> None:
     """With no layer loaded yet, the check ends right away with nothing checked."""
     response = client.post(f"{URL}/checks")
@@ -336,21 +465,30 @@ def test_updates_from_the_last_check(api_engine: Engine) -> None:
 
     assert response.json() == {
         "checked_at": "2026-11-09T00:00:00Z",
+        "checked_count": 1,
+        "unchecked_count": 0,
         "updates": [
             {
                 "layer": "boundaries.states",
                 "state": "TX",
                 "last_pulled": "2026-11-01T00:00:00Z",
+                "federal_only": False,
                 "error": None,
             },
-            {"layer": "hydro.wetlands", "state": "TX", "last_pulled": None, "error": "HTTP 404"},
+            {
+                "layer": "hydro.wetlands",
+                "state": "TX",
+                "last_pulled": None,
+                "federal_only": False,
+                "error": "HTTP 404",
+            },
         ],
     }
 
 
 def test_no_checks_yet(api_engine: Engine) -> None:
     """Before the first check, there's no check time and nothing to list."""
-    assert client.get(f"{URL}/checks").json() == {"checked_at": None, "updates": []}
+    assert client.get(f"{URL}/checks").json() == NOT_CHECKED
 
 
 @pytest.mark.parametrize("loaded_during_probe", [False, True])
@@ -703,7 +841,7 @@ def test_check_disappears_when_pair_has_no_effective_file_source(
     else:
         changes = {"is_enabled": False} if mode == "disable" else {"access_type": "service"}
         assert client.patch(f"{URL}/{source['id']}", json=changes).is_success
-    assert client.get(f"{URL}/checks").json() == {"checked_at": None, "updates": []}
+    assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
 
 
 def test_legacy_load_version_equality_does_not_verify_source(

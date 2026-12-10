@@ -633,6 +633,48 @@ def database_refuses(engine: Engine, table: str, statement: str, when: str) -> I
             connection.execute(text("DROP FUNCTION public.refuse_load_run()"))
 
 
+def test_finished_load_keeps_its_outcome(clean_engine: Engine, provider: Provider) -> None:
+    """A failure recorded after the success committed doesn't replace it."""
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    outcome = select(LoadRun.status, LoadRun.rows_loaded, LoadRun.error)
+    [run_id] = rows(clean_engine, select(LoadRun.id))[0]
+    assert isinstance(run_id, int)
+
+    load.finish_run(clean_engine, run_id, status="failed", error="lost the connection")
+
+    assert rows(clean_engine, outcome) == [("succeeded", 1, None)]
+
+
+def test_load_ended_by_another_api_does_not_swap(clean_engine: Engine, provider: Provider) -> None:
+    """A load another API process recorded as failed keeps the old rows and stays failed."""
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    states = loaded_table("boundaries.states", "name")
+    with clean_engine.begin() as connection:
+        connection.execute(update(states).values(name="Previously loaded Texas"))
+    ended: list[int] = []
+
+    def other_api_starts(*args: Any) -> None:
+        """Fail the load right before it records that it's swapping."""
+        if not ended and "UPDATE public.load_runs" in args[2] and "swapping" in str(args[3]):
+            ended.append(0)
+            ended.append(load.fail_interrupted_runs(clean_engine))
+
+    event.listen(clean_engine, "before_cursor_execute", other_api_starts)
+    try:
+        with pytest.raises(LoadsFailedError, match="changed before the replacement data"):
+            load_states(clean_engine, "boundaries.states", ["TX"])
+    finally:
+        event.remove(clean_engine, "before_cursor_execute", other_api_starts)
+
+    assert ended == [0, 1]
+    assert rows(clean_engine, select(states.c.name)) == [("Previously loaded Texas",)]
+    runs = select(LoadRun.status, LoadRun.stage, LoadRun.error).order_by(LoadRun.id)
+    assert rows(clean_engine, runs) == [
+        ("succeeded", None, None),
+        ("failed", None, "The API restarted during this load."),
+    ]
+
+
 def test_refused_failure_record_leaves_a_running_load_unverified(
     clean_engine: Engine, provider: Provider, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -1,6 +1,6 @@
 # 0018. Reference Data Loading
 
-**Status:** Accepted **Date:** 2026-11-12 **Updated:** 2026-11-19
+**Status:** Accepted **Date:** 2026-11-12 **Updated:** 2026-12-10
 
 ## Context
 
@@ -42,9 +42,42 @@ Everything a provider controls is data in `public.sources`, never code:
 
 - A source with no `state` is a **federal source** and covers every state. A source with a `state` is a **state source**
   and covers only that state.
-- A load uses the state source if there is one, otherwise the federal source.
+- A load uses the state source if there is one, otherwise the federal source. A pair sent with `"federal_only": true`
+  uses only the federal source (see [All States](#all-states-federal-only)).
 - Atlas starts with federal sources for `boundaries.states`, `boundaries.counties`, `boundaries.places`, and
   `hydro.wetlands`, added by the migration.
+
+### All States (Federal Only)
+
+**All states (Federal only)** on the admin page loads a layer for every state from its enabled federal sources. State
+sources are never used, so every state's rows come from the same provider.
+
+- `GET /api/v1/reference/layers` returns `has_federal_source` for each layer, read from `public.sources`. The page shows
+  only the layers where it's true.
+- The page sends one pair per state with `"federal_only": true`, and the API picks the sources. A layer with no enabled
+  federal source answers `422`, and nothing is started.
+- The same pair sent both with and without `federal_only` answers `422`.
+- Every pair in a request is planned from one snapshot of `public.sources`, so a source edited meanwhile can't give some
+  states the old link and others the new one.
+- An API from before `federal_only` ignores it and uses state sources. Don't send federal-only loads while one is still
+  serving requests (see [Upgrading From or Rolling Back to an Older API](#upgrading-from-or-rolling-back-to-an-older-api)).
+- The page's all-states row shows only federal-only loads. Other loads in progress are listed under it.
+  `GET /api/v1/reference/loads` returns the newest load of each kind for a layer and state, so loading a state from its
+  own source doesn't hide how its federal-only load ended.
+- Picking states one by one still uses the state source first.
+
+**It replaces data loaded from state sources.** A load replaces all of a state's rows in the layer, whichever source they
+came from. After an all-states load of a layer that has a Texas source:
+
+- Texas's rows are the federal ones. Anything only the Texas source had, such as extra features or fields, is gone from
+  the layer and from its `_tx` view. Columns only the Texas source filled stay in the table, empty for the new rows, so
+  a QGIS style, filter, or query that reads them finds nothing.
+- The previous rows aren't kept. To go back, pick Texas on its own and load the layer again. That gets the provider's
+  current file, which may differ from the one loaded before.
+- A state whose federal load fails or is canceled keeps its previous rows, so a layer can hold federal rows for some
+  states and state-source rows for others until those states are loaded again.
+- `public.load_runs` records the load as `federal_only`, and the change check then compares Texas with the federal
+  source. It goes back to the Texas source once Texas is loaded on its own.
 
 ### The Loader
 
@@ -102,6 +135,143 @@ the file's fields for it.
 
 A separate change check asks each source for its current version or last-updated date without downloading the data. It
 runs weekly and records the result in `public.source_checks`. A check never starts a load.
+
+Each load and each result records a fingerprint of the source settings it used. A federal-only load is checked against
+the federal sources only. When results are read, they're compared with the newest load and the current sources, so:
+
+- After a source is edited, or a state switches between its own source and the federal one, the old result asks for a new
+  check instead of reporting an update. An earlier result for the same settings and file version applies again.
+- A load from before fingerprints were recorded is shown as unverified until it's loaded again.
+- A load with no enabled file source left to check has no result. If a state source is disabled and a federal file source
+  takes over, the old result asks for a new check.
+- A check that failed before the latest load asks for a new one.
+- When two checks overlap, the one that asked the source later counts. A check of other source settings never hides one
+  of the current settings.
+
+An update for a federal-only load says so. To apply it to that state alone, send the pair with `"federal_only": true`;
+picking the state on the page uses its own source, and **All states (Federal only)** loads every state.
+
+The admin page shows how many loads have a result that still applies, and how many need a check or have no file to check.
+
+### Upgrading From or Rolling Back to an Older API
+
+An API from before `federal_only` differs in two ways that matter here:
+
+- It checks every state against its own source first, so its update results are wrong for states loaded federal-only.
+- Before #123, it commits a swap and the load's outcome separately. If it stops or loses the database in between, the
+  load is recorded as `failed` although its rows were replaced. `public.load_runs` then describes rows that are no
+  longer there.
+
+To roll back:
+
+- **Roll back the API only.** Leave the reference migrations in place; the older API works with them, and
+  `public.load_runs` keeps which loads were federal-only.
+- **Don't start any loads** while the older API is serving, federal-only or not.
+- **Pause change checks** while the older API is serving: stop the weekly check, and don't use **Check for updates** or
+  act on its results. For federal-only loads, the newer API doesn't use a check the older one made against a state
+  source.
+
+Before trusting update results, the first time the newer API is deployed and each time after a rollback:
+
+1. Wait for loads to end and stop every older API process. A load left `running` by a lost database connection ends only
+   when an API starts; the query in step 2 includes it.
+2. List each layer and state where an older API may have replaced the rows without recording it. Run this before the
+   newer API starts any loads:
+
+   ```sql
+   SELECT DISTINCT run.layer, run.state
+   FROM public.load_runs AS run
+   WHERE run.status IN ('queued', 'running', 'failed')
+     OR EXISTS (
+       SELECT 1 FROM public.load_runs AS other
+       WHERE other.layer = run.layer AND other.state = run.state AND other.id <> run.id
+         AND run.status = 'succeeded' AND other.status = 'succeeded'
+         AND other.started_at <= run.finished_at AND run.started_at <= other.finished_at
+     )
+   ORDER BY run.layer, run.state;
+   ```
+
+   It lists pairs with a load that didn't succeed, and pairs with two successful loads that overlapped, which happens
+   only when two API processes ran at once. Most are unchanged or correct, but the records can't tell which. A later
+   successful load doesn't clear a pair by itself, because the older load may have swapped last. Leave a pair out only if
+   you know every API process was stopped after those loads and before a later successful one.
+   After a rollback, pairs loaded again since the first upgrade can be left out too, unless the older API loaded them.
+3. Apply the reference migrations with `just db-migrate-reference`. Neither the API nor its container applies them, and
+   without them the newer API starts but can't list or start loads. After an API-only rollback there are none to apply.
+4. Start the newer API and deploy the matching web app. Reload any admin page that was already open: an older page sends
+   **All states** without `federal_only`, which uses state sources.
+5. Note the newest run, with `SELECT max(id) FROM public.load_runs;`. Then load every pair on the list again, and only
+   those. To use the state source first, pick the state on the admin page. To use only federal sources, send the pair to
+   `POST /api/v1/reference/loads`. Don't use **All states (Federal only)** for this: it also replaces the layer's other
+   states, including ones meant to keep state data.
+
+   ```json
+   [{ "layer": "hydro.wetlands", "state": "TX", "federal_only": true }]
+   ```
+
+6. Once the loads end, list the ones started since, with the id from step 5 as `:newest_id`. Every pair on the list must
+   be there, `succeeded`, with the `federal_only` value you meant. If one is missing, its request never arrived; send it
+   again:
+
+   ```sql
+   SELECT DISTINCT ON (layer, state) layer, state, status, federal_only
+   FROM public.load_runs
+   WHERE id > :newest_id
+   ORDER BY layer, state, id DESC;
+   ```
+
+   Until a pair loads successfully, don't trust its update result.
+7. Run a check, and start the weekly check again.
+
+### Downgrading the Schema
+
+Avoid this; the older API doesn't need it. Downgrading below `7d1e5c0a9b42` drops which loads were federal-only, and
+upgrading again marks every load as not federal-only, so the list has to be saved and put back.
+
+To downgrade:
+
+1. Tell maintainers not to start loads, and wait for the queued and running ones to end. Stop the weekly check.
+2. Stop every API process, so no load can start after the list is saved. Then make sure none was left unfinished. This
+   must return 0; otherwise start the API again and go back to step 1:
+
+   ```sql
+   SELECT count(*) FROM public.load_runs WHERE status IN ('queued', 'running');
+   ```
+
+3. With the API still stopped, save the list, then downgrade:
+
+   ```sql
+   CREATE TABLE public.federal_only_runs AS SELECT id FROM public.load_runs WHERE federal_only;
+   ```
+
+   Downgrade from the newer version's `api/` folder, because the older version doesn't have this migration. Name the
+   revision exactly; `base` would drop every schema:
+
+   ```sh
+   uv run alembic -n reference downgrade 53cae0c14fb7
+   ```
+
+4. Start the older API. Keep loads and change checks paused, as in any rollback.
+
+To upgrade again:
+
+1. Follow steps 1 to 3 above: stop the older API, list the pairs to load again, and apply the migrations.
+2. With the API still stopped, put the list back:
+
+   ```sql
+   UPDATE public.load_runs SET federal_only = true WHERE id IN (SELECT id FROM public.federal_only_runs);
+   ```
+
+3. Make sure every saved load is marked. This must return 0:
+
+   ```sql
+   SELECT count(*) FROM public.federal_only_runs AS saved
+   LEFT JOIN public.load_runs AS run USING (id) WHERE run.federal_only IS NOT TRUE;
+   ```
+
+4. Drop `public.federal_only_runs`. Then continue above from step 4.
+
+If the list wasn't saved, load the affected layers again. Until then their update results can't be trusted.
 
 ### Maintainer Admin Page
 

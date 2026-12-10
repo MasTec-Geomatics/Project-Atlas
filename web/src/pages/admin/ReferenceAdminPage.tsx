@@ -40,8 +40,11 @@ const LOAD_STATUS_INTERVAL_MS = 3000;
 /** How long results stay on the page after the last load finishes. */
 const RESULT_DISPLAY_MS = 5000;
 
-/** The States option, and the table row, for every state at once. */
+/** The States option, and the table row, for every state at once, from federal sources. */
 const ALL_STATES = "ALL";
+
+/** What the page calls that option and row. */
+const ALL_STATES_LABEL = "All states (Federal only)";
 
 /**
  * What one box shows: `waiting` for a requested load the page hasn't seen yet, the load
@@ -64,6 +67,20 @@ function isActive(load: LoadRead | undefined): load is LoadRead {
  */
 function boxKey(layer: string, state: string): string {
   return `${layer}|${state}`;
+}
+
+/** A box's key and which of its two kinds of load it is. */
+function loadKey(layer: string, state: string, federalOnly: boolean): string {
+  return `${boxKey(layer, state)}|${federalOnly ? "federal" : "own"}`;
+}
+
+function keyOf(load: LoadRead): string {
+  return loadKey(load.layer, load.state, load.federal_only);
+}
+
+function newest(a: LoadRead | undefined, b: LoadRead | undefined): LoadRead | undefined {
+  if (a === undefined || b === undefined) return a ?? b;
+  return a.id > b.id ? a : b;
 }
 
 /**
@@ -235,7 +252,7 @@ interface AllStatesStatusProps {
  * Args:
  *   boxes: Each state's code and what its own box would show.
  *   label: The box's label, for the progress bar.
- *   name: What its Cancel button cancels, such as `wetlands for All states`.
+ *   name: What its Cancel button cancels, such as `wetlands for All states (Federal only)`.
  *   askToCancel: Asks before canceling.
  */
 function AllStatesStatus({ boxes, label, name, askToCancel }: AllStatesStatusProps) {
@@ -302,8 +319,10 @@ function AllStatesStatus({ boxes, label, name, askToCancel }: AllStatesStatusPro
  * one column per layer. The tables show once a state is picked. Each box can be
  * checked, and one Load button sends every checked box as one load request.
  *
- * Picking All states shows one All states row; a box checked there loads that layer
- * for every state.
+ * Picking All states (Federal only) shows one row for every state, with only the layers
+ * that have an enabled federal source. A box checked there loads that layer for every
+ * state from its federal sources, never from a state's own. The row shows only those loads.
+ * Any other load still waiting, running, or just finished shows under Other loads.
  *
  * The page shows only loads that are waiting, running, or requested from it. Results
  * stay until 5 seconds after the last load finishes, then the page clears, the same as
@@ -317,9 +336,11 @@ export function ReferenceAdminPage() {
   const [pickedStates, setPickedStates] = useState<string[]>([]);
   const [stateSearch, setStateSearch] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  // Boxes to follow: each box's last load start time when it was requested, so the
-  // page can tell the new load from the old one. null when it had no load before.
-  const [followed, setFollowed] = useState<Map<string, string | null>>(new Map());
+  // Loads to follow, by `loadKey`, each with the run id of the one before it, or 0 when
+  // there was none, so the page can tell the new load from the old one. A box's federal-only
+  // load and its load from the state's own source are followed apart, so neither hides the
+  // other's result.
+  const [followed, setFollowed] = useState<Map<string, number>>(new Map());
   // The run ids the Cancel dialog asks about, or null when it's closed.
   const [toCancel, setToCancel] = useState<number[] | null>(null);
   const [canceling, setCanceling] = useState(false);
@@ -334,33 +355,56 @@ export function ReferenceAdminPage() {
   const allLayers = layers.data?.data ?? [];
   const allLoads = loads.data?.data ?? [];
 
-  const loadsByBox = new Map(allLoads.map((load) => [boxKey(load.layer, load.state), load]));
-  const runningKeys = allLoads
-    .filter((load) => isActive(load))
-    .map((load) => boxKey(load.layer, load.state));
+  // The API returns the newest load of each box, federal-only and not.
+  const loadsByKey = new Map(allLoads.map((load) => [keyOf(load), load]));
+  const runningLoads = allLoads.filter((load) => isActive(load));
 
   /**
-   * What a box shows. A waiting or running load always shows; a finished one only when
-   * the box is followed and the load is newer than the one before the request.
+   * What one load shows. A waiting or running load always shows; a finished one only when
+   * it's followed and newer than the one before the request.
    */
-  function boxState(key: string): BoxState {
-    const load = loadsByBox.get(key);
-    if (!followed.has(key)) return isActive(load) ? load : undefined;
-    if (load === undefined || load.started_at === followed.get(key)) return "waiting";
+  function loadState(key: string): BoxState {
+    const load = loadsByKey.get(key);
+    const lastRunId = followed.get(key);
+    if (lastRunId === undefined) return isActive(load) ? load : undefined;
+    if (load === undefined || load.id <= lastRunId) return "waiting";
     return load;
   }
 
+  /**
+   * A box's newest load, federal-only or not.
+   */
+  function newestLoad(layer: string, state: string): LoadRead | undefined {
+    return newest(
+      loadsByKey.get(loadKey(layer, state, true)),
+      loadsByKey.get(loadKey(layer, state, false)),
+    );
+  }
+
+  /**
+   * What a single state's box shows: its newest load once either kind has something to show,
+   * even when that load started and ended between two reads of the loads.
+   */
+  function boxState(layer: string, state: string): BoxState {
+    const federal = loadState(loadKey(layer, state, true));
+    const own = loadState(loadKey(layer, state, false));
+    if (federal === "waiting" || own === "waiting") return "waiting";
+    return federal === undefined && own === undefined ? undefined : newestLoad(layer, state);
+  }
+
   const followedKeys = [...followed.keys()];
-  const active = runningKeys.length > 0 || followedKeys.some((key) => boxState(key) === "waiting");
+  const active =
+    runningLoads.length > 0 || followedKeys.some((key) => loadState(key) === "waiting");
 
   const startLoads = useReferenceStartLoads();
 
   // Follow loads found running, such as after a reload, so their result shows too.
   // Set during render (React's pattern for adjusting state when data changes); it runs
   // again only until every running load is followed.
-  const unfollowed = runningKeys.filter((key) => !followed.has(key));
+  const unfollowed = runningLoads.filter((load) => !followed.has(keyOf(load)));
   if (unfollowed.length > 0) {
-    setFollowed(new Map([...followed, ...unfollowed.map((key) => [key, null] as const)]));
+    const found = unfollowed.map((load) => [keyOf(load), load.id - 1] as const);
+    setFollowed(new Map([...followed, ...found]));
   }
 
   // Ask for load status every few seconds while anything is waiting or running.
@@ -384,18 +428,33 @@ export function ReferenceAdminPage() {
   }, [active, followed]);
 
   const allStatesPicked = pickedStates.includes(ALL_STATES);
+  const shownLayers = allStatesPicked
+    ? allLayers.filter((layer) => layer.has_federal_source)
+    : allLayers;
   const rows = allStatesPicked
     ? [ALL_STATES]
     : [
         ...new Set([
           ...pickedStates,
           ...followedKeys.map((key) => key.split("|")[1]),
-          ...runningKeys.map((key) => key.split("|")[1]),
+          ...runningLoads.map((load) => load.state),
         ]),
       ].sort();
 
+  // Loads the All states row leaves out: from a state's own source, or of a layer that isn't
+  // shown, such as one whose federal source was disabled while it loaded.
+  const shownNames = new Set(shownLayers.map((layer) => layer.name));
+  const otherKeys = allStatesPicked
+    ? [...new Set([...followedKeys, ...runningLoads.map(keyOf)])]
+        .filter((key) => {
+          const [layer, , kind] = key.split("|");
+          return loadState(key) !== undefined && (kind === "own" || !shownNames.has(layer));
+        })
+        .sort()
+    : [];
+
   const stateOptions = [
-    { value: ALL_STATES, label: "All states" },
+    { value: ALL_STATES, label: ALL_STATES_LABEL },
     ...allStates.map((state) => ({ value: state.code, label: `${state.name} (${state.code})` })),
   ];
 
@@ -451,24 +510,33 @@ export function ReferenceAdminPage() {
     };
   }
 
-  const everyKey = allLayers.flatMap((layer) => rows.map((state) => boxKey(layer.name, state)));
+  const everyKey = shownLayers.flatMap((layer) => rows.map((state) => boxKey(layer.name, state)));
+  // Only boxes on the page count: a checked layer leaves the All states row when its
+  // federal source is disabled.
+  const selectedCount = everyKey.filter((key) => selected.has(key)).length;
 
   function sendLoads() {
     const data: LoadRequest[] = [];
     for (const state of rows) {
       const codes = state === ALL_STATES ? allStates.map((item) => item.code) : [state];
-      for (const layer of allLayers) {
+      for (const layer of shownLayers) {
         if (selected.has(boxKey(layer.name, state))) {
-          data.push(...codes.map((code) => ({ layer: layer.name, state: code })));
+          data.push(
+            ...codes.map((code) => ({
+              layer: layer.name,
+              state: code,
+              federal_only: state === ALL_STATES,
+            })),
+          );
         }
       }
     }
-    // Each box's last load start time before the request, read now: by the time the
-    // request answers, the page may already show the load it queued.
+    // The run id of each box's last load of the same kind before the request, read now: by
+    // the time the request answers, the page may already show the load it queued.
     const before = new Map(
-      data.map(({ layer, state }) => {
-        const key = boxKey(layer, state);
-        return [key, loadsByBox.get(key)?.started_at ?? null] as const;
+      data.map(({ layer, state, federal_only }) => {
+        const key = loadKey(layer, state, federal_only ?? false);
+        return [key, loadsByKey.get(key)?.id ?? 0] as const;
       }),
     );
     startLoads.mutate(
@@ -484,11 +552,11 @@ export function ReferenceAdminPage() {
   }
 
   function rowName(state: string): string {
-    return state === ALL_STATES ? "All states" : state;
+    return state === ALL_STATES ? ALL_STATES_LABEL : state;
   }
 
   // Every load on the page that's still waiting or running, for Cancel all.
-  const activeIds = allLoads.filter((load) => isActive(load)).map((load) => load.id);
+  const activeIds = runningLoads.map((load) => load.id);
 
   /**
    * Cancel the loads the dialog asked about, then close it and show their new status.
@@ -520,6 +588,13 @@ export function ReferenceAdminPage() {
 
   const cancelCount = toCancel?.length ?? 0;
 
+  // Why the states, layers, or loads couldn't be read, each reason once.
+  const readErrors = [
+    ...new Set(
+      [states, layers, loads].flatMap((query) => (query.isError ? errorMessages(query.error) : [])),
+    ),
+  ];
+
   return (
     <>
       <header className={classes.header}>
@@ -543,7 +618,7 @@ export function ReferenceAdminPage() {
           <Group align="end">
             <MultiSelect
               label="States"
-              placeholder="State name or code, or All states"
+              placeholder={`State name or code, or ${ALL_STATES_LABEL}`}
               data={stateOptions}
               value={pickedStates}
               onChange={pickStates}
@@ -561,6 +636,26 @@ export function ReferenceAdminPage() {
               Clear states
             </Button>
           </Group>
+
+          {allStatesPicked && shownLayers.length > 0 && (
+            <Text size="sm">
+              Loads every state from federal sources only, replacing any data loaded from a state's
+              own source.
+            </Text>
+          )}
+          {allStatesPicked && layers.isSuccess && shownLayers.length === 0 && (
+            <Text size="sm">No layer has an enabled federal source.</Text>
+          )}
+
+          {readErrors.length > 0 && (
+            <Alert color="var(--color-rust)" title="The page couldn't read everything it needs">
+              <List>
+                {readErrors.map((message) => (
+                  <List.Item key={message}>{message}</List.Item>
+                ))}
+              </List>
+            </Alert>
+          )}
 
           {cancelErrors.length > 0 && (
             <Alert
@@ -589,7 +684,7 @@ export function ReferenceAdminPage() {
         </section>
 
         {rows.length > 0 &&
-          groupLayers(allLayers).map(([group, layersInGroup]) => (
+          groupLayers(shownLayers).map(([group, layersInGroup]) => (
             <section key={group} className={classes.group}>
               <Title order={3}>{group}</Title>
               <Table.ScrollContainer minWidth={0} type="native">
@@ -651,17 +746,17 @@ export function ReferenceAdminPage() {
                                     <AllStatesStatus
                                       boxes={allStates.map(({ code }) => [
                                         code,
-                                        boxState(boxKey(layer.name, code)),
+                                        loadState(loadKey(layer.name, code, true)),
                                       ])}
                                       label={label}
                                       name={`${layer.title} for ${rowName(state)}`}
                                       askToCancel={setToCancel}
                                     />
-                                  ) : boxState(key) === undefined ? (
-                                    <LastUpdated load={loadsByBox.get(key)} />
+                                  ) : boxState(layer.name, state) === undefined ? (
+                                    <LastUpdated load={newestLoad(layer.name, state)} />
                                   ) : (
                                     <LoadStatus
-                                      load={boxState(key)}
+                                      load={boxState(layer.name, state)}
                                       label={label}
                                       name={`${layer.title} for ${rowName(state)}`}
                                       askToCancel={setToCancel}
@@ -679,11 +774,45 @@ export function ReferenceAdminPage() {
               </Table.ScrollContainer>
             </section>
           ))}
+
+        {otherKeys.length > 0 && (
+          <section className={classes.group}>
+            <Title order={3}>Other loads</Title>
+            <Table withTableBorder withColumnBorders aria-label="Other loads">
+              <Table.Thead>
+                <Table.Tr className={classes.headRow}>
+                  <Table.Th>Layer</Table.Th>
+                  <Table.Th>State</Table.Th>
+                  <Table.Th>Status</Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {otherKeys.map((key) => {
+                  const [layer, state] = key.split("|");
+                  return (
+                    <Table.Tr key={key}>
+                      <Table.Th scope="row">{layer}</Table.Th>
+                      <Table.Td>{state}</Table.Td>
+                      <Table.Td>
+                        <LoadStatus
+                          load={loadState(key)}
+                          label={`Load ${layer} for ${state}`}
+                          name={`${layer} for ${state}`}
+                          askToCancel={setToCancel}
+                        />
+                      </Table.Td>
+                    </Table.Tr>
+                  );
+                })}
+              </Table.Tbody>
+            </Table>
+          </section>
+        )}
       </main>
 
       {rows.length > 0 && (
         <footer className={classes.actions}>
-          <Text className={classes.selectedCount}>{`${selected.size} loads selected`}</Text>
+          <Text className={classes.selectedCount}>{`${selectedCount} loads selected`}</Text>
           <Button
             variant="default"
             onClick={() => setSelected(new Set(everyKey))}
@@ -694,7 +823,7 @@ export function ReferenceAdminPage() {
           <Button
             variant="default"
             onClick={() => setSelected(new Set())}
-            disabled={selected.size === 0}
+            disabled={selectedCount === 0}
           >
             Clear
           </Button>
@@ -703,7 +832,12 @@ export function ReferenceAdminPage() {
               Cancel all
             </Button>
           )}
-          <Button onClick={sendLoads} disabled={selected.size === 0} loading={startLoads.isPending}>
+          <Button
+            onClick={sendLoads}
+            // Without the last loads, the page can't tell an old result from the new one.
+            disabled={selectedCount === 0 || allStates.length === 0 || loads.data === undefined}
+            loading={startLoads.isPending}
+          >
             Load
           </Button>
         </footer>

@@ -5,7 +5,7 @@ from sqlalchemy import Engine, func, insert, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
 from src.reference.models.public import LoadRun, Source
-from tests.migrations import migrate_reference
+from tests.migrations import check_reference, migrate_reference
 
 # The tables Atlas manages. Layer tables are created by loads, not the migration.
 TABLES = [
@@ -431,6 +431,12 @@ def test_future_tables_get_grants(reference_engine: Engine, schema: str) -> None
 
     assert reader
     assert maintainer
+
+
+def test_models_match_the_migrations(reference_engine: Engine) -> None:
+    """Autogenerate finds nothing to change."""
+    with reference_engine.connect() as connection:
+        check_reference(connection)
 
 
 def test_downgrade_and_upgrade(reference_engine: Engine) -> None:

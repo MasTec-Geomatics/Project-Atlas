@@ -31,8 +31,8 @@ interface LoadPair {
 /**
  * A load request the API accepted.
  *
- * The API answers before it starts the loads, and each load writes its `load_runs` row
- * only once it starts, so the request is kept until every load it asked for has ended.
+ * The API answers once the loads are queued, before they run, so the request is kept until
+ * every load it asked for has ended.
  */
 interface AcceptedRequest {
   /** Each layer and state asked for, once each, the way the API runs them. */
@@ -89,7 +89,7 @@ async function waitForRequest({ pairs, after }: AcceptedRequest): Promise<EndedL
   while (Date.now() < givesUp) {
     const ended = await sql<EndedLoad[]>`
       SELECT layer, state, status, error FROM public.load_runs
-      WHERE id > ${after} AND status <> 'running'
+      WHERE id > ${after} AND status IN ('succeeded', 'failed', 'canceled')
     `;
     const endedPairs = pairs.flatMap((pair) => {
       const run = ended.find((row) => row.layer === pair.layer && row.state === pair.state);
@@ -103,9 +103,9 @@ async function waitForRequest({ pairs, after }: AcceptedRequest): Promise<EndedL
 
 /**
  * Wait until every load requested in this file has started and ended, and no other load is
- * running, so one test's loads never run into the next test.
+ * queued or running, so one test's loads never run into the next test.
  *
- * Only loads started in the last hour count as running: a test may record a load as
+ * Only loads started in the last hour count: a test may record a load as
  * running long ago, to show it on the page, and that one never ends.
  */
 export async function waitForLoadsToFinish(): Promise<void> {
@@ -114,14 +114,14 @@ export async function waitForLoadsToFinish(): Promise<void> {
   }
   const givesUp = Date.now() + LOADS_FINISH_TIMEOUT_MS;
   while (Date.now() < givesUp) {
-    const [{ running }] = await sql<{ running: number }[]>`
-      SELECT count(*)::int AS running FROM public.load_runs
-      WHERE status = 'running' AND started_at > now() - interval '1 hour'
+    const [{ active }] = await sql<{ active: number }[]>`
+      SELECT count(*)::int AS active FROM public.load_runs
+      WHERE status IN ('queued', 'running') AND started_at > now() - interval '1 hour'
     `;
-    if (running === 0) return;
+    if (active === 0) return;
     await new Promise((wait) => setTimeout(wait, 250));
   }
-  throw new Error(`Loads were still running after ${LOADS_FINISH_TIMEOUT_MS / 1000} s`);
+  throw new Error(`Loads were still queued or running after ${LOADS_FINISH_TIMEOUT_MS / 1000} s`);
 }
 
 /**

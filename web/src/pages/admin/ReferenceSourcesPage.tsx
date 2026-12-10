@@ -619,7 +619,11 @@ export function ReferenceSourcesPage() {
 
   async function saved() {
     setEditing(null);
-    await queryClient.invalidateQueries({ queryKey: getReferenceListSourcesQueryKey() });
+    // A source's settings decide which check results still apply.
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: getReferenceListSourcesQueryKey() }),
+      queryClient.invalidateQueries({ queryKey: getReferenceListSourceChecksQueryKey() }),
+    ]);
   }
 
   return (
@@ -676,8 +680,16 @@ export function ReferenceSourcesPage() {
               {updatesError}
             </Alert>
           )}
-          {lastCheck?.checked_at && lastCheck.updates.length === 0 && (
-            <Text>The latest source checks found no updates.</Text>
+          {lastCheck && lastCheck.checked_count > 0 && (
+            <Text>
+              {lastCheck.updates.length === 0 && "The latest source checks found no updates. "}
+              {`Loads checked: ${lastCheck.checked_count}.`}
+            </Text>
+          )}
+          {lastCheck && lastCheck.unchecked_count > 0 && (
+            <Text size="sm">
+              {`Loads not checked: ${lastCheck.unchecked_count}. They need a check, or have no file to check, such as a service or share.`}
+            </Text>
           )}
           {lastCheck && lastCheck.updates.length > 0 && (
             <Table.ScrollContainer minWidth={0} type="native">
@@ -709,6 +721,11 @@ export function ReferenceSourcesPage() {
                         {update.error === null
                           ? "Newer file available"
                           : `Couldn't check: ${update.error}`}
+                        {update.federal_only && (
+                          <Text size="sm">
+                            {`Loaded from federal sources only. Loading ${update.state} on its own uses its state source instead, if it has one.`}
+                          </Text>
+                        )}
                       </Table.Td>
                     </Table.Tr>
                   ))}

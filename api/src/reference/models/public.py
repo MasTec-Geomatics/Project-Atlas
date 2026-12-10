@@ -22,7 +22,7 @@ class Source(ReferenceBase):
     A source with no ``state`` is federal and covers every state. A source with a
     ``state`` covers only that state. A layer can have several sources for one state,
     such as one per county. A load uses the layer's sources for the state if it has any,
-    otherwise its federal sources.
+    otherwise its federal sources. A federal-only load uses only the federal sources.
 
     A ``share`` source is a GoAnywhere share page. Its ``file_name`` picks the files to
     load, such as ``pipeline{county}.zip``, and its ``source_layer`` names the layer in
@@ -64,6 +64,9 @@ class LoadRun(ReferenceBase):
     unzipping, percent while copying, and nothing while swapping. ``progress_total`` is
     also empty while downloading when the source doesn't say the file's size. The stage and
     its progress are cleared when the load ends.
+
+    ``federal_only`` says whether the load left out the state's own sources, so a change
+    check compares ``source_version`` with the same sources.
     """
 
     __tablename__ = "load_runs"
@@ -81,6 +84,7 @@ class LoadRun(ReferenceBase):
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     layer: Mapped[str]
     state: Mapped[str]
+    federal_only: Mapped[bool] = mapped_column(server_default="false")
     status: Mapped[str]
     stage: Mapped[str | None]
     progress_done: Mapped[int | None] = mapped_column(BigInteger)

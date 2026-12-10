@@ -26,7 +26,7 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, and_, false, func, select
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -69,10 +69,13 @@ class LoadRequest(BaseModel):
     Attributes:
         layer: Layer name, such as ``boundaries.places``.
         state: Two-letter state code, such as ``TX``.
+        federal_only: Whether to load only from the layer's federal sources, even when the
+            state has its own. The page's **All states (Federal only)** row sets it.
     """
 
     layer: str
     state: str = Field(pattern=STATE_PATTERN)
+    federal_only: bool = False
 
 
 class StateRead(BaseModel):
@@ -94,11 +97,14 @@ class LayerRead(BaseModel):
         name: Layer name, such as ``hydro.wetlands``. The page sends this to load it.
         title: The layer's table, such as ``wetlands``.
         group: The layer's schema, such as ``hydro``.
+        has_federal_source: Whether the layer has an enabled federal source, so it can be
+            loaded for all states.
     """
 
     name: str
     title: str
     group: str
+    has_federal_source: bool
 
 
 class LoadRead(BaseModel):
@@ -108,6 +114,7 @@ class LoadRead(BaseModel):
         id: The load's run id, for canceling it.
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, such as ``TX``.
+        federal_only: Whether the load left out the state's own sources.
         status: ``queued``, ``running``, ``succeeded``, ``failed``, or ``canceled``.
         stage: While running: ``downloading``, ``unzipping``, ``copying``, or ``swapping``.
         progress_done: How far along the stage is: bytes while downloading or unzipping,
@@ -126,6 +133,7 @@ class LoadRead(BaseModel):
     id: int
     layer: str
     state: str
+    federal_only: bool
     status: str
     stage: str | None
     progress_done: int | None
@@ -342,12 +350,15 @@ class SourceUpdateRead(BaseModel):
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, such as ``TX``.
         last_pulled: When the layer last loaded successfully for the state.
+        federal_only: Whether that load left out the state's own sources, and so did the
+            check. Loading the pair again the same way needs ``federal_only`` too.
         error: Why the source couldn't be checked, or ``None`` when it has a newer file.
     """
 
     layer: str
     state: str
     last_pulled: datetime | None
+    federal_only: bool
     error: str | None
 
 
@@ -355,11 +366,17 @@ class SourceChecksRead(BaseModel):
     """What the last change check found.
 
     Attributes:
-        checked_at: When the last check ran, or ``None`` before the first one.
+        checked_at: When the last check ran, or ``None`` before the first one. Layers may
+            have been loaded again since.
+        checked_count: How many loaded layers and states have a check that still applies.
+        unchecked_count: How many don't: never checked, changed since the check, or with no
+            file to check, such as a service or share.
         updates: The loaded layers with a newer file or an error, by layer and state.
     """
 
     checked_at: datetime | None
+    checked_count: int
+    unchecked_count: int
     updates: list[SourceUpdateRead]
 
 
@@ -431,20 +448,40 @@ def list_layers(engine: ReferenceEngine) -> list[LayerRead]:
         engine: Engine for the reference database.
 
     Returns:
-        Each layer, with its table name as the title and its schema as the group.
+        Each layer, with its table name as the title, its schema as the group, and whether
+        it has an enabled federal source.
     """
+    query = (
+        select(
+            Source.layer,
+            func.bool_or(and_(Source.state.is_(None), Source.is_enabled.is_(True))),
+        )
+        .group_by(Source.layer)
+        .order_by(Source.layer)
+    )
     with Session(engine) as session:
-        names = session.scalars(select(Source.layer).distinct().order_by(Source.layer)).all()
+        found = session.execute(query).all()
     layers = []
-    for name in names:
+    for name, has_federal_source in found:
         schema, table_name = name.split(".")
-        layers.append(LayerRead(name=name, title=table_name, group=schema))
+        layers.append(
+            LayerRead(
+                name=name,
+                title=table_name,
+                group=schema,
+                has_federal_source=has_federal_source,
+            )
+        )
     return layers
+
+
+# Shown for a check whose answer may not fit a load that finished after it.
+PREDATES_LOAD = "This check predates the latest load. Check for updates again."
 
 
 @router.get("/loads")
 def list_loads(engine: ReferenceEngine) -> list[LoadRead]:
-    """List the last load of each layer and state.
+    """List the last load of each layer and state, federal-only and not.
 
     The admin page asks for this every few seconds while a load is running.
 
@@ -452,12 +489,20 @@ def list_loads(engine: ReferenceEngine) -> list[LoadRead]:
         engine: Engine for the reference database.
 
     Returns:
-        The newest ``public.load_runs`` row for each layer and state.
+        The newest ``public.load_runs`` row for each layer and state, and for each
+        ``federal_only`` value it was loaded with, so a later load from a state's own source
+        doesn't hide how the federal-only one ended.
     """
     query = (
         select(LoadRun)
-        .ext(distinct_on(LoadRun.layer, LoadRun.state))
-        .order_by(LoadRun.layer, LoadRun.state, LoadRun.started_at.desc())
+        .ext(distinct_on(LoadRun.layer, LoadRun.state, LoadRun.federal_only))
+        .order_by(
+            LoadRun.layer,
+            LoadRun.state,
+            LoadRun.federal_only,
+            LoadRun.started_at.desc(),
+            LoadRun.id.desc(),
+        )
     )
     with Session(engine) as session:
         return [LoadRead.model_validate(run) for run in session.scalars(query)]
@@ -476,6 +521,10 @@ def start_loads(
     before this answers, one row per layer and state, and the row then records how the
     load went.
 
+    A pair uses the state's own sources, or the layer's federal sources when the state has
+    none. A pair with ``federal_only`` set uses only the federal sources. Either way the
+    load replaces all of the state's rows in the layer.
+
     Args:
         body: The layer and state pairs to load. Repeated pairs are loaded once.
         background_tasks: FastAPI's background task list.
@@ -486,18 +535,29 @@ def start_loads(
 
     Raises:
         HTTPException: 422 listing every pair that can't be loaded, including a pair that
-            already has a queued or running load. Nothing is started when any pair has a
-            problem.
+            already has a queued or running load, or is asked for both with and without
+            ``federal_only``. Nothing is started when any pair has a problem.
     """
-    pairs = list(dict.fromkeys((item.layer, item.state) for item in body))
-    problems: list[str] = []
+    pairs = {(item.layer, item.state): item.federal_only for item in body}
+    asked = dict.fromkeys((item.layer, item.state, item.federal_only) for item in body)
+    problems = [
+        f"{layer} in {state} is asked for both with and without federal_only"
+        for layer, state in pairs
+        if (layer, state, True) in asked and (layer, state, False) in asked
+    ]
     plans: list[list[Load]] = []
 
-    for layer, state in pairs:
-        try:
-            plans.append(plan_loads(engine, layer, state))
-        except LoadError as error:
-            problems.append(str(error))
+    # One snapshot of the sources for every pair, so a source edited meanwhile can't give some
+    # states the old link and others the new one.
+    with (
+        engine.connect().execution_options(isolation_level="REPEATABLE READ") as connection,
+        connection.begin(),
+    ):
+        for (layer, state), federal_only in pairs.items():
+            try:
+                plans.append(plan_loads(connection, layer, state, federal_only=federal_only))
+            except LoadError as error:
+                problems.append(str(error))
 
     if problems:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problems)
@@ -507,7 +567,12 @@ def start_loads(
     except LoadAlreadyActiveError as error:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, error.problems) from error
     background_tasks.add_task(run_background_loads, engine, plans, run_ids)
-    return LoadsStarted(loads=[LoadRequest(layer=layer, state=state) for layer, state in pairs])
+    return LoadsStarted(
+        loads=[
+            LoadRequest(layer=layer, state=state, federal_only=federal_only)
+            for (layer, state), federal_only in pairs.items()
+        ]
+    )
 
 
 @router.post("/loads/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED)
@@ -733,45 +798,90 @@ def run_source_checks(engine: ReferenceEngine) -> StreamingResponse:
 def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
     """Read what the last change check found.
 
+    A check counts only while it fits the layer and state's newest load and the sources it
+    would load from now. Otherwise it's listed as one to check again, or left out.
+
     Args:
         engine: Engine for the reference database.
 
     Returns:
-        When the last check ran, and each loaded layer and state whose newest check found
-        a newer file or an error, with when it was last loaded.
+        When the last check ran, how many loaded layers and states have a check that counts
+        and how many don't, and each one whose newest check found a newer file or an error,
+        with when it was last loaded.
     """
-    newest = (
+    # The newest check of each set of source settings a layer and state was checked with.
+    checks = (
         select(SourceCheck)
-        .ext(distinct_on(SourceCheck.layer, SourceCheck.state))
+        .ext(distinct_on(SourceCheck.layer, SourceCheck.state, SourceCheck.source_signature))
         .order_by(
             SourceCheck.layer,
             SourceCheck.state,
+            SourceCheck.source_signature,
             SourceCheck.checked_at.desc(),
             SourceCheck.id.desc(),
         )
         .subquery()
     )
     pulled = latest_successful_loads().subquery()
-    # Read observations and the corresponding installed load in one statement snapshot.
-    query = (
+    compared = (
         select(
-            newest,
+            checks,
+            func.coalesce(checks.c.layer, pulled.c.layer).label("pair_layer"),
+            func.coalesce(checks.c.state, pulled.c.state).label("pair_state"),
             pulled.c.completed_at.label("last_pulled"),
             pulled.c.source_version.label("current_version"),
             pulled.c.loaded_signature,
-            current_source_signature(newest.c.layer, newest.c.state, require_file=True).label(
-                "current_signature"
-            ),
+            pulled.c.federal_only,
+            current_source_signature(
+                checks.c.layer,
+                checks.c.state,
+                func.coalesce(pulled.c.federal_only, false()),
+                require_file=True,
+            ).label("current_signature"),
         )
-        .outerjoin(pulled, (newest.c.layer == pulled.c.layer) & (newest.c.state == pulled.c.state))
-        .order_by(newest.c.layer, newest.c.state)
+        # Full, so loads without a check are counted too.
+        .outerjoin(
+            pulled,
+            (checks.c.layer == pulled.c.layer) & (checks.c.state == pulled.c.state),
+            full=True,
+        )
+        .subquery()
+    )
+    # One check per layer and state: the newest of the current settings, or else the newest.
+    # Read observations and the corresponding installed load in one statement snapshot.
+    fits = func.coalesce(compared.c.source_signature == compared.c.current_signature, false())
+    query = (
+        select(compared)
+        .ext(distinct_on(compared.c.pair_layer, compared.c.pair_state))
+        .order_by(
+            compared.c.pair_layer,
+            compared.c.pair_state,
+            fits.desc(),
+            compared.c.checked_at.desc(),
+            compared.c.id.desc(),
+        )
     )
     with Session(engine) as session:
-        rows = [row for row in session.execute(query) if row.current_signature is not None]
+        found = session.execute(query).all()
+    load_count = sum(row.last_pulled is not None for row in found)
+    rows = [
+        row
+        for row in found
+        if row.current_signature is not None
+        # A check without a signature is from an API that always put state sources first.
+        and not (row.federal_only and row.source_signature is None)
+    ]
     checked_at = max((row.checked_at for row in rows), default=None)
+    checked_count = 0
     updates = []
     for row in rows:
-        problem = row.error
+        # A failed check, or one of an unverified load, says nothing about a later load.
+        outdated = (
+            row.last_pulled is not None
+            and row.checked_at < row.last_pulled
+            and (row.error is not None or row.loaded_signature is None)
+        )
+        problem = PREDATES_LOAD if outdated and row.error is not None else row.error
         observed_version_is_installed = (
             row.source_signature is not None
             and row.source_signature == row.loaded_signature
@@ -781,6 +891,7 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
         available = row.update_available and not observed_version_is_installed
         if row.source_signature is not None and row.source_signature != row.current_signature:
             available = False
+            outdated = True
             problem = (
                 "The source settings changed after this check started. Check for updates again."
             )
@@ -807,11 +918,22 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
             if not same_version:
                 available = False
                 if not observed_version_is_installed:
-                    problem = "This check predates the latest load. Check for updates again."
+                    outdated = True
+                    problem = PREDATES_LOAD
+        checked_count += row.last_pulled is not None and not outdated
         if available or problem is not None:
             updates.append(
                 SourceUpdateRead(
-                    layer=row.layer, state=row.state, last_pulled=row.last_pulled, error=problem
+                    layer=row.layer,
+                    state=row.state,
+                    last_pulled=row.last_pulled,
+                    federal_only=bool(row.federal_only),
+                    error=problem,
                 )
             )
-    return SourceChecksRead(checked_at=checked_at, updates=updates)
+    return SourceChecksRead(
+        checked_at=checked_at,
+        checked_count=checked_count,
+        unchecked_count=load_count - checked_count,
+        updates=updates,
+    )

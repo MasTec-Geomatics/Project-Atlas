@@ -5,8 +5,10 @@ There is one loader for every layer. Everything that differs between layers is d
 keep, and whether to cut the data at the state line.
 
 A load is one layer for one state. It uses every enabled source the layer has for that
-state, or the layer's federal sources when it has none for the state. ``{state}`` and
-``{fips}`` in a source's link, layer name, and keep values are filled in for the state.
+state, or the layer's federal sources when it has none for the state. A federal-only load,
+such as the admin page's **All states (Federal only)**, uses only the federal sources.
+``{state}`` and ``{fips}`` in a source's link, layer name, and keep values are filled in for
+the state.
 
 A ``share`` source is a GoAnywhere share page, such as the RRC's county downloads. Its
 ``file_name`` picks the files to load, with ``{county}`` standing for any county code,
@@ -92,6 +94,7 @@ from sqlalchemy import (
     Select,
     Table,
     Text,
+    and_,
     case,
     cast,
     delete,
@@ -99,6 +102,7 @@ from sqlalchemy import (
     insert,
     inspect,
     literal,
+    not_,
     or_,
     select,
     update,
@@ -302,6 +306,7 @@ class Load:
         clip_to_state: Whether to cut the data at the state line.
         file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
         source_signature: Fingerprint of the effective source settings captured at planning.
+        federal_only: Whether the load was planned from federal sources only.
     """
 
     layer: str
@@ -314,6 +319,7 @@ class Load:
     clip_to_state: bool
     file_name: str | None = None
     source_signature: str | None = None
+    federal_only: bool = False
 
 
 def fill(text_value: str, state: str) -> str:
@@ -365,11 +371,18 @@ def source_signature() -> ColumnElement[str]:
 
 
 def current_source_signature(
-    layer: ColumnElement[str], state: ColumnElement[str], *, require_file: bool = False
+    layer: ColumnElement[str],
+    state: ColumnElement[str],
+    federal_only: ColumnElement[bool],
+    *,
+    require_file: bool = False,
 ) -> ColumnElement[str]:
-    """Fingerprint the effective ordered source set, honoring state overrides."""
+    """Fingerprint the effective ordered source set.
+
+    The state's own sources override the federal ones, unless ``federal_only`` is true.
+    """
     signatures = func.string_agg(source_signature(), aggregate_order_by(literal(","), Source.id))
-    state_match = Source.state == state
+    state_match = and_(Source.state == state, not_(federal_only))
     federal_match = Source.state.is_(None)
     state_signature: ColumnElement[str] = signatures.filter(state_match)
     federal_signature: ColumnElement[str] = signatures.filter(federal_match)
@@ -393,13 +406,28 @@ def current_source_signature(
     )
 
 
-def find_sources_with_signature(engine: Engine, layer: str, state: str) -> tuple[list[Source], str]:
+def find_sources_with_signature(
+    engine: Engine | Connection, layer: str, state: str, *, federal_only: bool = False
+) -> tuple[list[Source], str]:
+    """Return the enabled sources a layer uses for a state, and their fingerprint.
+
+    Args:
+        engine: Engine for the reference database, or a connection in a transaction.
+        layer: Layer name, such as ``hydro.wetlands``.
+        state: Two-letter state code, such as ``TX``.
+        federal_only: Whether to leave out the state's own sources.
+
+    Returns:
+        The layer's sources for the state, or its federal sources when it has none for the
+        state or ``federal_only`` is set, in the order they were added.
+    """
+    is_federal = Source.state.is_(None)
     query = (
         select(Source, source_signature())
         .where(
             Source.layer == layer,
             Source.is_enabled.is_(True),
-            or_(Source.state == state, Source.state.is_(None)),
+            is_federal if federal_only else or_(Source.state == state, is_federal),
         )
         .order_by(Source.id)
     )
@@ -409,27 +437,36 @@ def find_sources_with_signature(engine: Engine, layer: str, state: str) -> tuple
     return [source for source, _ in selected], ",".join(signature for _, signature in selected)
 
 
-def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
+def plan_loads(
+    engine: Engine | Connection, layer: str, state: str, *, federal_only: bool = False
+) -> list[Load]:
     """Build the loads for one layer and state from its sources.
 
     Args:
-        engine: Engine for the reference database.
+        engine: Engine for the reference database, or a connection in a transaction, to
+            plan several loads from one snapshot of the sources.
         layer: Layer name, such as ``boundaries.places``.
         state: Two-letter state code, such as ``TX``.
+        federal_only: Whether to use only the layer's federal sources, even when the state
+            has its own.
 
     Returns:
         One load per source, with ``{state}`` and ``{fips}`` filled in.
 
     Raises:
-        LoadError: The layer or state is unknown, or the layer has no enabled source.
+        LoadError: The layer or state is unknown, or the layer has no enabled source, or
+            no enabled federal source when ``federal_only`` is set.
     """
     if not is_layer_name(layer):
         raise LoadError(f"No layer named '{layer}'")
     if state not in STATE_FIPS:
         raise LoadError(f"Unknown state code '{state}'")
-    sources, signature = find_sources_with_signature(engine, layer, state)
+    sources, signature = find_sources_with_signature(
+        engine, layer, state, federal_only=federal_only
+    )
     if not sources:
-        raise LoadError(f"No enabled source for {layer} in {state}")
+        kind = "federal source" if federal_only else "source"
+        raise LoadError(f"No enabled {kind} for {layer} in {state}")
 
     return [
         Load(
@@ -446,6 +483,7 @@ def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
             },
             clip_to_state=source.clip_to_state,
             file_name=None if source.file_name is None else fill(source.file_name, state),
+            federal_only=federal_only,
         )
         for source in sources
     ]
@@ -487,7 +525,15 @@ def queue_runs(engine: Engine, plans: Sequence[Sequence[Load]]) -> list[int]:
         ]
         if loading:
             raise LoadAlreadyActiveError(loading)
-        runs = [LoadRun(layer=layer, state=state, status="queued") for layer, state in asked]
+        runs = [
+            LoadRun(
+                layer=loads[0].layer,
+                state=loads[0].state,
+                federal_only=loads[0].federal_only,
+                status="queued",
+            )
+            for loads in plans
+        ]
         session.add_all(runs)
         session.flush()
         return [run.id for run in runs]
@@ -2514,7 +2560,7 @@ def record_progress(
     with engine.begin() as connection:
         connection.execute(
             update(LoadRun)
-            .where(LoadRun.id.in_(run_ids))
+            .where(LoadRun.id.in_(run_ids), LoadRun.status == "running")
             .values(stage=stage_name, progress_done=done, progress_total=total)
         )
 
@@ -2797,6 +2843,9 @@ def source_check(
     errors: list[str] = []
     observed: list[datetime] = []
     for source in sources:
+        # Like the load's own version list: nothing for a share, an empty entry for a service.
+        if source.access_type == "share":
+            continue
         if source.access_type != "file":
             current.append("")
             continue
@@ -2818,7 +2867,7 @@ def source_check(
     }
 
 
-def latest_successful_loads() -> Select[str, str, str | None, datetime, str | None]:
+def latest_successful_loads() -> Select[str, str, str | None, datetime, str | None, bool]:
     """Return one installed version and completion timestamp per layer and state."""
     completed_at = func.coalesce(LoadRun.finished_at, LoadRun.started_at)
     return (
@@ -2828,6 +2877,7 @@ def latest_successful_loads() -> Select[str, str, str | None, datetime, str | No
             LoadRun.source_version,
             completed_at.label("completed_at"),
             LoadRun.source_signature.label("loaded_signature"),
+            LoadRun.federal_only,
         )
         .where(LoadRun.status == "succeeded")
         .ext(distinct_on(LoadRun.layer, LoadRun.state))
@@ -2844,9 +2894,10 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     """Ask each loaded layer's sources whether their files changed since the last load.
 
     Every layer and state with a successful load is checked against the sources it would
-    load from now. A link is asked once, even when several layers or states share it.
-    Each answer is recorded in ``public.source_checks``. Web services and shares have no
-    file version, so a layer with no file source is not checked.
+    load from now: only the federal ones when its last load was federal-only. A link is
+    asked once, even when several layers or states share it. Each answer is recorded in
+    ``public.source_checks``. Web services and shares have no file version, so a layer
+    with no file source is not checked.
 
     Args:
         engine: Engine for the reference database.
@@ -2858,14 +2909,13 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     """
     query = latest_successful_loads()
     with Session(engine) as session:
-        loaded = {
-            (row.layer, row.state): (row.source_version, row.loaded_signature)
-            for row in session.execute(query)
-        }
+        loaded = {(row.layer, row.state): row for row in session.execute(query)}
 
     to_check: list[tuple[str, str, list[Source], str]] = []
-    for layer, state in loaded:
-        sources, signature = find_sources_with_signature(engine, layer, state)
+    for (layer, state), run in loaded.items():
+        sources, signature = find_sources_with_signature(
+            engine, layer, state, federal_only=run.federal_only
+        )
         if any(source.access_type == "file" for source in sources):
             to_check.append((layer, state, sources, signature))
 
@@ -2889,7 +2939,9 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
                     select(
                         installed_query,
                         current_source_signature(
-                            installed_query.c.layer, installed_query.c.state
+                            installed_query.c.layer,
+                            installed_query.c.state,
+                            installed_query.c.federal_only,
                         ).label("current_signature"),
                     )
                 )
@@ -2909,8 +2961,9 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
                     check["update_available"] = check["error"] is None
                     continue
                 comparable = check["checked_at"] >= installed.completed_at or (
-                    loaded[pair][0] is not None
-                    and (installed.source_version, installed.loaded_signature) == loaded[pair]
+                    installed.source_version is not None
+                    and installed.source_version == loaded[pair].source_version
+                    and installed.loaded_signature == loaded[pair].loaded_signature
                 )
                 if comparable:
                     check["installed_version"] = installed.source_version

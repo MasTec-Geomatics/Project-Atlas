@@ -123,11 +123,14 @@ export interface HTTPValidationError {
  *     name: Layer name, such as ``hydro.wetlands``. The page sends this to load it.
  *     title: The layer's table, such as ``wetlands``.
  *     group: The layer's schema, such as ``hydro``.
+ *     has_federal_source: Whether the layer has an enabled federal source, so it can be
+ *         loaded for all states.
  */
 export interface LayerRead {
   name: string;
   title: string;
   group: string;
+  has_federal_source: boolean;
 }
 
 /**
@@ -137,6 +140,7 @@ export interface LayerRead {
  *     id: The load's run id, for canceling it.
  *     layer: Layer name, such as ``hydro.wetlands``.
  *     state: Two-letter state code, such as ``TX``.
+ *     federal_only: Whether the load left out the state's own sources.
  *     status: ``queued``, ``running``, ``succeeded``, ``failed``, or ``canceled``.
  *     stage: While running: ``downloading``, ``unzipping``, ``copying``, or ``swapping``.
  *     progress_done: How far along the stage is: bytes while downloading or unzipping,
@@ -153,6 +157,7 @@ export interface LoadRead {
   id: number;
   layer: string;
   state: string;
+  federal_only: boolean;
   status: string;
   stage: string | null;
   progress_done: number | null;
@@ -170,11 +175,14 @@ export interface LoadRead {
  * Attributes:
  *     layer: Layer name, such as ``boundaries.places``.
  *     state: Two-letter state code, such as ``TX``.
+ *     federal_only: Whether to load only from the layer's federal sources, even when the
+ *         state has its own. The page's **All states (Federal only)** row sets it.
  */
 export interface LoadRequest {
   layer: string;
   /** @pattern ^[A-Z]{2}$ */
   state: string;
+  federal_only?: boolean;
 }
 
 /**
@@ -194,12 +202,15 @@ export interface LoadsStarted {
  *     layer: Layer name, such as ``hydro.wetlands``.
  *     state: Two-letter state code, such as ``TX``.
  *     last_pulled: When the layer last loaded successfully for the state.
+ *     federal_only: Whether that load left out the state's own sources, and so did the
+ *         check. Loading the pair again the same way needs ``federal_only`` too.
  *     error: Why the source couldn't be checked, or ``None`` when it has a newer file.
  */
 export interface SourceUpdateRead {
   layer: string;
   state: string;
   last_pulled: string | null;
+  federal_only: boolean;
   error: string | null;
 }
 
@@ -207,11 +218,17 @@ export interface SourceUpdateRead {
  * What the last change check found.
  *
  * Attributes:
- *     checked_at: When the last check ran, or ``None`` before the first one.
+ *     checked_at: When the last check ran, or ``None`` before the first one. Layers may
+ *         have been loaded again since.
+ *     checked_count: How many loaded layers and states have a check that still applies.
+ *     unchecked_count: How many don't: never checked, changed since the check, or with no
+ *         file to check, such as a service or share.
  *     updates: The loaded layers with a newer file or an error, by layer and state.
  */
 export interface SourceChecksRead {
   checked_at: string | null;
+  checked_count: number;
+  unchecked_count: number;
   updates: SourceUpdateRead[];
 }
 
@@ -722,7 +739,8 @@ export const getReferenceListLayersUrl = () => {
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     Each layer, with its table name as the title and its schema as the group.
+ *     Each layer, with its table name as the title, its schema as the group, and whether
+ *     it has an enabled federal source.
  * @summary List Layers
  */
 export const referenceListLayers = async (
@@ -771,7 +789,8 @@ export type ReferenceListLayersQueryError = ErrorType<unknown>;
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     Each layer, with its table name as the title and its schema as the group.
+ *     Each layer, with its table name as the title, its schema as the group, and whether
+ *     it has an enabled federal source.
  * @summary List Layers
  */
 export function useReferenceListLayers<
@@ -801,7 +820,8 @@ export function useReferenceListLayers<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     Each layer, with its table name as the title and its schema as the group.
+ *     Each layer, with its table name as the title, its schema as the group, and whether
+ *     it has an enabled federal source.
  * @summary List Layers
  */
 export function useReferenceListLayers<
@@ -831,7 +851,8 @@ export function useReferenceListLayers<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     Each layer, with its table name as the title and its schema as the group.
+ *     Each layer, with its table name as the title, its schema as the group, and whether
+ *     it has an enabled federal source.
  * @summary List Layers
  */
 export function useReferenceListLayers<
@@ -853,7 +874,8 @@ export function useReferenceListLayers<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     Each layer, with its table name as the title and its schema as the group.
+ *     Each layer, with its table name as the title, its schema as the group, and whether
+ *     it has an enabled federal source.
  * @summary List Layers
  */
 export function useReferenceListLayers<
@@ -893,7 +915,7 @@ export const getReferenceListLoadsUrl = () => {
 };
 
 /**
- * List the last load of each layer and state.
+ * List the last load of each layer and state, federal-only and not.
  *
  * The admin page asks for this every few seconds while a load is running.
  *
@@ -901,7 +923,9 @@ export const getReferenceListLoadsUrl = () => {
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     The newest ``public.load_runs`` row for each layer and state.
+ *     The newest ``public.load_runs`` row for each layer and state, and for each
+ *     ``federal_only`` value it was loaded with, so a later load from a state's own source
+ *     doesn't hide how the federal-only one ended.
  * @summary List Loads
  */
 export const referenceListLoads = async (
@@ -944,7 +968,7 @@ export type ReferenceListLoadsQueryResult = NonNullable<
 export type ReferenceListLoadsQueryError = ErrorType<unknown>;
 
 /**
- * List the last load of each layer and state.
+ * List the last load of each layer and state, federal-only and not.
  *
  * The admin page asks for this every few seconds while a load is running.
  *
@@ -952,7 +976,9 @@ export type ReferenceListLoadsQueryError = ErrorType<unknown>;
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     The newest ``public.load_runs`` row for each layer and state.
+ *     The newest ``public.load_runs`` row for each layer and state, and for each
+ *     ``federal_only`` value it was loaded with, so a later load from a state's own source
+ *     doesn't hide how the federal-only one ended.
  * @summary List Loads
  */
 export function useReferenceListLoads<
@@ -974,7 +1000,7 @@ export function useReferenceListLoads<
   queryClient?: QueryClient,
 ): DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
- * List the last load of each layer and state.
+ * List the last load of each layer and state, federal-only and not.
  *
  * The admin page asks for this every few seconds while a load is running.
  *
@@ -982,7 +1008,9 @@ export function useReferenceListLoads<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     The newest ``public.load_runs`` row for each layer and state.
+ *     The newest ``public.load_runs`` row for each layer and state, and for each
+ *     ``federal_only`` value it was loaded with, so a later load from a state's own source
+ *     doesn't hide how the federal-only one ended.
  * @summary List Loads
  */
 export function useReferenceListLoads<
@@ -1006,7 +1034,7 @@ export function useReferenceListLoads<
   queryClient?: QueryClient,
 ): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
- * List the last load of each layer and state.
+ * List the last load of each layer and state, federal-only and not.
  *
  * The admin page asks for this every few seconds while a load is running.
  *
@@ -1014,7 +1042,9 @@ export function useReferenceListLoads<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     The newest ``public.load_runs`` row for each layer and state.
+ *     The newest ``public.load_runs`` row for each layer and state, and for each
+ *     ``federal_only`` value it was loaded with, so a later load from a state's own source
+ *     doesn't hide how the federal-only one ended.
  * @summary List Loads
  */
 export function useReferenceListLoads<
@@ -1028,7 +1058,7 @@ export function useReferenceListLoads<
   queryClient?: QueryClient,
 ): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
- * List the last load of each layer and state.
+ * List the last load of each layer and state, federal-only and not.
  *
  * The admin page asks for this every few seconds while a load is running.
  *
@@ -1036,7 +1066,9 @@ export function useReferenceListLoads<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     The newest ``public.load_runs`` row for each layer and state.
+ *     The newest ``public.load_runs`` row for each layer and state, and for each
+ *     ``federal_only`` value it was loaded with, so a later load from a state's own source
+ *     doesn't hide how the federal-only one ended.
  * @summary List Loads
  */
 export function useReferenceListLoads<
@@ -1091,6 +1123,10 @@ export const getReferenceStartLoadsUrl = () => {
  * before this answers, one row per layer and state, and the row then records how the
  * load went.
  *
+ * A pair uses the state's own sources, or the layer's federal sources when the state has
+ * none. A pair with ``federal_only`` set uses only the federal sources. Either way the
+ * load replaces all of the state's rows in the layer.
+ *
  * Args:
  *     body: The layer and state pairs to load. Repeated pairs are loaded once.
  *     background_tasks: FastAPI's background task list.
@@ -1101,8 +1137,8 @@ export const getReferenceStartLoadsUrl = () => {
  *
  * Raises:
  *     HTTPException: 422 listing every pair that can't be loaded, including a pair that
- *         already has a queued or running load. Nothing is started when any pair has a
- *         problem.
+ *         already has a queued or running load, or is asked for both with and without
+ *         ``federal_only``. Nothing is started when any pair has a problem.
  * @summary Start Loads
  */
 export const referenceStartLoads = async (
@@ -1170,6 +1206,10 @@ export type ReferenceStartLoadsMutationVariables = { data: LoadRequest[] };
  * before this answers, one row per layer and state, and the row then records how the
  * load went.
  *
+ * A pair uses the state's own sources, or the layer's federal sources when the state has
+ * none. A pair with ``federal_only`` set uses only the federal sources. Either way the
+ * load replaces all of the state's rows in the layer.
+ *
  * Args:
  *     body: The layer and state pairs to load. Repeated pairs are loaded once.
  *     background_tasks: FastAPI's background task list.
@@ -1180,8 +1220,8 @@ export type ReferenceStartLoadsMutationVariables = { data: LoadRequest[] };
  *
  * Raises:
  *     HTTPException: 422 listing every pair that can't be loaded, including a pair that
- *         already has a queued or running load. Nothing is started when any pair has a
- *         problem.
+ *         already has a queued or running load, or is asked for both with and without
+ *         ``federal_only``. Nothing is started when any pair has a problem.
  * @summary Start Loads
  */
 export const useReferenceStartLoads = <TError = ErrorType<HTTPValidationError>, TContext = unknown>(
@@ -1947,12 +1987,16 @@ export const getReferenceListSourceChecksUrl = () => {
 /**
  * Read what the last change check found.
  *
+ * A check counts only while it fits the layer and state's newest load and the sources it
+ * would load from now. Otherwise it's listed as one to check again, or left out.
+ *
  * Args:
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, and each loaded layer and state whose newest check found
- *     a newer file or an error, with when it was last loaded.
+ *     When the last check ran, how many loaded layers and states have a check that counts
+ *     and how many don't, and each one whose newest check found a newer file or an error,
+ *     with when it was last loaded.
  * @summary List Source Checks
  */
 export const referenceListSourceChecks = async (
@@ -2000,12 +2044,16 @@ export type ReferenceListSourceChecksQueryError = ErrorType<unknown>;
 /**
  * Read what the last change check found.
  *
+ * A check counts only while it fits the layer and state's newest load and the sources it
+ * would load from now. Otherwise it's listed as one to check again, or left out.
+ *
  * Args:
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, and each loaded layer and state whose newest check found
- *     a newer file or an error, with when it was last loaded.
+ *     When the last check ran, how many loaded layers and states have a check that counts
+ *     and how many don't, and each one whose newest check found a newer file or an error,
+ *     with when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<
@@ -2031,12 +2079,16 @@ export function useReferenceListSourceChecks<
 /**
  * Read what the last change check found.
  *
+ * A check counts only while it fits the layer and state's newest load and the sources it
+ * would load from now. Otherwise it's listed as one to check again, or left out.
+ *
  * Args:
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, and each loaded layer and state whose newest check found
- *     a newer file or an error, with when it was last loaded.
+ *     When the last check ran, how many loaded layers and states have a check that counts
+ *     and how many don't, and each one whose newest check found a newer file or an error,
+ *     with when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<
@@ -2062,12 +2114,16 @@ export function useReferenceListSourceChecks<
 /**
  * Read what the last change check found.
  *
+ * A check counts only while it fits the layer and state's newest load and the sources it
+ * would load from now. Otherwise it's listed as one to check again, or left out.
+ *
  * Args:
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, and each loaded layer and state whose newest check found
- *     a newer file or an error, with when it was last loaded.
+ *     When the last check ran, how many loaded layers and states have a check that counts
+ *     and how many don't, and each one whose newest check found a newer file or an error,
+ *     with when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<
@@ -2085,12 +2141,16 @@ export function useReferenceListSourceChecks<
 /**
  * Read what the last change check found.
  *
+ * A check counts only while it fits the layer and state's newest load and the sources it
+ * would load from now. Otherwise it's listed as one to check again, or left out.
+ *
  * Args:
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, and each loaded layer and state whose newest check found
- *     a newer file or an error, with when it was last loaded.
+ *     When the last check ran, how many loaded layers and states have a check that counts
+ *     and how many don't, and each one whose newest check found a newer file or an error,
+ *     with when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<
