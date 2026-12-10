@@ -227,3 +227,42 @@ def test_check_link_on_a_share_needs_a_file_name(share: Share) -> None:
 
     with pytest.raises(LoadError, match="needs a file name"):
         check_link("energy.oilgas_wells", "TX", share.url, "share", "ESRI Shapefile")
+
+
+def test_extensionless_share_archive_is_accepted_by_check_and_load(
+    clean_engine: Engine, share: Share, tmp_path: Path
+) -> None:
+    name = "wells001"
+    (share.folder / name).write_bytes(county_zip(tmp_path, {"well001s": WELLS["001"]}))
+    add_source(
+        clean_engine,
+        layer="energy.oilgas_wells",
+        state="TX",
+        access_type="share",
+        download_url=share.url,
+        file_name=name,
+        source_layer="well001s",
+    )
+
+    checked = check_link(
+        "energy.oilgas_wells", "TX", share.url, "share", "ESRI Shapefile", file_name=name
+    )
+    assert [layer.name for layer in checked.layers] == ["well001s"]
+    run_loads(clean_engine, [plan_loads(clean_engine, "energy.oilgas_wells", "TX")])
+    assert rows(clean_engine, select(LoadRun.status)) == [("succeeded",)]
+    assert share.downloads() == [name]
+
+
+def test_extensionless_non_zip_share_is_rejected_before_caching(share: Share) -> None:
+    name = "wells001"
+    (share.folder / name).write_text("not an archive")
+    kept = load.kept_download(load.share_key(share.url, name))
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_text("invalid cached body")
+
+    with pytest.raises(LoadError, match="valid ZIP"):
+        check_link(
+            "energy.oilgas_wells", "TX", share.url, "share", "ESRI Shapefile", file_name=name
+        )
+    assert not kept.exists()
+    assert not kept.with_suffix(".part").exists()

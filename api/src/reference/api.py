@@ -17,6 +17,7 @@
 import queue
 import threading
 from collections.abc import Callable, Iterator, Sequence
+from compression.zstd import ZstdError
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -36,13 +37,18 @@ from src.reference.load import (
     Load,
     LoadAlreadyActiveError,
     LoadError,
+    LoadOutcomeUnknownError,
     LoadsFailedError,
     cancel_run,
     check_link,
     check_sources,
+    current_source_signature,
+    failure_details,
     is_layer_name,
+    latest_successful_loads,
     plan_loads,
     queue_runs,
+    readable_error,
     run_loads,
 )
 from src.reference.models.public import LoadRun, Source, SourceCheck
@@ -382,8 +388,12 @@ def run_background_loads(
         run_loads(engine, plans, run_ids)
     except LoadsFailedError as error:
         log.warning("background_load_failed", failed=error.failed, total=len(plans))
-    except LoadError, httpx.HTTPError, OSError, SQLAlchemyError:
-        log.exception("background_load_failed", total=len(plans))
+        if error.unknown:
+            log.warning("background_load_outcome_unknown", unknown=error.unknown, total=len(plans))
+    except LoadOutcomeUnknownError as error:
+        log.warning("background_load_outcome_unknown", total=len(plans), **failure_details(error))
+    except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
+        log.error("background_load_failed", total=len(plans), **failure_details(error))
 
 
 def check_layer_and_state(layer: str, state: str | None) -> None:
@@ -674,8 +684,11 @@ def check_source(body: CheckRequest) -> StreamingResponse:
                 progress=report,
             )
             send(CheckEvent(stage="done", result=check_result(checked)))
-        except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
-            send(CheckEvent(stage="failed", error=str(error) or repr(error)))
+        except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError, ZstdError) as error:
+            log.warning(
+                "source_check_failed", layer=body.layer, state=body.state, **failure_details(error)
+            )
+            send(CheckEvent(stage="failed", error=readable_error(error)))
 
     return stream_events(run)
 
@@ -710,8 +723,8 @@ def run_source_checks(engine: ReferenceEngine) -> StreamingResponse:
             count = check_sources(engine, progress=report)
             send(SourcesCheckEvent(stage="done", checked=count, total=count))
         except (httpx.HTTPError, OSError, SQLAlchemyError) as error:
-            log.exception("source_checks_failed")
-            send(SourcesCheckEvent(stage="failed", error=str(error) or repr(error)))
+            log.error("source_checks_failed", **failure_details(error))
+            send(SourcesCheckEvent(stage="failed", error=readable_error(error)))
 
     return stream_events(run)
 
@@ -730,24 +743,75 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
     newest = (
         select(SourceCheck)
         .ext(distinct_on(SourceCheck.layer, SourceCheck.state))
-        .order_by(SourceCheck.layer, SourceCheck.state, SourceCheck.checked_at.desc())
+        .order_by(
+            SourceCheck.layer,
+            SourceCheck.state,
+            SourceCheck.checked_at.desc(),
+            SourceCheck.id.desc(),
+        )
+        .subquery()
     )
-    pulled = (
-        select(LoadRun.layer, LoadRun.state, func.max(LoadRun.finished_at))
-        .where(LoadRun.status == "succeeded")
-        .group_by(LoadRun.layer, LoadRun.state)
+    pulled = latest_successful_loads().subquery()
+    # Read observations and the corresponding installed load in one statement snapshot.
+    query = (
+        select(
+            newest,
+            pulled.c.completed_at.label("last_pulled"),
+            pulled.c.source_version.label("current_version"),
+            pulled.c.loaded_signature,
+            current_source_signature(newest.c.layer, newest.c.state, require_file=True).label(
+                "current_signature"
+            ),
+        )
+        .outerjoin(pulled, (newest.c.layer == pulled.c.layer) & (newest.c.state == pulled.c.state))
+        .order_by(newest.c.layer, newest.c.state)
     )
     with Session(engine) as session:
-        checked_at = session.scalar(select(func.max(SourceCheck.checked_at)))
-        last_pulled = {(layer, state): at for layer, state, at in session.execute(pulled)}
-        updates = [
-            SourceUpdateRead(
-                layer=check.layer,
-                state=check.state,
-                last_pulled=last_pulled.get((check.layer, check.state)),
-                error=check.error,
+        rows = [row for row in session.execute(query) if row.current_signature is not None]
+    checked_at = max((row.checked_at for row in rows), default=None)
+    updates = []
+    for row in rows:
+        problem = row.error
+        observed_version_is_installed = (
+            row.source_signature is not None
+            and row.source_signature == row.loaded_signature
+            and row.source_version is not None
+            and row.source_version == row.current_version
+        )
+        available = row.update_available and not observed_version_is_installed
+        if row.source_signature is not None and row.source_signature != row.current_signature:
+            available = False
+            problem = (
+                "The source settings changed after this check started. Check for updates again."
             )
-            for check in session.scalars(newest)
-            if check.update_available or check.error is not None
-        ]
+        elif (
+            problem is None
+            and row.source_signature is not None
+            and row.loaded_signature not in (None, row.source_signature)
+        ):
+            available = True
+        elif (
+            problem is None
+            and row.source_signature is not None
+            and row.loaded_signature is None
+            and not available
+        ):
+            problem = "The installed source settings are unverified. Reload to confirm."
+        elif problem is None and row.last_pulled is not None and row.checked_at < row.last_pulled:
+            same_version = (
+                row.source_signature is not None
+                and row.source_signature == row.loaded_signature
+                and row.installed_version is not None
+                and row.installed_version == row.current_version
+            )
+            if not same_version:
+                available = False
+                if not observed_version_is_installed:
+                    problem = "This check predates the latest load. Check for updates again."
+        if available or problem is not None:
+            updates.append(
+                SourceUpdateRead(
+                    layer=row.layer, state=row.state, last_pulled=row.last_pulled, error=problem
+                )
+            )
     return SourceChecksRead(checked_at=checked_at, updates=updates)

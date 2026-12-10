@@ -67,6 +67,7 @@ class Settings(BaseSettings):
         reference_database_name: Name of the reference database.
         reference_database_sslmode: TLS mode for the reference database.
         reference_database_sslrootcert: CA certificate that signs its server's certificate.
+        reference_database_connect_timeout: Seconds to wait for a new reference database connection.
         reference_work_dir: Folder where reference loads download and unzip source files.
         reference_max_loads: How many reference loads run at once, across every request.
         reference_loads_per_host: How many reference loads run at once against one
@@ -106,6 +107,7 @@ class Settings(BaseSettings):
     reference_database_name: str
     reference_database_sslmode: SslMode = "prefer"
     reference_database_sslrootcert: Path | None = None
+    reference_database_connect_timeout: int = Field(default=15, ge=2)
     reference_work_dir: Path
     reference_max_loads: PositiveInt = 4
     reference_loads_per_host: PositiveInt = 3
@@ -182,7 +184,10 @@ class Settings(BaseSettings):
             host=self.reference_database_host,
             port=self.reference_database_port,
             database=self.reference_database_name,
-            query=tls_options(self.reference_database_sslmode, self.reference_database_sslrootcert),
+            query={
+                **tls_options(self.reference_database_sslmode, self.reference_database_sslrootcert),
+                "connect_timeout": str(self.reference_database_connect_timeout),
+            },
         )
 
 

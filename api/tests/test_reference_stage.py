@@ -171,7 +171,7 @@ def test_certificate_path_with_spaces_reaches_ogr2ogr(provider: Provider) -> Non
         host="db.example.com",
         port=25060,
         database="reference",
-        query={"sslmode": "verify-full", "sslrootcert": CERTIFICATE},
+        query={"sslmode": "verify-full", "sslrootcert": CERTIFICATE, "connect_timeout": "15"},
     )
 
     with staging_from_slow_server(url, provider) as arguments:
@@ -182,6 +182,7 @@ def test_certificate_path_with_spaces_reaches_ogr2ogr(provider: Provider) -> Non
             "user": "atlas",
             "sslmode": "verify-full",
             "sslrootcert": CERTIFICATE,
+            "connect_timeout": "15",
         }
 
 

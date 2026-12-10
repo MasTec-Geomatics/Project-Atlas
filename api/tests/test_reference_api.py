@@ -162,6 +162,29 @@ def test_problems_start_nothing(api_engine: Engine, provider: Provider) -> None:
     assert load_runs(api_engine) == []
 
 
+def test_batch_with_invalid_source_url_identifies_the_pair(api_engine: Engine) -> None:
+    add_source(
+        api_engine,
+        layer="hydro.wetlands",
+        download_url="https://example.com:invalid/features.zip?token=private",
+    )
+    add_source(api_engine, layer="boundaries.counties", download_url="https://example.com/a.zip")
+
+    response = client.post(
+        URL,
+        json=[
+            {"layer": "hydro.wetlands", "state": "TX"},
+            {"layer": "boundaries.counties", "state": "LA"},
+        ],
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": ["hydro.wetlands in TX: The provider URL is invalid. Check the source link."]
+    }
+    assert load_runs(api_engine) == []
+
+
 def test_empty_request(api_engine: Engine) -> None:
     """A request with no pairs answers 422 and starts nothing."""
     response = client.post(URL, json=[])

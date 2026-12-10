@@ -7,9 +7,11 @@ for ``energy.transmission_lines_osm``. GDAL reads each setting only when it's wr
 
 from pathlib import Path
 
+import pytest
 from sqlalchemy import Engine, MetaData, Table, select
 
-from src.reference.load import STAGING_SCHEMA, Load, drop_staged, stage
+from src.reference.load import STAGING_SCHEMA, Load, check_link, drop_staged, stage
+from tests.conftest import Provider
 
 # One power line: two nodes and a way tagged as a 138 kV line.
 POWER_LINE_OSM = """<?xml version="1.0" encoding="UTF-8"?>
@@ -24,6 +26,20 @@ POWER_LINE_OSM = """<?xml version="1.0" encoding="UTF-8"?>
   </way>
 </osm>
 """
+
+
+@pytest.mark.parametrize("format_", ["", "OSM"])
+def test_check_link_reports_osm_power_fields(provider: Provider, format_: str) -> None:
+    """A maintainer checking the link sees the same power fields the load keeps."""
+    (provider.folder / "power.osm").write_text(POWER_LINE_OSM)
+
+    checked = check_link(
+        "energy.transmission_lines_osm", "TX", f"{provider.url}/power.osm", "file", format_
+    )
+
+    assert checked.format == "OSM"
+    lines = next(layer for layer in checked.layers if layer.name == "lines")
+    assert {"power", "voltage"} <= set(lines.fields)
 
 
 def test_osm_lines_keep_power_tags_as_fields(tmp_path: Path, clean_engine: Engine) -> None:

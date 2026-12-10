@@ -90,6 +90,7 @@ class LoadRun(ReferenceBase):
     error: Mapped[str | None]
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    source_signature: Mapped[str | None]
 
 
 class SourceCheck(ReferenceBase):
@@ -108,3 +109,5 @@ class SourceCheck(ReferenceBase):
     source_version: Mapped[str | None]
     update_available: Mapped[bool]
     error: Mapped[str | None]
+    installed_version: Mapped[str | None]
+    source_signature: Mapped[str | None]

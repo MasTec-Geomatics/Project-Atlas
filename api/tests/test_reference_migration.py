@@ -311,6 +311,8 @@ def test_source_checks_columns(reference_engine: Engine) -> None:
         "source_version",
         "update_available",
         "error",
+        "installed_version",
+        "source_signature",
     ]
 
 
@@ -445,3 +447,46 @@ def test_downgrade_and_upgrade(reference_engine: Engine) -> None:
     assert schemas_left == set()
     assert not sources_left
     assert count == SOURCE_COUNT
+
+
+def test_retrieval_fingerprint_migration_preserves_verified_rows(clean_engine: Engine) -> None:
+    from src.reference.load import find_sources_with_signature
+    from src.reference.models.public import SourceCheck
+
+    layer = "hydro.wetlands"
+    with clean_engine.begin() as connection:
+        connection.execute(
+            insert(Source).values(
+                layer=layer,
+                download_url="https://example.test/map.zip",
+                access_type="file",
+                format="GPKG",
+            )
+        )
+    _, signature = find_sources_with_signature(clean_engine, layer, "TX")
+    with clean_engine.begin() as connection:
+        connection.execute(
+            insert(LoadRun).values(
+                layer=layer,
+                state="TX",
+                status="succeeded",
+                source_signature=signature,
+            )
+        )
+        connection.execute(
+            insert(SourceCheck).values(
+                layer=layer,
+                state="TX",
+                update_available=False,
+                source_signature="unmatched",
+            )
+        )
+    migrate_reference(clean_engine, "2d738f74cc39", upgrade=False)
+    try:
+        with clean_engine.connect() as connection:
+            assert connection.scalar(select(LoadRun.source_signature)) != signature
+    finally:
+        migrate_reference(clean_engine, "head", upgrade=True)
+    with clean_engine.connect() as connection:
+        assert connection.scalar(select(LoadRun.source_signature)) == signature
+        assert connection.scalar(select(SourceCheck.source_signature)) == "unmatched"
