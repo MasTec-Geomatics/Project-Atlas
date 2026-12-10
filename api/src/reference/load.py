@@ -932,7 +932,8 @@ class LayerRun:
         Raises:
             LoadCanceledError: The load was canceled.
         """
-        check_canceled()
+        ends = deadline()
+        check_load_deadline(ends)
         try:
             record_progress(self.engine, [self.run_id], stage_name, done, total)
         except SQLAlchemyError as error:
@@ -946,6 +947,7 @@ class LayerRun:
                     error_type=type(error).__name__,
                 )
             self.progress_unavailable = True
+            check_load_deadline(ends)
         else:
             self.progress_unavailable = False
 
@@ -1318,13 +1320,12 @@ def zip_identity(path: Path) -> tuple[int, int, int, int, int]:
 def reusable_download(key: str, kept: Path, expect_zip: bool, ends: float) -> bool:
     if not kept.exists():
         return False
-    if expect_zip:
-        identity = zip_identity(kept)
-        if VALIDATED_ZIPS.get(kept) != identity:
-            if not valid_zip(kept, ends) or identity != zip_identity(kept):
-                delete_download(key)
-                return False
-            VALIDATED_ZIPS[kept] = identity
+    identity = zip_identity(kept)
+    if VALIDATED_ZIPS.get(kept) != identity and (expect_zip or zipfile.is_zipfile(kept)):
+        if not valid_zip(kept, ends) or identity != zip_identity(kept):
+            delete_download(key)
+            return False
+        VALIDATED_ZIPS[kept] = identity
     return True
 
 
@@ -1349,7 +1350,8 @@ def keep_download(
 
     try:
         result = retry_request(attempt, ends)
-        if expect_zip and not valid_zip(unfinished, ends):
+        is_zip = expect_zip or zipfile.is_zipfile(unfinished)
+        if is_zip and not valid_zip(unfinished, ends):
             raise LoadError(
                 "The provider did not return a valid ZIP archive.",
                 category="invalid_source_response",
@@ -1363,7 +1365,7 @@ def keep_download(
             if version_file is not None:
                 version_file.unlink(missing_ok=True)
             raise
-        if expect_zip:
+        if is_zip:
             VALIDATED_ZIPS[kept] = zip_identity(kept)
         return result
     finally:
@@ -1972,7 +1974,7 @@ def run_gdal(
         # ends, so reading its progress stops too.
         with ToolStopper(process, seconds_left) as stopper:
             if on_progress is not None and process.stdout is not None:
-                printed = read_progress(process.stdout, on_progress)
+                printed = read_progress(process.stdout, on_progress, ends)
             exit_code = process.wait()
         if on_progress is None:
             output.seek(0)
@@ -2091,7 +2093,7 @@ def explain_gdal_error(stderr: str) -> str:
     return str(gdal_failure(gdal_error_lines(stderr)))
 
 
-def read_progress(output: IO[bytes], on_progress: Counted) -> str:
+def read_progress(output: IO[bytes], on_progress: Counted, ends: float) -> str:
     """Read a GDAL tool's ``-progress`` output as it prints, reporting each percent.
 
     The tool prints ``0...10...20...`` up to ``100 - done.``, one number at a time.
@@ -2099,6 +2101,7 @@ def read_progress(output: IO[bytes], on_progress: Counted) -> str:
     Args:
         output: The tool's standard output.
         on_progress: Called with each percent and a total of 100.
+        ends: The deadline shared with the GDAL subprocess.
 
     Returns:
         Everything the tool printed.
@@ -2110,9 +2113,11 @@ def read_progress(output: IO[bytes], on_progress: Counted) -> str:
         if character.isdigit():
             number += character
         elif number:
+            check_load_deadline(ends)
             on_progress(min(int(number), 100), 100)
             number = ""
     if number:
+        check_load_deadline(ends)
         on_progress(min(int(number), 100), 100)
     return "".join(printed)
 
@@ -2304,24 +2309,29 @@ def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[
         table = layer_table(connection, layer)
         set_lock_deadline(connection, ends)
         table = add_columns(connection, table, staged_tables)
+
+        set_lock_deadline(connection, ends)
+        in_state = table.c.state == state
+        connection.execute(delete(table).where(in_state))
+        for (load, _), staged_table in zip(staged, staged_tables, strict=True):
+            columns, rows = staged_rows(load, staged_table, table)
+            set_lock_deadline(connection, ends)
+            connection.execute(insert(table).from_select(columns, rows))
+
+        view_schema, view_name = state_view_name(layer, state).split(".")
+        view = Table(view_name, MetaData(), schema=view_schema)
+        set_lock_deadline(connection, ends)
+        connection.execute(DropView(view, if_exists=True))
+        set_lock_deadline(connection, ends)
+        connection.execute(CreateView(select(table).where(in_state), view_name, schema=view_schema))
+        set_lock_deadline(connection, ends)
+        rows_loaded = connection.scalar(select(func.count()).select_from(table).where(in_state))
     except DBAPIError as error:
         if getattr(error.orig, "sqlstate", None) == "55P03":
             raise LoadDeadlineError(too_long_message()) from error
         raise
     connection.execute(select(func.set_config("lock_timeout", original_timeout, True)))
     check_load_deadline(ends)
-
-    in_state = table.c.state == state
-    connection.execute(delete(table).where(in_state))
-    for (load, _), staged_table in zip(staged, staged_tables, strict=True):
-        columns, rows = staged_rows(load, staged_table, table)
-        connection.execute(insert(table).from_select(columns, rows))
-
-    view_schema, view_name = state_view_name(layer, state).split(".")
-    view = Table(view_name, MetaData(), schema=view_schema)
-    connection.execute(DropView(view, if_exists=True))
-    connection.execute(CreateView(select(table).where(in_state), view_name, schema=view_schema))
-    rows_loaded = connection.scalar(select(func.count()).select_from(table).where(in_state))
     return rows_loaded or 0
 
 
@@ -2445,7 +2455,7 @@ def finalize_run(
             source_version=source_version,
             rows_loaded=rows_loaded,
             error=error,
-            finished_at=func.now(),
+            finished_at=func.clock_timestamp(),
         )
     )
     if status == "succeeded" and result.rowcount != 1:
@@ -2686,19 +2696,20 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     Returns:
         How many layers and states were checked.
     """
+    completed_at = func.coalesce(LoadRun.finished_at, LoadRun.started_at)
     query = (
-        select(LoadRun.layer, LoadRun.state, LoadRun.source_version)
+        select(LoadRun.layer, LoadRun.state, LoadRun.source_version, completed_at)
         .where(LoadRun.status == "succeeded")
         .ext(distinct_on(LoadRun.layer, LoadRun.state))
         .order_by(
             LoadRun.layer,
             LoadRun.state,
-            func.coalesce(LoadRun.finished_at, LoadRun.started_at).desc(),
+            completed_at.desc(),
             LoadRun.id.desc(),
         )
     )
     with Session(engine) as session:
-        loaded = [(layer, state) for layer, state, _ in session.execute(query)]
+        loaded = [(layer, state) for layer, state, _, _ in session.execute(query)]
 
     to_check: list[tuple[str, str, list[Source]]] = []
     for layer, state in loaded:
@@ -2718,12 +2729,17 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     if checks:
         with engine.begin() as connection:
             latest = {
-                (layer, state): version for layer, state, version in connection.execute(query)
+                (layer, state): (version, finished)
+                for layer, state, version, finished in connection.execute(query)
             }
             for check in checks:
-                check["update_available"] = check["error"] is None and check[
-                    "source_version"
-                ] != latest.get((check["layer"], check["state"]))
+                installed = latest.get((check["layer"], check["state"]))
+                check["update_available"] = (
+                    check["error"] is None
+                    and installed is not None
+                    and check["checked_at"] >= installed[1]
+                    and check["source_version"] != installed[0]
+                )
             connection.execute(insert(SourceCheck), checks)
     log.info(
         "sources_checked",

@@ -745,14 +745,19 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
     with Session(engine) as session:
         checked_at = session.scalar(select(func.max(SourceCheck.checked_at)))
         last_pulled = {(layer, state): at for layer, state, at in session.execute(pulled)}
-        updates = [
-            SourceUpdateRead(
-                layer=check.layer,
-                state=check.state,
-                last_pulled=last_pulled.get((check.layer, check.state)),
-                error=check.error,
+        updates = []
+        for check in session.scalars(newest):
+            pulled_at = last_pulled.get((check.layer, check.state))
+            fresh_update = check.update_available and (
+                pulled_at is None or check.checked_at >= pulled_at
             )
-            for check in session.scalars(newest)
-            if check.update_available or check.error is not None
-        ]
+            if fresh_update or check.error is not None:
+                updates.append(
+                    SourceUpdateRead(
+                        layer=check.layer,
+                        state=check.state,
+                        last_pulled=pulled_at,
+                        error=check.error,
+                    )
+                )
     return SourceChecksRead(checked_at=checked_at, updates=updates)

@@ -10,7 +10,9 @@ import time
 import zipfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1154,3 +1156,78 @@ def test_stage_marker_disconnect_does_not_fail_the_load(
 
     assert stages == ["downloading", "copying", "swapping"]
     assert rows(clean_engine, select(LoadRun.status)) == [("succeeded",)]
+
+
+def test_progress_disconnect_past_deadline_stops_buffered_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    writes: list[int | None] = []
+
+    def disconnect(
+        _engine: Engine, _ids: Sequence[int], _stage: str, done: int | None, _total: int | None
+    ) -> None:
+        nonlocal now
+        writes.append(done)
+        now = 5
+        raise OperationalError(None, None, Exception("SSL EOF"), connection_invalidated=True)
+
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(load, "record_progress", disconnect)
+    token = load.LOAD_DEADLINE.set(5)
+    run = load.LayerRun(create_engine("postgresql+psycopg://unused/db"), 74)
+    try:
+        with pytest.raises(load.LoadDeadlineError):
+            load.read_progress(
+                BytesIO(b"0...10...20..."),
+                lambda done, total: run.record("copying", done, total),
+                5,
+            )
+        with pytest.raises(load.LoadDeadlineError):
+            run.record("copying", 50, 100)
+    finally:
+        load.LOAD_DEADLINE.reset(token)
+    assert writes == [0]
+
+
+def test_progress_drain_checks_deadline_before_reporting_final_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    reported: list[int] = []
+
+    def report(done: int, _total: int | None) -> None:
+        nonlocal now
+        reported.append(done)
+        now = 5
+
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: now))
+    with pytest.raises(load.LoadDeadlineError):
+        load.read_progress(BytesIO(b"0...10"), report, 5)
+    assert reported == [0]
+
+
+@pytest.mark.parametrize("block_view", [False, True])
+def test_swap_deadline_rolls_back_replacement_lock_timeout(
+    clean_engine: Engine, provider: Provider, *, block_view: bool
+) -> None:
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    layer = "boundaries.states"
+    with clean_engine.begin() as holder:
+        if block_view:
+            holder.execute(text("LOCK TABLE boundaries.states_tx IN ACCESS SHARE MODE"))
+        else:
+            holder.execute(text("SELECT * FROM boundaries.states FOR UPDATE"))
+        with clean_engine.connect() as waiter:
+            waiter.execute(text("SET LOCAL statement_timeout = '3s'"))
+            token = load.LOAD_DEADLINE.set(time.monotonic() + 0.5)
+            try:
+                with pytest.raises(load.LoadDeadlineError):
+                    load.swap(waiter, layer, "TX", [])
+            finally:
+                load.LOAD_DEADLINE.reset(token)
+
+    assert rows(clean_engine, select(loaded_table(layer, "state").c.state)) == [("TX",)]
+    assert rows(clean_engine, select(loaded_table("boundaries.states_tx", "state").c.state)) == [
+        ("TX",)
+    ]

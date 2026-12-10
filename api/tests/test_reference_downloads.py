@@ -286,14 +286,15 @@ def test_asctime_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
     assert load.retry_after("invalid date") == 0
 
 
-def test_corrupt_zip_data_is_rejected_and_evicted(provider_http: Callable) -> None:
+@pytest.mark.parametrize("filename", ["features.v1.zip", "download"])
+def test_corrupt_zip_data_is_rejected_and_evicted(provider_http: Callable, filename: str) -> None:
     content = io.BytesIO()
     with zipfile.ZipFile(content, "w") as archive:
         archive.writestr("dataset.gpkg", b"original data")
     good = content.getvalue()
     bad = good.replace(b"original data", b"corrupted abc")
     assert zipfile.is_zipfile(io.BytesIO(bad))
-    url = "https://example.test/features.v1.zip"
+    url = f"https://example.test/{filename}"
     kept = load.kept_download(url)
     kept.write_bytes(bad)
     version = kept.with_suffix(".version")

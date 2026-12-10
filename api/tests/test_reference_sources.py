@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, insert
+from sqlalchemy import Engine, func, insert, select
 
 from src.app import app
 from src.reference import load
@@ -398,3 +398,46 @@ def test_delayed_scan_publication_keeps_newer_observation_visible(
     assert [row["layer"] for row in client.get(f"{URL}/checks").json()["updates"]] == [
         "boundaries.states"
     ]
+
+
+@pytest.mark.parametrize("load_before_publication", [False, True])
+def test_newer_load_suppresses_older_provider_observation(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, *, load_before_publication: bool
+) -> None:
+    layer = "boundaries.states"
+
+    def add_success(pair: str, version: str) -> None:
+        with api_engine.begin() as connection:
+            connection.execute(
+                insert(LoadRun).values(
+                    layer=pair,
+                    state="TX",
+                    status="succeeded",
+                    source_version=version,
+                    finished_at=func.clock_timestamp(),
+                )
+            )
+
+    for pair in (layer, "hydro.wetlands"):
+        add_source(api_engine, layer=pair, download_url=f"https://example.test/{pair}.zip")
+        add_success(pair, '"v1"')
+
+    def observe(url: str, _retry_until: float) -> tuple[str, None]:
+        if layer in url:
+            return ('"v1"' if load_before_publication else '"v2"'), None
+        if load_before_publication:
+            add_success(layer, '"v2"')
+        return '"v1"', None
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 2
+
+    with api_engine.connect() as connection:
+        stored = connection.scalar(
+            select(SourceCheck.update_available).where(SourceCheck.layer == layer)
+        )
+    assert stored is not load_before_publication
+    if not load_before_publication:
+        assert len(client.get(f"{URL}/checks").json()["updates"]) == 1
+        add_success(layer, '"v2"')
+    assert client.get(f"{URL}/checks").json()["updates"] == []
