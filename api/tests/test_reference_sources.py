@@ -7,12 +7,14 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, insert
+from sqlalchemy import Engine, event, insert, text
+from sqlalchemy import update as sql_update
+from sqlalchemy.exc import DBAPIError
 
 from src.app import app
 from src.reference import load
 from src.reference.load import plan_loads, run_loads
-from src.reference.models.public import LoadRun, SourceCheck
+from src.reference.models.public import LoadRun, Source, SourceCheck
 from tests.conftest import Provider, Share
 from tests.datasets import WETLANDS, write_zip
 from tests.test_reference_load import add_source, database_refuses
@@ -451,6 +453,54 @@ def test_result_is_dropped_when_the_link_changes_meanwhile(
     assert load.check_sources(api_engine) == 0
 
     assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
+
+
+def test_answer_asked_later_counts(
+    api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A check that asked first but saved last doesn't hide the newer check's update."""
+    load_wetlands(api_engine, provider, ["TX"])
+    ask = load.current_version
+
+    def newer_check_finishes_first(url: str) -> tuple[str | None, str | None]:
+        """Answer with the loaded version, after a newer check saved a newer version."""
+        answer = ask(url)
+        monkeypatch.setattr(load, "current_version", lambda _url: ("newer version", None))
+        assert load.check_sources(api_engine) == 1
+        return answer
+
+    monkeypatch.setattr(load, "current_version", newer_check_finishes_first)
+
+    assert load.check_sources(api_engine) == 1
+
+    [update_found] = client.get(f"{URL}/checks").json()["updates"]
+    assert (update_found["layer"], update_found["error"]) == ("hydro.wetlands", None)
+
+
+def test_sources_cannot_be_edited_while_a_check_saves(
+    api_engine: Engine, provider: Provider
+) -> None:
+    """An edit can't land between the check's last look at the sources and its save."""
+    load_wetlands(api_engine, provider, ["TX"])
+    refused: list[str | None] = []
+
+    def edit_source(*args: Any) -> None:
+        """Try to edit the source right before the results are inserted."""
+        if "INSERT INTO public.source_checks" not in args[2]:
+            return
+        with api_engine.connect() as connection:
+            connection.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            with pytest.raises(DBAPIError) as error:
+                connection.execute(sql_update(Source).values(is_enabled=False))
+            refused.append(getattr(error.value.orig, "sqlstate", None))
+
+    event.listen(api_engine, "before_cursor_execute", edit_source)
+    try:
+        assert load.check_sources(api_engine) == 1
+    finally:
+        event.remove(api_engine, "before_cursor_execute", edit_source)
+
+    assert refused == ["55P03"]
 
 
 def test_check_without_its_load_is_not_shown(api_engine: Engine) -> None:

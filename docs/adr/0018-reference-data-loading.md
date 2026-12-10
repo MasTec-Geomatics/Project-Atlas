@@ -137,8 +137,9 @@ result is no longer shown, even if the check was running during the load. The ne
 check, and never gets one if it has no file source. If a load's file source is disabled or removed, the next check drops
 its old result. The admin page shows how many loads were checked and how many weren't.
 
-The weekly check and one started from the page can overlap. Checks save their results one at a time, against the sources
-as they are then, so a slow check can't undo a newer one. A result whose sources changed during the check isn't saved.
+The weekly check and one started from the page can overlap. When both save a result for a load, the one that asked the
+source later counts. Sources can't be edited while a check saves, and a result whose sources changed since they were
+asked isn't saved. After an edit, a result saved before it stays until the next check.
 
 ### Upgrading From or Rolling Back to an Older API
 
@@ -164,15 +165,22 @@ Before trusting update results, the first time the newer API is deployed and eac
    newer API starts any loads:
 
    ```sql
-   SELECT DISTINCT layer, state
-   FROM public.load_runs
-   WHERE status IN ('queued', 'running', 'failed')
-   ORDER BY layer, state;
+   SELECT DISTINCT run.layer, run.state
+   FROM public.load_runs AS run
+   WHERE run.status IN ('queued', 'running', 'failed')
+     OR EXISTS (
+       SELECT 1 FROM public.load_runs AS other
+       WHERE other.layer = run.layer AND other.state = run.state AND other.id <> run.id
+         AND run.status = 'succeeded' AND other.status = 'succeeded'
+         AND other.started_at <= run.finished_at AND run.started_at <= other.finished_at
+     )
+   ORDER BY run.layer, run.state;
    ```
 
-   Most of these failed before the swap and are unchanged, but the records can't tell which. A later successful load
-   doesn't clear a pair by itself: if two API processes overlapped, the older load may have swapped last. Leave a pair
-   out only if you know every API process was stopped between its last unsuccessful load and a later successful one.
+   It lists pairs with a load that didn't succeed, and pairs with two successful loads that overlapped, which happens
+   only when two API processes ran at once. Most are unchanged or correct, but the records can't tell which. A later
+   successful load doesn't clear a pair by itself, because the older load may have swapped last. Leave a pair out only if
+   you know every API process was stopped after those loads and before a later successful one.
    After a rollback, pairs loaded again since the first upgrade can be left out too, unless the older API loaded them.
 3. Apply the reference migrations with `just db-migrate-reference`. Neither the API nor its container applies them, and
    without them the newer API starts but can't list or start loads. After an API-only rollback there are none to apply.

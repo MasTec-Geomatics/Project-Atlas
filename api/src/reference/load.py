@@ -60,6 +60,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
@@ -92,6 +93,7 @@ from sqlalchemy import (
     literal,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy import column as sql_column
@@ -132,9 +134,6 @@ STOP_CHECK_INTERVAL = 0.5
 
 # The PostgreSQL advisory lock held while a request checks and records its queued loads.
 QUEUE_LOCK_KEY = 4_120_011
-
-# The PostgreSQL advisory lock held while a change check saves its results.
-CHECK_LOCK_KEY = 4120012
 
 # Downloads kept between Check link and the load, so a file is downloaded once.
 DOWNLOADS_DIR = settings.reference_work_dir / "downloads"
@@ -2194,7 +2193,7 @@ def source_check(
     state: str,
     loaded_version: str | None,
     sources: Sequence[Source],
-    versions: dict[str, tuple[str | None, str | None]],
+    versions: dict[str, tuple[str | None, str | None, datetime]],
 ) -> dict[str, Any]:
     """Ask one layer and state's file sources for their versions, as a ``source_checks`` row.
 
@@ -2203,11 +2202,14 @@ def source_check(
         state: Two-letter state code, such as ``TX``.
         loaded_version: The source version of the layer's last successful load.
         sources: The sources the layer would load from now, the same way as last time.
-        versions: Each link's answer so far, so a link is asked once. Filled in here.
+        versions: Each link's answer so far and when it was asked, so a link is asked once.
+            Filled in here.
 
     Returns:
-        The row to insert into ``public.source_checks``.
+        The row to insert into ``public.source_checks``. ``checked_at`` is when the first of
+        its links was asked.
     """
+    asked_at: list[datetime] = []
     current: list[str] = []
     errors: list[str] = []
     for source in sources:
@@ -2216,8 +2218,10 @@ def source_check(
             continue
         url = fill(source.download_url, state)
         if url not in versions:
-            versions[url] = current_version(url)
-        version, error = versions[url]
+            asking = datetime.now(UTC)
+            versions[url] = (*current_version(url), asking)
+        version, error, asked = versions[url]
+        asked_at.append(asked)
         current.append(version or "")
         if error is not None:
             errors.append(error)
@@ -2228,6 +2232,7 @@ def source_check(
         "source_version": version_text,
         "update_available": not errors and version_text != loaded_version,
         "error": "; ".join(errors) or None,
+        "checked_at": min(asked_at),
     }
 
 
@@ -2247,9 +2252,9 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     ``public.source_checks``. Web services and shares have no file version, so a layer
     with no file source is not checked, and its earlier results no longer count.
 
-    Two checks can overlap, and sources can be edited meanwhile. Checks save one at a time,
-    each against the sources as they are then, so a slow check can't undo a newer one. A
-    result is dropped when its sources changed since they were asked.
+    Two checks can overlap, and sources can be edited meanwhile. A check saves with
+    ``public.sources`` locked against edits and other checks' saves, and drops a result whose
+    sources changed since they were asked. Of two saved results, the one asked later counts.
 
     Args:
         engine: Engine for the reference database.
@@ -2281,7 +2286,7 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
             to_check.append((run.layer, run.state, run.source_version, sources))
             asked.append((run.id, links))
 
-    versions: dict[str, tuple[str | None, str | None]] = {}
+    versions: dict[str, tuple[str | None, str | None, datetime]] = {}
     checks: list[dict[str, Any]] = []
     for checked, (layer, state, loaded_version, sources) in enumerate(to_check):
         if progress is not None:
@@ -2289,7 +2294,7 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
         checks.append(source_check(layer, state, loaded_version, sources, versions))
 
     with engine.begin() as connection:
-        connection.execute(select(func.pg_advisory_xact_lock(CHECK_LOCK_KEY)))
+        connection.execute(text("LOCK TABLE public.sources IN SHARE ROW EXCLUSIVE MODE"))
         links_now = {
             run.id: links_to_check(
                 find_sources(connection, run.layer, run.state, federal_only=run.federal_only)
