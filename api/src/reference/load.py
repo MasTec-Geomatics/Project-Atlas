@@ -61,6 +61,7 @@ import zipfile
 import zlib
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
+from compression.zstd import ZstdError
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
@@ -265,6 +266,13 @@ class LoadCanceledError(Exception):
     """The load was canceled from the admin page. Not a failure, so not a ``LoadError``."""
 
 
+class LoadOutcomeUnknownError(LoadError):
+    """The database could not confirm how a run ended."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, category="load_outcome_unknown")
+
+
 class LoadsFailedError(LoadError):
     """One or more loads in a run failed.
 
@@ -272,9 +280,10 @@ class LoadsFailedError(LoadError):
         failed: Each failed load as ``layer:state``, such as ``hydro.wetlands:TX``.
     """
 
-    def __init__(self, message: str, failed: Sequence[str]) -> None:
+    def __init__(self, message: str, failed: Sequence[str], *, unknown: Sequence[str] = ()) -> None:
         super().__init__(message)
         self.failed = list(failed)
+        self.unknown = list(unknown)
 
 
 @dataclass(frozen=True)
@@ -470,6 +479,7 @@ def run_loads(
             the other loads still run. The failed loads are listed in the order asked.
     """
     errors: dict[int, str] = {}
+    uncertain: dict[int, str] = {}
     if run_ids is None:
         run_of = queue_each(engine, plans, errors)
     else:
@@ -484,16 +494,26 @@ def run_loads(
             for loads in group
         ]
         for loads, future in zip(group, futures, strict=True):
-            error = future_error(future)
-            if error is not None:
-                errors[id(loads)] = f"{loads[0].layer} in {loads[0].state} failed: {error}"
+            error = future.exception()
+            pair = id(loads)
+            if isinstance(error, LoadOutcomeUnknownError):
+                uncertain[pair] = readable_error(error)
+            elif error is not None and not isinstance(error, LoadCanceledError):
+                errors[pair] = (
+                    f"{loads[0].layer} in {loads[0].state} failed: {readable_error(error)}"
+                )
 
-    failed = [loads for loads in plans if id(loads) in errors]
+    failed = [f"{loads[0].layer}:{loads[0].state}" for loads in plans if id(loads) in errors]
+    unknown = [f"{loads[0].layer}:{loads[0].state}" for loads in plans if id(loads) in uncertain]
+    messages = "; ".join(
+        errors.get(id(loads), uncertain.get(id(loads), ""))
+        for loads in plans
+        if id(loads) in errors or id(loads) in uncertain
+    )
     if failed:
-        raise LoadsFailedError(
-            "; ".join(errors[id(loads)] for loads in failed),
-            [f"{loads[0].layer}:{loads[0].state}" for loads in failed],
-        )
+        raise LoadsFailedError(messages, failed, unknown=unknown)
+    if unknown:
+        raise LoadOutcomeUnknownError(messages)
 
 
 def queue_each(
@@ -523,14 +543,6 @@ def queue_each(
     return run_of
 
 
-def future_error(future: Future[None]) -> str | None:
-    """Wait for a load and return why it failed, or ``None`` when it succeeded or was canceled."""
-    error = future.exception()
-    if error is None or isinstance(error, LoadCanceledError):
-        return None
-    return readable_error(error)
-
-
 def run_plan(engine: Engine, loads: Sequence[Load], run_id: int) -> None:
     """Run one layer and state's loads, then release the links it used.
 
@@ -548,7 +560,7 @@ def run_plan(engine: Engine, loads: Sequence[Load], run_id: int) -> None:
         downloaded = run_layer(engine, loads, run_id)
         succeeded = True
     finally:
-        LINKS.finish(loads, downloaded, succeeded=succeeded)
+        LINKS.finish(loads, downloaded, run_id=run_id, succeeded=succeeded)
 
 
 def load_hosts(loads: Sequence[Load]) -> list[str]:
@@ -720,13 +732,19 @@ class LinkUsers:
                     self._users[url] += 1
 
     def finish(
-        self, loads: Sequence[Load], downloaded: Sequence[tuple[str, str]], *, succeeded: bool
+        self,
+        loads: Sequence[Load],
+        downloaded: Sequence[tuple[str, str]],
+        *,
+        run_id: int,
+        succeeded: bool,
     ) -> None:
         """Record that a layer and state finished, and delete downloads no load needs.
 
         Args:
             loads: The layer and state's loads.
             downloaded: The link and download key of each file it downloaded.
+            run_id: The load's history ID for cleanup diagnostics.
             succeeded: Whether the load succeeded.
         """
         # Deleted while holding the lock, so a request can't count itself as a user and
@@ -743,7 +761,12 @@ class LinkUsers:
                 keys = self._keys.pop(url, set())
                 if url not in self._failed:
                     for key in keys:
-                        delete_download(key)
+                        try:
+                            delete_download(key)
+                        except OSError as error:
+                            log.error(
+                                "download_cleanup_failed", run_id=run_id, **failure_details(error)
+                            )
                 self._failed.discard(url)
                 del self._users[url]
 
@@ -775,7 +798,7 @@ def failure_category(error: BaseException) -> str:
         return "database_connectivity_failure"
     if isinstance(error, SQLAlchemyError):
         return "database_processing_failure"
-    if isinstance(error, (zipfile.BadZipFile, json.JSONDecodeError)):
+    if isinstance(error, (zipfile.BadZipFile, json.JSONDecodeError, ZstdError)):
         return "invalid_source_response"
     if isinstance(error, httpx.HTTPError):
         return ProviderRequestError(error).category
@@ -806,7 +829,7 @@ def readable_error(error: BaseException) -> str:
         return str(ProviderRequestError(error))
     if isinstance(error, httpx.InvalidURL):
         return "The provider URL is invalid. Check the source link."
-    if isinstance(error, (zipfile.BadZipFile, json.JSONDecodeError)):
+    if isinstance(error, (zipfile.BadZipFile, json.JSONDecodeError, ZstdError)):
         return "The provider returned malformed data. Check the source link."
     if isinstance(error, (LoadError, LoadCanceledError)):
         return redact_source_links(str(error))
@@ -1024,6 +1047,40 @@ def run_layer(engine: Engine, loads: Sequence[Load], run_id: int) -> list[tuple[
         LOAD_DEADLINE.reset(token)
 
 
+def reconcile_failed_run(
+    engine: Engine, run_id: int, error: BaseException, run_log: Any, event: str
+) -> bool:
+    """Return whether a reported failure actually committed a successful load."""
+    recording_error = None
+    try:
+        finish_run(engine, run_id, status="failed", error=readable_error(error))
+    except SQLAlchemyError as caught:
+        recording_error = caught
+
+    try:
+        with engine.connect() as connection:
+            status = connection.scalar(select(LoadRun.status).where(LoadRun.id == run_id))
+    except SQLAlchemyError as caught:
+        outcome_error = failure_details(caught)
+        status = None
+    else:
+        outcome_error = {}
+
+    if status == "succeeded":
+        run_log.warning("load_success_confirmed", **failure_details(error))
+        return True
+    if status is None:
+        run_log.warning("load_outcome_unknown", **outcome_error)
+        raise LoadOutcomeUnknownError(
+            f"The outcome of load {run_id} could not be verified. Check its status before retrying."
+        ) from error
+
+    run_log.error(event, **failure_details(error))
+    if recording_error is not None:
+        run_log.error("load_failure_not_recorded", **failure_details(recording_error))
+    return False
+
+
 def run_layer_until_deadline(
     engine: Engine, loads: Sequence[Load], run_id: int
 ) -> list[tuple[str, str]]:
@@ -1037,15 +1094,10 @@ def run_layer_until_deadline(
     try:
         started = start_run(engine, run_id)
     except SQLAlchemyError as error:
-        run_log.error("load_not_started", **failure_details(error))
         with RUNNING_LOADS_LOCK:
             RUNNING_LOADS.pop(run_id, None)
-        # Recorded, so the page doesn't show a queued load that no worker will run. When the
-        # database is down this fails too, and the API's next start records it instead.
-        try:
-            finish_run(engine, run_id, status="failed", error=readable_error(error))
-        except SQLAlchemyError as recording_error:
-            run_log.error("load_failure_not_recorded", **failure_details(recording_error))
+        if reconcile_failed_run(engine, run_id, error, run_log, "load_not_started"):
+            return []
         raise
     if not started:
         with RUNNING_LOADS_LOCK:
@@ -1101,14 +1153,9 @@ def run_layer_until_deadline(
             run_log.error("load_cancel_not_recorded", **failure_details(recording_error))
         raise
     except BaseException as error:
-        # BaseException so Ctrl+C is recorded too, instead of leaving a 'running' row.
-        # Logged first: when the database is down, recording the failure fails too.
-        run_log.error("load_failed", **failure_details(error))
-        try:
-            finish_run(engine, run.run_id, status="failed", error=readable_error(error))
-        except SQLAlchemyError as recording_error:
-            run_log.error("load_failure_not_recorded", **failure_details(recording_error))
-        raise
+        # Record interrupts as well so they do not leave a running row behind.
+        if not reconcile_failed_run(engine, run.run_id, error, run_log, "load_failed"):
+            raise
     finally:
         LOAD_CANCEL.reset(cancel_token)
         with RUNNING_LOADS_LOCK:
@@ -1312,6 +1359,7 @@ def valid_zip(path: Path, ends: float) -> bool:
         EOFError,
         RuntimeError,
         UnicodeDecodeError,
+        ZstdError,
         zlib.error,
         lzma.LZMAError,
     ):
@@ -2196,13 +2244,16 @@ def layer_table(connection: Connection, layer: str) -> Table:
     return Table(name, MetaData(), schema=schema, autoload_with=connection)
 
 
-def add_columns(connection: Connection, table: Table, staged: Sequence[Table]) -> Table:
+def add_columns(
+    connection: Connection, table: Table, staged: Sequence[Table], ends: float
+) -> Table:
     """Add each staged field the layer table doesn't have yet, as a column of the same type.
 
     Args:
         connection: Connection with an open transaction on the reference database.
         table: The layer table.
         staged: The staged tables being swapped in.
+        ends: The deadline shared with the enclosing swap.
 
     Returns:
         The layer table with its new columns.
@@ -2214,6 +2265,7 @@ def add_columns(connection: Connection, table: Table, staged: Sequence[Table]) -
             name = layer_column_name(field.name)
             if field.name in STAGING_COLUMNS or name in table.c:
                 continue
+            set_database_deadline(connection, ends)
             operations.add_column(table.name, Column(name, field.type), schema=table.schema)
             table.append_column(Column(name, field.type))
             added = True
@@ -2332,7 +2384,7 @@ def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[
         set_database_deadline(connection, ends)
         table = layer_table(connection, layer)
         set_database_deadline(connection, ends)
-        table = add_columns(connection, table, staged_tables)
+        table = add_columns(connection, table, staged_tables, ends)
 
         set_database_deadline(connection, ends)
         in_state = table.c.state == state
@@ -2716,6 +2768,24 @@ def source_check(
     }
 
 
+def latest_successful_loads() -> Select[str, str, str | None, datetime]:
+    """Return one installed version and completion timestamp per layer and state."""
+    completed_at = func.coalesce(LoadRun.finished_at, LoadRun.started_at)
+    return (
+        select(
+            LoadRun.layer, LoadRun.state, LoadRun.source_version, completed_at.label("completed_at")
+        )
+        .where(LoadRun.status == "succeeded")
+        .ext(distinct_on(LoadRun.layer, LoadRun.state))
+        .order_by(
+            LoadRun.layer,
+            LoadRun.state,
+            completed_at.desc(),
+            LoadRun.id.desc(),
+        )
+    )
+
+
 def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) -> int:
     """Ask each loaded layer's sources whether their files changed since the last load.
 
@@ -2732,20 +2802,9 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     Returns:
         How many layers and states were checked.
     """
-    completed_at = func.coalesce(LoadRun.finished_at, LoadRun.started_at)
-    query = (
-        select(LoadRun.layer, LoadRun.state, LoadRun.source_version, completed_at)
-        .where(LoadRun.status == "succeeded")
-        .ext(distinct_on(LoadRun.layer, LoadRun.state))
-        .order_by(
-            LoadRun.layer,
-            LoadRun.state,
-            completed_at.desc(),
-            LoadRun.id.desc(),
-        )
-    )
+    query = latest_successful_loads()
     with Session(engine) as session:
-        loaded = [(layer, state) for layer, state, _, _ in session.execute(query)]
+        loaded = {(layer, state): version for layer, state, version, _ in session.execute(query)}
 
     to_check: list[tuple[str, str, list[Source]]] = []
     for layer, state in loaded:
@@ -2769,11 +2828,17 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
                 for layer, state, version, finished in connection.execute(query)
             }
             for check in checks:
-                installed = latest.get((check["layer"], check["state"]))
+                pair = check["layer"], check["state"]
+                installed = latest.get(pair)
+                comparable = installed is not None and (
+                    check["checked_at"] >= installed[1]
+                    or (loaded[pair] is not None and installed[0] == loaded[pair])
+                )
+                check["installed_version"] = installed[0] if installed and comparable else None
                 check["update_available"] = (
                     check["error"] is None
                     and installed is not None
-                    and check["checked_at"] >= installed[1]
+                    and comparable
                     and check["source_version"] != installed[0]
                 )
             connection.execute(insert(SourceCheck), checks)

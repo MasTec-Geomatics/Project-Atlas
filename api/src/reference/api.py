@@ -17,6 +17,7 @@
 import queue
 import threading
 from collections.abc import Callable, Iterator, Sequence
+from compression.zstd import ZstdError
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -36,12 +37,14 @@ from src.reference.load import (
     Load,
     LoadAlreadyActiveError,
     LoadError,
+    LoadOutcomeUnknownError,
     LoadsFailedError,
     cancel_run,
     check_link,
     check_sources,
     failure_details,
     is_layer_name,
+    latest_successful_loads,
     plan_loads,
     queue_runs,
     readable_error,
@@ -384,6 +387,10 @@ def run_background_loads(
         run_loads(engine, plans, run_ids)
     except LoadsFailedError as error:
         log.warning("background_load_failed", failed=error.failed, total=len(plans))
+        if error.unknown:
+            log.warning("background_load_outcome_unknown", unknown=error.unknown, total=len(plans))
+    except LoadOutcomeUnknownError as error:
+        log.warning("background_load_outcome_unknown", total=len(plans), **failure_details(error))
     except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
         log.error("background_load_failed", total=len(plans), **failure_details(error))
 
@@ -676,7 +683,7 @@ def check_source(body: CheckRequest) -> StreamingResponse:
                 progress=report,
             )
             send(CheckEvent(stage="done", result=check_result(checked)))
-        except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
+        except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError, ZstdError) as error:
             log.warning(
                 "source_check_failed", layer=body.layer, state=body.state, **failure_details(error)
             )
@@ -743,27 +750,39 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
         )
         .subquery()
     )
-    pulled = (
-        select(LoadRun.layer, LoadRun.state, func.max(LoadRun.finished_at).label("last_pulled"))
-        .where(LoadRun.status == "succeeded")
-        .group_by(LoadRun.layer, LoadRun.state)
-        .subquery()
-    )
+    pulled = latest_successful_loads().subquery()
     # Read observations and the corresponding installed load in one statement snapshot.
     query = (
-        select(newest, pulled.c.last_pulled)
+        select(
+            newest,
+            pulled.c.completed_at.label("last_pulled"),
+            pulled.c.source_version.label("current_version"),
+        )
         .outerjoin(pulled, (newest.c.layer == pulled.c.layer) & (newest.c.state == pulled.c.state))
         .order_by(newest.c.layer, newest.c.state)
     )
     with Session(engine) as session:
         rows = session.execute(query).all()
     checked_at = max((row.checked_at for row in rows), default=None)
-    updates = [
-        SourceUpdateRead(
-            layer=row.layer, state=row.state, last_pulled=row.last_pulled, error=row.error
+    updates = []
+    for row in rows:
+        problem = row.error
+        observed_version_is_installed = (
+            row.source_version is not None and row.source_version == row.current_version
         )
-        for row in rows
-        if row.error is not None
-        or (row.update_available and (row.last_pulled is None or row.checked_at >= row.last_pulled))
-    ]
+        available = row.update_available and not observed_version_is_installed
+        if problem is None and row.last_pulled is not None and row.checked_at < row.last_pulled:
+            same_version = (
+                row.installed_version is not None and row.installed_version == row.current_version
+            )
+            if not same_version:
+                available = False
+                if not observed_version_is_installed:
+                    problem = "This check predates the latest load. Check for updates again."
+        if available or problem is not None:
+            updates.append(
+                SourceUpdateRead(
+                    layer=row.layer, state=row.state, last_pulled=row.last_pulled, error=problem
+                )
+            )
     return SourceChecksRead(checked_at=checked_at, updates=updates)

@@ -108,3 +108,4 @@ class SourceCheck(ReferenceBase):
     source_version: Mapped[str | None]
     update_available: Mapped[bool]
     error: Mapped[str | None]
+    installed_version: Mapped[str | None]

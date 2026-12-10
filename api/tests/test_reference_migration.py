@@ -311,6 +311,7 @@ def test_source_checks_columns(reference_engine: Engine) -> None:
         "source_version",
         "update_available",
         "error",
+        "installed_version",
     ]
 
 

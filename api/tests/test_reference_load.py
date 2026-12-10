@@ -17,10 +17,12 @@ from typing import Any
 
 import pytest
 from sqlalchemy import (
+    Connection,
     Engine,
     Executable,
     TableClause,
     create_engine,
+    event,
     func,
     insert,
     inspect,
@@ -684,18 +686,38 @@ def test_failed_success_record_rolls_back_the_swap(
 
 def test_swap_deadline_bounds_the_advisory_lock_wait(clean_engine: Engine) -> None:
     layer = "boundaries.states"
+    applied: list[tuple[str, str]] = []
     with clean_engine.begin() as holder:
         holder.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
         with clean_engine.connect() as waiter:
-            # A regression must fail promptly even if the advisory lock is unbounded.
             waiter.execute(text("SET LOCAL statement_timeout = '2s'"))
-            token = load.LOAD_DEADLINE.set(time.monotonic() + 0.2)
+
+            def inspect_timeout(connection, _cursor, statement, _params, _context, _many):
+                if "pg_advisory_xact_lock" in statement:
+                    applied.append(
+                        tuple(
+                            connection.execute(
+                                text(
+                                    "SELECT current_setting('lock_timeout'), "
+                                    "current_setting('statement_timeout')"
+                                )
+                            ).one()
+                        )
+                    )
+
+            event.listen(waiter, "before_cursor_execute", inspect_timeout)
+            token = load.LOAD_DEADLINE.set(time.monotonic() + 0.5)
             try:
                 with pytest.raises(load.LoadDeadlineError):
                     load.swap(waiter, layer, "TX", [])
             finally:
                 load.LOAD_DEADLINE.reset(token)
 
+    assert len(applied) == 1
+    lock, statement = applied[0]
+    assert lock == statement
+    assert lock.endswith("ms")
+    assert 0 < int(lock[:-2]) <= 500
     assert not inspect(clean_engine).has_table("states", schema="boundaries")
 
 
@@ -1313,3 +1335,94 @@ def test_success_update_deadline_rolls_back_rows_view_and_history(
         ("succeeded",),
         ("failed",),
     ]
+
+
+@pytest.mark.parametrize("confirm_status", [False, True])
+def test_lost_commit_response_uses_persisted_load_outcome(
+    clean_engine: Engine,
+    provider: Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    confirm_status: bool,
+) -> None:
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    layer = "boundaries.states"
+    begin = clean_engine.begin
+    connect = clean_engine.connect
+    finalize = load.finalize_run
+    success_connection: Connection | None = None
+    unavailable = 0
+
+    def mark_success(connection: Connection, run_id: int, **values: Any) -> None:
+        nonlocal success_connection
+        finalize(connection, run_id, **values)
+        if values["status"] == "succeeded":
+            success_connection = connection
+
+    @contextmanager
+    def lose_commit_response() -> Iterator[Connection]:
+        nonlocal unavailable
+        with begin() as connection:
+            yield connection
+        if connection is success_connection:
+            unavailable = 0 if confirm_status else 2
+            raise OperationalError(
+                None, None, Exception("lost commit reply"), connection_invalidated=True
+            )
+
+    def connect_after_commit() -> Connection:
+        nonlocal unavailable
+        if unavailable:
+            unavailable -= 1
+            raise OperationalError(
+                None, None, Exception("no connection"), connection_invalidated=True
+            )
+        return connect()
+
+    monkeypatch.setattr(load, "finalize_run", mark_success)
+    monkeypatch.setattr(clean_engine, "begin", lose_commit_response)
+    monkeypatch.setattr(clean_engine, "connect", connect_after_commit)
+    if confirm_status:
+        load_states(clean_engine, layer, ["TX"])
+        assert "load_success_confirmed" in events(caplog)
+    else:
+        with pytest.raises(load.LoadOutcomeUnknownError, match="could not be verified"):
+            load_states(clean_engine, layer, ["TX"])
+        assert "load_outcome_unknown" in events(caplog)
+
+    assert "load_failed" not in events(caplog)
+    assert rows(clean_engine, select(LoadRun.status)) == [("succeeded",), ("succeeded",)]
+
+
+def test_each_new_column_gets_only_the_remaining_deadline(
+    clean_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = time.monotonic
+    offset = 0.0
+    budgets: list[int] = []
+
+    def observe(connection, _cursor, statement, _params, _context, _many) -> None:
+        nonlocal offset
+        if statement.startswith("ALTER TABLE"):
+            timeout = connection.scalar(text("SELECT current_setting('lock_timeout')"))
+            budgets.append(int(timeout.removesuffix("ms")))
+            offset += 0.3
+
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: clock() + offset))
+    staged = load.Table(
+        "incoming",
+        load.MetaData(),
+        load.Column("first", load.Text),
+        load.Column("second", load.Text),
+    )
+    with clean_engine.begin() as connection:
+        table = load.layer_table(connection, "boundaries.states")
+        event.listen(connection, "before_cursor_execute", observe)
+        try:
+            load.add_columns(connection, table, [staged], clock() + 0.9)
+        finally:
+            event.remove(connection, "before_cursor_execute", observe)
+
+    assert len(budgets) == 2
+    assert 0 < budgets[1] <= budgets[0] - 250

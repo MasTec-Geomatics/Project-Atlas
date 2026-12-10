@@ -29,11 +29,11 @@ ROWS_PER_PAGE = "1000"
 # The click on a file's row, such as ``fileTable:12:j_id_2f``.
 ROW_CLICK = re.compile(r"'(fileTable:\d+:[^']+)'")
 
-# The token in the answer to the request for every row.
-NEW_VIEW_STATE = re.compile(r"ViewState[^>]*><!\[CDATA\[([^]]+)]]>")
-
-# The table in the answer to the request for every row.
-TABLE_UPDATE = re.compile(r"<!\[CDATA\[(.*?)]]>", re.DOTALL)
+# Each GoAnywhere partial-response update has a component ID and a CDATA payload.
+UPDATES = re.compile(
+    r"""<update\s+id\s*=\s*["']([^"']+)["']\s*>\s*<!\[CDATA\[(.*?)]]>\s*</update\s*>""",
+    re.DOTALL,
+)
 
 
 class ShareError(Exception):
@@ -147,14 +147,16 @@ def open_share(
             extensions={"trace": trace},
         )
         every_row.raise_for_status()
-        parts = TABLE_UPDATE.findall(every_row.text)
+        updates = UPDATES.findall(every_row.text)
+        parts = [part for component, part in updates if component.rsplit(":", 1)[-1] == "fileTable"]
         if not parts:
             raise ShareError("The provider did not return a valid share listing.")
         table = SharePage()
         for part in parts:
             table.feed(part)
-        new_view_state = NEW_VIEW_STATE.search(every_row.text)
-        view_state = new_view_state.group(1) if new_view_state else page.view_state
+        view_state = next(
+            (part for component, part in updates if VIEW_STATE in component), page.view_state
+        )
         yield Share(
             client=client, action=action, view_state=view_state, files=table.files, trace=trace
         )

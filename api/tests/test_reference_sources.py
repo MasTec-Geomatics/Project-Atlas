@@ -2,6 +2,7 @@
 
 import errno
 import json
+from compression.zstd import ZstdError
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, event, func, insert, select
 
 from src.app import app
-from src.reference import load
+from src.reference import api, load
 from src.reference.load import plan_loads, run_loads
 from src.reference.models.public import LoadRun, SourceCheck
 from tests.conftest import Provider, Share
@@ -453,4 +454,99 @@ def test_newer_load_suppresses_older_provider_observation(
     if not load_before_publication:
         assert len(client.get(f"{URL}/checks").json()["updates"]) == 1
         add_success(layer, '"v2"')
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    if load_before_publication:
+        assert len(updates) == 1
+        assert updates[0]["layer"] == layer
+        assert "Check for updates again" in updates[0]["error"]
+    else:
+        assert updates == []
+
+
+@pytest.mark.parametrize("reload_before_publication", [False, True])
+def test_source_update_survives_same_version_reload(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, *, reload_before_publication: bool
+) -> None:
+    layer = "boundaries.states"
+
+    def installed(pair: str, version: str) -> None:
+        with api_engine.begin() as connection:
+            connection.execute(
+                insert(LoadRun).values(
+                    layer=pair,
+                    state="TX",
+                    status="succeeded",
+                    source_version=version,
+                    finished_at=func.clock_timestamp(),
+                )
+            )
+
+    for pair in (layer, "hydro.wetlands"):
+        add_source(api_engine, layer=pair, download_url=f"https://example.test/{pair}.zip")
+        installed(pair, '"v1"')
+
+    def observe(url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        if layer in url:
+            return '"v2"', None, datetime.now(UTC)
+        if reload_before_publication:
+            installed(layer, '"v1"')
+        return '"v1"', None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 2
+    if not reload_before_publication:
+        installed(layer, '"v1"')
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    assert [(update["layer"], update["error"]) for update in updates] == [(layer, None)]
+
+    installed(layer, '"v3"')
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    assert len(updates) == 1
+    assert "Check for updates again" in updates[0]["error"]
+
+
+def test_check_link_reports_zstandard_extraction_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        raise ZstdError("private decoder detail")
+
+    monkeypatch.setattr(api, "check_link", unreadable)
+    response = client.post(
+        f"{URL}/check",
+        json={
+            "layer": "boundaries.places",
+            "state": "TX",
+            "download_url": "https://example.com/a.zip",
+        },
+    )
+    assert check_events(response.text) == [
+        {"stage": "failed", "error": "The provider returned malformed data. Check the source link."}
+    ]
+
+
+def test_get_clears_notice_when_observed_version_is_already_installed(api_engine: Engine) -> None:
+    layer = "hydro.wetlands"
+    finished = datetime(2026, 12, 8, tzinfo=UTC)
+    observed = datetime(2026, 12, 9, tzinfo=UTC)
+    with api_engine.begin() as connection:
+        connection.execute(
+            insert(LoadRun).values(
+                layer=layer,
+                state="TX",
+                status="succeeded",
+                source_version='"v2"',
+                started_at=finished,
+                finished_at=finished,
+            )
+        )
+        connection.execute(
+            insert(SourceCheck).values(
+                layer=layer,
+                state="TX",
+                source_version='"v2"',
+                installed_version='"v1"',
+                checked_at=observed,
+                update_available=True,
+            )
+        )
+
     assert client.get(f"{URL}/checks").json()["updates"] == []

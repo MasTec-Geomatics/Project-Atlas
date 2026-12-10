@@ -5,6 +5,7 @@ import threading
 import time
 import zipfile
 from collections.abc import Callable, Iterator
+from compression.zstd import ZstdError
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -252,7 +253,11 @@ def test_share_retries_listing_and_file(
         archive.writestr("dataset.shp", b"map")
     body = content.getvalue()
     page = f'<form id="fileList" action="/list"><input name="{VIEW_STATE}" value="state">'
-    listed = """<![CDATA[<a onclick="send('fileTable:0:dl')">data</a>]]>"""
+    listed = (
+        '<update id="fileTable">'
+        """<![CDATA[<a onclick="send('fileTable:0:dl')">data</a>]]>"""
+        "</update>"
+    )
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
@@ -511,3 +516,52 @@ def test_check_link_uses_one_deadline_from_download_through_inspection(
     with pytest.raises(load.LoadDeadlineError):
         load.check_link("hydro.wetlands", "TX", URL, "file", "GPKG")
     assert load.LOAD_DEADLINE.get() is None
+
+
+@pytest.mark.parametrize("has_table", [False, True])
+def test_share_listing_requires_the_file_table_update(
+    provider_http: Callable, *, has_table: bool
+) -> None:
+    page = f'<form id="fileList" action="/"><input name="{VIEW_STATE}" value="old">'
+    state = '<update id="form:javax.faces.ViewState:0"><![CDATA[new]]></update>'
+    table = '<update id="form:fileTable"><![CDATA[<table></table>]]></update>'
+    changes = state + (table if has_table else "")
+    response = f"<partial-response><changes>{changes}</changes></partial-response>"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=page if request.method == "GET" else response)
+
+    provider_http(respond)
+    if has_table:
+        with load.load_share(URL) as share:
+            assert not share.files
+            assert share.view_state == "new"
+    else:
+        with pytest.raises(load.ShareError, match="valid share listing"), load.load_share(URL):
+            pytest.fail("accepted a share response without a fileTable update")
+
+
+def test_zstandard_zip_cache_evicts_bad_frames_and_accepts_valid_member(
+    provider_http: Callable,
+) -> None:
+    name = "dataset.shp"
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w", compression=zipfile.ZIP_ZSTANDARD) as archive:
+        archive.writestr(name, b"map")
+    valid = content.getvalue()
+    start = 30 + len(name)
+    corrupt = valid[:start] + b"BAD!" + valid[start + 4 :]
+    with zipfile.ZipFile(io.BytesIO(corrupt)) as archive, pytest.raises(ZstdError):
+        archive.read(name)
+
+    url = "https://example.test/archive.zip"
+    cached = load.kept_download(url)
+    cached.write_bytes(corrupt)
+    cached.with_suffix(".version").write_text("bad")
+    provider_http(lambda _request: httpx.Response(200, stream=httpx.ByteStream(corrupt)))
+    with pytest.raises(load.LoadError, match="valid ZIP"):
+        load.download(url)
+    assert not list(cached.parent.iterdir())
+
+    provider_http(lambda _request: httpx.Response(200, stream=httpx.ByteStream(valid)))
+    assert load.download(url)[0].read_bytes() == valid
