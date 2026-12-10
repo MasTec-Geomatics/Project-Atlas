@@ -1389,7 +1389,9 @@ def test_lost_commit_response_uses_persisted_load_outcome(
     else:
         with pytest.raises(load.LoadOutcomeUnknownError, match="could not be verified"):
             load_states(clean_engine, layer, ["TX"])
-        assert "load_outcome_unknown" in events(caplog)
+        unknown = find(caplog, "load_outcome_unknown")
+        assert unknown["original_error"]["error_category"] == "database_connectivity_failure"
+        assert unknown["original_error"]["error_location"] != unknown["error_location"]
 
     assert "load_failed" not in events(caplog)
     assert rows(clean_engine, select(LoadRun.status)) == [("succeeded",), ("succeeded",)]

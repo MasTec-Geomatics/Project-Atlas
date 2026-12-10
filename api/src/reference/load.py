@@ -104,7 +104,7 @@ from sqlalchemy import (
 )
 from sqlalchemy import column as sql_column
 from sqlalchemy import table as sql_table
-from sqlalchemy.dialects.postgresql import distinct_on
+from sqlalchemy.dialects.postgresql import aggregate_order_by, distinct_on
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, TimeoutError
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateView, DropView
@@ -343,20 +343,50 @@ def state_view_name(layer: str, state: str) -> str:
     return f"{layer}_{state.lower()}"
 
 
-def find_sources(engine: Engine, layer: str, state: str) -> list[Source]:
-    """Return the enabled sources a layer uses for a state.
+def source_signature() -> ColumnElement[str]:
+    """Fingerprint the settings used to retrieve and load a source."""
+    settings_text = cast(
+        func.jsonb_build_array(
+            Source.id,
+            Source.download_url,
+            Source.access_type,
+            Source.format,
+            Source.source_layer,
+            Source.file_name,
+            Source.keep,
+            Source.clip_to_state,
+            func.extract("epoch", Source.updated_at),
+        ),
+        Text,
+    )
+    return func.encode(func.sha256(func.convert_to(settings_text, "UTF8")), "hex")
 
-    Args:
-        engine: Engine for the reference database.
-        layer: Layer name, such as ``hydro.wetlands``.
-        state: Two-letter state code, such as ``TX``.
 
-    Returns:
-        The layer's sources for the state, or its federal sources when it has none for
-        the state, in the order they were added.
-    """
+def current_source_signature(
+    layer: ColumnElement[str], state: ColumnElement[str]
+) -> ColumnElement[str]:
+    """Fingerprint the effective ordered source set, honoring state overrides."""
+    signatures = func.string_agg(source_signature(), aggregate_order_by(literal(","), Source.id))
+    return (
+        select(
+            func.coalesce(
+                signatures.filter(Source.state == state),
+                signatures.filter(Source.state.is_(None)),
+            )
+        )
+        .where(
+            Source.layer == layer,
+            Source.is_enabled.is_(True),
+            or_(Source.state == state, Source.state.is_(None)),
+        )
+        .correlate_except(Source)
+        .scalar_subquery()
+    )
+
+
+def find_sources_with_signature(engine: Engine, layer: str, state: str) -> tuple[list[Source], str]:
     query = (
-        select(Source)
+        select(Source, source_signature())
         .where(
             Source.layer == layer,
             Source.is_enabled.is_(True),
@@ -365,9 +395,14 @@ def find_sources(engine: Engine, layer: str, state: str) -> list[Source]:
         .order_by(Source.id)
     )
     with Session(engine) as session:
-        sources = list(session.scalars(query))
-    for_state = [source for source in sources if source.state == state]
-    return for_state or sources
+        rows = session.execute(query).all()
+    selected = [row for row in rows if row[0].state == state] or rows
+    return [source for source, _ in selected], ",".join(signature for _, signature in selected)
+
+
+def find_sources(engine: Engine, layer: str, state: str) -> list[Source]:
+    """Return the enabled state sources or their federal fallback, in source order."""
+    return find_sources_with_signature(engine, layer, state)[0]
 
 
 def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
@@ -1070,7 +1105,9 @@ def reconcile_failed_run(
         run_log.warning("load_success_confirmed", **failure_details(error))
         return True
     if status is None:
-        run_log.warning("load_outcome_unknown", **outcome_error)
+        run_log.warning(
+            "load_outcome_unknown", original_error=failure_details(error), **outcome_error
+        )
         raise LoadOutcomeUnknownError(
             f"The outcome of load {run_id} could not be verified. Check its status before retrying."
         ) from error
@@ -2806,33 +2843,45 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     with Session(engine) as session:
         loaded = {(layer, state): version for layer, state, version, _ in session.execute(query)}
 
-    to_check: list[tuple[str, str, list[Source]]] = []
+    to_check: list[tuple[str, str, list[Source], str]] = []
     for layer, state in loaded:
-        sources = find_sources(engine, layer, state)
+        sources, signature = find_sources_with_signature(engine, layer, state)
         if any(source.access_type == "file" for source in sources):
-            to_check.append((layer, state, sources))
+            to_check.append((layer, state, sources, signature))
 
     versions: dict[str, tuple[str | None, str | None, datetime]] = {}
     checks: list[dict[str, Any]] = []
     # Once the scan's retry window expires, later URLs still get one attempt.
     retry_until = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
-    for checked, (layer, state, sources) in enumerate(to_check):
+    for checked, (layer, state, sources, signature) in enumerate(to_check):
         if progress is not None:
             progress(checked, len(to_check), layer, state)
-        checks.append(source_check(layer, state, sources, versions, retry_until))
+        check = source_check(layer, state, sources, versions, retry_until)
+        check["source_signature"] = signature
+        checks.append(check)
 
     if checks:
         with engine.begin() as connection:
+            installed_query = query.subquery()
             latest = {
-                (layer, state): (version, finished)
-                for layer, state, version, finished in connection.execute(query)
+                (layer, state): (version, finished, signature)
+                for layer, state, version, finished, signature in connection.execute(
+                    select(
+                        installed_query,
+                        current_source_signature(installed_query.c.layer, installed_query.c.state),
+                    )
+                )
             }
             for check in checks:
                 pair = check["layer"], check["state"]
                 installed = latest.get(pair)
-                comparable = installed is not None and (
-                    check["checked_at"] >= installed[1]
-                    or (loaded[pair] is not None and installed[0] == loaded[pair])
+                comparable = (
+                    installed is not None
+                    and check["source_signature"] == installed[2]
+                    and (
+                        check["checked_at"] >= installed[1]
+                        or (loaded[pair] is not None and installed[0] == loaded[pair])
+                    )
                 )
                 check["installed_version"] = installed[0] if installed and comparable else None
                 check["update_available"] = (

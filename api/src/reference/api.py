@@ -42,6 +42,7 @@ from src.reference.load import (
     cancel_run,
     check_link,
     check_sources,
+    current_source_signature,
     failure_details,
     is_layer_name,
     latest_successful_loads,
@@ -757,6 +758,7 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
             newest,
             pulled.c.completed_at.label("last_pulled"),
             pulled.c.source_version.label("current_version"),
+            current_source_signature(newest.c.layer, newest.c.state).label("current_signature"),
         )
         .outerjoin(pulled, (newest.c.layer == pulled.c.layer) & (newest.c.state == pulled.c.state))
         .order_by(newest.c.layer, newest.c.state)
@@ -771,6 +773,11 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
             row.source_version is not None and row.source_version == row.current_version
         )
         available = row.update_available and not observed_version_is_installed
+        if row.source_signature is not None and row.source_signature != row.current_signature:
+            available = False
+            problem = (
+                "The source settings changed after this check started. Check for updates again."
+            )
         if problem is None and row.last_pulled is not None and row.checked_at < row.last_pulled:
             same_version = (
                 row.installed_version is not None and row.installed_version == row.current_version

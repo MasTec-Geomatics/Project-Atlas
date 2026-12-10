@@ -550,3 +550,90 @@ def test_get_clears_notice_when_observed_version_is_already_installed(api_engine
         )
 
     assert client.get(f"{URL}/checks").json()["updates"] == []
+
+
+@pytest.mark.parametrize("changed_during_probe", [False, True])
+def test_source_check_is_unverified_after_url_replacement(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, *, changed_during_probe: bool
+) -> None:
+    layer = "hydro.wetlands"
+    old_url = "https://example.test/old.zip"
+    new_url = "https://example.test/new.zip"
+    source = client.post(URL, json={**PLACES_SOURCE, "layer": layer, "download_url": old_url})
+
+    def installed(version: str) -> None:
+        with api_engine.begin() as connection:
+            connection.execute(
+                insert(LoadRun).values(
+                    layer=layer,
+                    state="TX",
+                    status="succeeded",
+                    source_version=version,
+                    finished_at=func.clock_timestamp(),
+                )
+            )
+
+    def replace() -> None:
+        assert client.patch(
+            f"{URL}/{source.json()['id']}", json={"download_url": new_url}
+        ).is_success
+        installed('"new"')
+
+    installed('"old"')
+
+    def observe(url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        assert url == old_url
+        if changed_during_probe:
+            replace()
+        return '"old"', None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 1
+    with api_engine.connect() as connection:
+        assert connection.scalar(select(SourceCheck.update_available)) is False
+    if not changed_during_probe:
+        assert client.get(f"{URL}/checks").json()["updates"] == []
+        replace()
+
+    [unverified] = client.get(f"{URL}/checks").json()["updates"]
+    assert unverified["layer"] == layer
+    assert "source settings changed" in unverified["error"]
+
+    def observe_replacement(url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        assert url == new_url
+        return '"new"', None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe_replacement)
+    assert load.check_sources(api_engine) == 1
+    assert client.get(f"{URL}/checks").json()["updates"] == []
+
+
+def test_source_signature_tracks_effective_state_override(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layer = "hydro.wetlands"
+    state_url = "https://example.test/texas.zip"
+    federal = client.post(URL, json={**PLACES_SOURCE, "layer": layer}).json()
+    state_source = client.post(
+        URL, json={**PLACES_SOURCE, "layer": layer, "state": "TX", "download_url": state_url}
+    ).json()
+    with api_engine.begin() as connection:
+        connection.execute(
+            insert(LoadRun).values(layer=layer, state="TX", status="succeeded", source_version="v1")
+        )
+
+    def observe(url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        assert url == state_url
+        return "v2", None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 1
+    assert client.patch(
+        f"{URL}/{federal['id']}", json={"download_url": "https://example.test/other.zip"}
+    ).is_success
+    [update] = client.get(f"{URL}/checks").json()["updates"]
+    assert update["error"] is None
+
+    assert client.patch(f"{URL}/{state_source['id']}", json={"is_enabled": False}).is_success
+    [unverified] = client.get(f"{URL}/checks").json()["updates"]
+    assert "source settings changed" in unverified["error"]
