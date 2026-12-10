@@ -2213,6 +2213,9 @@ def source_check(
     current: list[str] = []
     errors: list[str] = []
     for source in sources:
+        # Like the load's own version list: nothing for a share, an empty entry for a service.
+        if source.access_type == "share":
+            continue
         if source.access_type != "file":
             current.append("")
             continue

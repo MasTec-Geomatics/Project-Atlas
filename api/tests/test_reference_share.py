@@ -18,8 +18,8 @@ from sqlalchemy import Engine, select
 
 from src.reference import load
 from src.reference.load import LoadError, check_link, plan_loads, run_loads
-from src.reference.models.public import LoadRun
-from tests.conftest import Share
+from src.reference.models.public import LoadRun, SourceCheck
+from tests.conftest import Provider, Share
 from tests.test_reference_load import add_source, kept_downloads, loaded_table, rows
 
 # Wells with an API number, one per county file.
@@ -117,6 +117,28 @@ def test_share_load_reads_every_county(clean_engine: Engine, share: Share, tmp_p
     ]
     assert share.downloads() == ["well001.zip", "well003.zip"]
     assert kept_downloads() == []
+
+
+def test_unchanged_file_beside_a_share_is_not_an_update(
+    clean_engine: Engine, provider: Provider, share: Share, tmp_path: Path
+) -> None:
+    """A share has no version, so it doesn't make its layer's unchanged file look updated."""
+    add_well_files(share, tmp_path)
+    add_share_source(clean_engine, share, "energy.oilgas_wells", "well{county}s")
+    wells = county_zip(tmp_path / "file", {"wells": WELLS["001"]})
+    (provider.folder / "wells.zip").write_bytes(wells)
+    add_source(
+        clean_engine,
+        layer="energy.oilgas_wells",
+        state="TX",
+        download_url=f"{provider.url}/wells.zip",
+    )
+    run_loads(clean_engine, [plan_loads(clean_engine, "energy.oilgas_wells", "TX")])
+
+    assert load.check_sources(clean_engine) == 1
+
+    checks = select(SourceCheck.update_available, SourceCheck.error)
+    assert rows(clean_engine, checks) == [(False, None)]
 
 
 def test_county_without_the_layer_is_skipped(
