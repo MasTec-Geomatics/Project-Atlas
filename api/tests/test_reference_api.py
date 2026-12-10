@@ -144,7 +144,7 @@ def test_federal_only_replaces_state_source_rows(api_engine: Engine, provider: P
     assert response.json() == {"loads": asked}
     assert rows(api_engine, texas) == [("L1UBH",), ("PEM1C",)]
     assert len(provider.requests("wetlands_tx.zip")) == 1
-    [last] = client.get(URL).json()
+    last = max(client.get(URL).json(), key=lambda run: run["id"])
     assert last["federal_only"] is True
 
 
@@ -442,6 +442,24 @@ def test_last_load_of_each_layer_and_state(api_engine: Engine) -> None:
     assert loads["hydro.wetlands", "TX"]["rows_loaded"] == 10
     assert loads["boundaries.counties", "LA"]["status"] == "running"
     assert loads["boundaries.counties", "LA"]["finished_at"] is None
+
+
+def test_last_load_of_each_mode(api_engine: Engine) -> None:
+    """A later load from the state's own source doesn't hide how the federal-only one ended."""
+    with api_engine.begin() as connection:
+        for federal_only, status in ((True, "succeeded"), (True, "failed"), (False, "succeeded")):
+            connection.execute(
+                insert(LoadRun).values(
+                    layer="hydro.wetlands", state="TX", federal_only=federal_only, status=status
+                )
+            )
+
+    loads = client.get(URL).json()
+
+    assert [(run["federal_only"], run["status"]) for run in loads] == [
+        (False, "succeeded"),
+        (True, "failed"),
+    ]
 
 
 def test_failed_load_has_its_error(api_engine: Engine) -> None:

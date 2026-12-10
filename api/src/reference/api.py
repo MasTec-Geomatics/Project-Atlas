@@ -477,7 +477,7 @@ def list_layers(engine: ReferenceEngine) -> list[LayerRead]:
 
 @router.get("/loads")
 def list_loads(engine: ReferenceEngine) -> list[LoadRead]:
-    """List the last load of each layer and state.
+    """List the last load of each layer and state, federal-only and not.
 
     The admin page asks for this every few seconds while a load is running.
 
@@ -485,12 +485,20 @@ def list_loads(engine: ReferenceEngine) -> list[LoadRead]:
         engine: Engine for the reference database.
 
     Returns:
-        The newest ``public.load_runs`` row for each layer and state.
+        The newest ``public.load_runs`` row for each layer and state, and for each
+        ``federal_only`` value it was loaded with, so a later load from a state's own source
+        doesn't hide how the federal-only one ended.
     """
     query = (
         select(LoadRun)
-        .ext(distinct_on(LoadRun.layer, LoadRun.state))
-        .order_by(LoadRun.layer, LoadRun.state, LoadRun.started_at.desc())
+        .ext(distinct_on(LoadRun.layer, LoadRun.state, LoadRun.federal_only))
+        .order_by(
+            LoadRun.layer,
+            LoadRun.state,
+            LoadRun.federal_only,
+            LoadRun.started_at.desc(),
+            LoadRun.id.desc(),
+        )
     )
     with Session(engine) as session:
         return [LoadRead.model_validate(run) for run in session.scalars(query)]

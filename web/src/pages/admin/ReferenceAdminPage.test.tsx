@@ -138,6 +138,42 @@ describe("/admin/reference all states", () => {
     expect(await within(other).findByText("canceled")).toBeInTheDocument();
   });
 
+  it("keeps a state's federal result after a later load from its own source", async () => {
+    // The provider sends this file slowly, so each load runs until it's canceled.
+    const slow = `${providerUrl}/slow/wetlands.zip`;
+    await clearReference();
+    await addSource({ layer: "hydro.wetlands", download_url: slow });
+    await addSource({ layer: "hydro.wetlands", state: "TX", download_url: slow });
+    const start = async (federalOnly: boolean) => {
+      const response = await fetch(LOADS_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify([{ layer: "hydro.wetlands", state: "TX", federal_only: federalOnly }]),
+      });
+      return response.status;
+    };
+    const user = userEvent.setup();
+    expect(await start(true)).toBe(202);
+    renderRoute(PAGE_URL);
+    await pickState(ALL_STATES);
+    await user.click(
+      await screen.findByRole("button", { name: `Cancel wetlands for ${ALL_STATES}` }),
+    );
+    await user.click(await screen.findByRole("button", { name: "Cancel load" }));
+
+    // Another maintainer loads Texas from its own source as soon as the federal load ends.
+    await waitFor(async () => expect(await start(false)).toBe(202), { timeout: 4000 });
+    // The page reads the loads again when its tab is shown.
+    window.dispatchEvent(new Event("visibilitychange"));
+
+    const other = await screen.findByRole("table", { name: "Other loads" });
+    expect(await screen.findByText("0 succeeded, 0 failed, 1 canceled")).toBeInTheDocument();
+    await user.click(
+      await within(other).findByRole("button", { name: "Cancel hydro.wetlands for TX" }),
+    );
+    await user.click(await screen.findByRole("button", { name: "Cancel load" }));
+  });
+
   it("says why when the layers can't be read", async () => {
     const send = globalThis.fetch;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) =>

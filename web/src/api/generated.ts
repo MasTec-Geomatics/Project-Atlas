@@ -915,7 +915,7 @@ export const getReferenceListLoadsUrl = () => {
 };
 
 /**
- * List the last load of each layer and state.
+ * List the last load of each layer and state, federal-only and not.
  *
  * The admin page asks for this every few seconds while a load is running.
  *
@@ -923,7 +923,9 @@ export const getReferenceListLoadsUrl = () => {
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     The newest ``public.load_runs`` row for each layer and state.
+ *     The newest ``public.load_runs`` row for each layer and state, and for each
+ *     ``federal_only`` value it was loaded with, so a later load from a state's own source
+ *     doesn't hide how the federal-only one ended.
  * @summary List Loads
  */
 export const referenceListLoads = async (
@@ -966,7 +968,7 @@ export type ReferenceListLoadsQueryResult = NonNullable<
 export type ReferenceListLoadsQueryError = ErrorType<unknown>;
 
 /**
- * List the last load of each layer and state.
+ * List the last load of each layer and state, federal-only and not.
  *
  * The admin page asks for this every few seconds while a load is running.
  *
@@ -974,7 +976,9 @@ export type ReferenceListLoadsQueryError = ErrorType<unknown>;
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     The newest ``public.load_runs`` row for each layer and state.
+ *     The newest ``public.load_runs`` row for each layer and state, and for each
+ *     ``federal_only`` value it was loaded with, so a later load from a state's own source
+ *     doesn't hide how the federal-only one ended.
  * @summary List Loads
  */
 export function useReferenceListLoads<
@@ -996,7 +1000,7 @@ export function useReferenceListLoads<
   queryClient?: QueryClient,
 ): DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
- * List the last load of each layer and state.
+ * List the last load of each layer and state, federal-only and not.
  *
  * The admin page asks for this every few seconds while a load is running.
  *
@@ -1004,7 +1008,9 @@ export function useReferenceListLoads<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     The newest ``public.load_runs`` row for each layer and state.
+ *     The newest ``public.load_runs`` row for each layer and state, and for each
+ *     ``federal_only`` value it was loaded with, so a later load from a state's own source
+ *     doesn't hide how the federal-only one ended.
  * @summary List Loads
  */
 export function useReferenceListLoads<
@@ -1028,7 +1034,7 @@ export function useReferenceListLoads<
   queryClient?: QueryClient,
 ): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
- * List the last load of each layer and state.
+ * List the last load of each layer and state, federal-only and not.
  *
  * The admin page asks for this every few seconds while a load is running.
  *
@@ -1036,7 +1042,9 @@ export function useReferenceListLoads<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     The newest ``public.load_runs`` row for each layer and state.
+ *     The newest ``public.load_runs`` row for each layer and state, and for each
+ *     ``federal_only`` value it was loaded with, so a later load from a state's own source
+ *     doesn't hide how the federal-only one ended.
  * @summary List Loads
  */
 export function useReferenceListLoads<
@@ -1050,7 +1058,7 @@ export function useReferenceListLoads<
   queryClient?: QueryClient,
 ): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
- * List the last load of each layer and state.
+ * List the last load of each layer and state, federal-only and not.
  *
  * The admin page asks for this every few seconds while a load is running.
  *
@@ -1058,7 +1066,9 @@ export function useReferenceListLoads<
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     The newest ``public.load_runs`` row for each layer and state.
+ *     The newest ``public.load_runs`` row for each layer and state, and for each
+ *     ``federal_only`` value it was loaded with, so a later load from a state's own source
+ *     doesn't hide how the federal-only one ended.
  * @summary List Loads
  */
 export function useReferenceListLoads<

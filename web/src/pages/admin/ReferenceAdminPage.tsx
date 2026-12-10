@@ -54,8 +54,8 @@ type BoxState = LoadRead | "waiting" | undefined;
 
 /** A box the page follows until its load ends. */
 interface Followed {
-  /** Its last load's start time when the new one was requested, or null when it had none. */
-  startedAt: string | null;
+  /** Its last load's run id when the new one was requested, or 0 when it had none. */
+  lastRunId: number;
   /** Whether the new load uses only federal sources. */
   federalOnly: boolean;
 }
@@ -330,8 +330,8 @@ export function ReferenceAdminPage() {
   const [pickedStates, setPickedStates] = useState<string[]>([]);
   const [stateSearch, setStateSearch] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  // Boxes to follow, each with its last load's start time when it was requested, so the
-  // page can tell the new load from the old one.
+  // Boxes to follow, each with its last load's run id when it was requested, so the page
+  // can tell the new load from the old one.
   const [followed, setFollowed] = useState<Map<string, Followed>>(new Map());
   // The run ids the Cancel dialog asks about, or null when it's closed.
   const [toCancel, setToCancel] = useState<number[] | null>(null);
@@ -345,9 +345,15 @@ export function ReferenceAdminPage() {
 
   const allStates = states.data?.data ?? [];
   const allLayers = layers.data?.data ?? [];
-  const allLoads = loads.data?.data ?? [];
+  // Oldest first, so each map below keeps a box's newest load.
+  const allLoads = (loads.data?.data ?? []).toSorted((a, b) => a.id - b.id);
 
   const loadsByBox = new Map(allLoads.map((load) => [boxKey(load.layer, load.state), load]));
+  const federalLoadsByBox = new Map(
+    allLoads
+      .filter((load) => load.federal_only)
+      .map((load) => [boxKey(load.layer, load.state), load]),
+  );
   const runningLoads = allLoads.filter((load) => isActive(load));
   const runningKeys = runningLoads.map((load) => boxKey(load.layer, load.state));
 
@@ -359,17 +365,30 @@ export function ReferenceAdminPage() {
     const load = loadsByBox.get(key);
     const request = followed.get(key);
     if (request === undefined) return isActive(load) ? load : undefined;
-    if (load === undefined || load.started_at === request.startedAt) return "waiting";
+    if (load === undefined || load.id <= request.lastRunId) return "waiting";
     return load;
   }
 
   /**
-   * What a box shows in the All states row: only a load that uses only federal sources.
+   * What a box shows in the All states row: its newest load that uses only federal sources,
+   * even after a later load from the state's own source.
    */
   function federalBoxState(key: string): BoxState {
+    const load = federalLoadsByBox.get(key);
+    const request = followed.get(key);
+    if (request === undefined) return isActive(load) ? load : undefined;
+    if (load !== undefined && load.id > request.lastRunId) return load;
+    return request.federalOnly ? "waiting" : undefined;
+  }
+
+  /**
+   * Whether a box's newest load is one the All states row leaves out.
+   */
+  function isOtherLoad(key: string): boolean {
     const box = boxState(key);
-    const federalOnly = box === "waiting" ? followed.get(key)?.federalOnly : box?.federal_only;
-    return federalOnly ? box : undefined;
+    if (box === undefined) return false;
+    if (!shownNames.has(key.split("|")[0])) return true;
+    return box === "waiting" ? !followed.get(key)?.federalOnly : !box.federal_only;
   }
 
   const followedKeys = [...followed.keys()];
@@ -386,7 +405,7 @@ export function ReferenceAdminPage() {
       (load) =>
         [
           boxKey(load.layer, load.state),
-          { startedAt: null, federalOnly: load.federal_only },
+          { lastRunId: load.id - 1, federalOnly: load.federal_only },
         ] as const,
     );
     setFollowed(new Map([...followed, ...found]));
@@ -430,13 +449,7 @@ export function ReferenceAdminPage() {
   // shown, such as one whose federal source was disabled while it loaded.
   const shownNames = new Set(shownLayers.map((layer) => layer.name));
   const otherKeys = allStatesPicked
-    ? [...new Set([...followedKeys, ...runningKeys])]
-        .filter(
-          (key) =>
-            boxState(key) !== undefined &&
-            (!shownNames.has(key.split("|")[0]) || federalBoxState(key) === undefined),
-        )
-        .sort()
+    ? [...new Set([...followedKeys, ...runningKeys])].filter(isOtherLoad).sort()
     : [];
 
   const stateOptions = [
@@ -517,13 +530,13 @@ export function ReferenceAdminPage() {
         }
       }
     }
-    // Each box's last load start time before the request, read now: by the time the
+    // Each box's last run id before the request, read now: by the time the
     // request answers, the page may already show the load it queued.
     const before = new Map(
       data.map(({ layer, state, federal_only }) => {
         const key = boxKey(layer, state);
-        const startedAt = loadsByBox.get(key)?.started_at ?? null;
-        return [key, { startedAt, federalOnly: federal_only ?? false }] as const;
+        const lastRunId = loadsByBox.get(key)?.id ?? 0;
+        return [key, { lastRunId, federalOnly: federal_only ?? false }] as const;
       }),
     );
     startLoads.mutate(
