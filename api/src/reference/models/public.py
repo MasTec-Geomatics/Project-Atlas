@@ -101,7 +101,8 @@ class SourceCheck(ReferenceBase):
     """One row per change check of a layer's source for a state.
 
     ``load_run_id`` is the load whose version was checked. The result says nothing about
-    any later load. It's empty for checks from before it was recorded.
+    any later load. It's empty when the result no longer counts: the check is from before
+    this was recorded, or a later check found the load has no file source anymore.
     """
 
     __tablename__ = "source_checks"

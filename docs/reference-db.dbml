@@ -65,7 +65,7 @@ Table public.source_checks {
   source_version text [note: 'Last-Modified / ETag / release date from source']
   update_available boolean [not null]
   error text [note: 'Set when the check itself failed']
-  load_run_id bigint [ref: > public.load_runs.id, note: 'The load that was checked, on delete cascade; NULL for checks from before it was recorded']
+  load_run_id bigint [ref: > public.load_runs.id, note: 'The load that was checked, on delete cascade; NULL when the result no longer counts']
 
   indexes {
     (layer, state, checked_at)

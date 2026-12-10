@@ -61,6 +61,7 @@ sources are never used, so every state's rows come from the same provider.
   states the old link and others the new one.
 - An API from before `federal_only` ignores it and uses state sources. Don't send federal-only loads while one is still
   serving requests (see [Upgrading From or Rolling Back to an Older API](#upgrading-from-or-rolling-back-to-an-older-api)).
+- The page's all-states row shows only federal-only loads. Other loads in progress are listed under it.
 - Picking states one by one still uses the state source first.
 
 **It replaces data loaded from state sources.** A load replaces all of a state's rows in the layer, whichever source they
@@ -133,7 +134,8 @@ runs weekly and records the result in `public.source_checks`. A check never star
 
 Each result records the load it checked and counts only for that load. Once the layer is loaded again for the state, the
 result is no longer shown, even if the check was running during the load. The new load has no result until the next
-check, and never gets one if it has no file source. The admin page shows how many loads were checked
+check, and never gets one if it has no file source. If a load's file source is disabled or removed, the next check drops
+its old result. The admin page shows how many loads were checked
 and how many weren't.
 
 ### Upgrading From or Rolling Back to an Older API
@@ -154,7 +156,8 @@ To roll back:
 
 Before trusting update results, the first time the newer API is deployed and each time after a rollback:
 
-1. Wait for loads to end and stop every older API process.
+1. Wait for loads to end and stop every older API process. A load left `running` by a lost database connection ends only
+   when an API starts; the query in step 2 includes it.
 2. List each layer and state whose last load by an older API may have replaced its rows without recording it. Run this
    before the newer API starts any loads:
 
@@ -171,9 +174,13 @@ Before trusting update results, the first time the newer API is deployed and eac
    ```
 
    Most of these failed before the swap and are unchanged, but the records can't tell which.
-3. Start the newer API and load every pair on the list again, the way it should be loaded: on its own for the state
+3. Apply the reference migrations with `just db-migrate-reference`. Neither the API nor its container applies them, and
+   without them the newer API starts but can't list or start loads. After an API-only rollback there are none to apply.
+4. Start the newer API and deploy the matching web app. Reload any admin page that was already open: an older page sends
+   **All states** without `federal_only`, which uses state sources.
+5. Load every pair on the list again, the way it should be loaded: on its own for the state
    source, or with **All states (Federal only)**. Until a pair loads successfully, don't trust its update result.
-4. Run a check, and start the weekly check again.
+6. Run a check, and start the weekly check again.
 
 ### Downgrading the Schema
 
@@ -196,11 +203,18 @@ To downgrade:
    CREATE TABLE public.federal_only_runs AS SELECT id FROM public.load_runs WHERE federal_only;
    ```
 
+   Downgrade from the newer version's `api/` folder, because the older version doesn't have these migrations. Name the
+   revision exactly; `base` would drop every schema:
+
+   ```sh
+   uv run alembic -n reference downgrade ab6b5931326c
+   ```
+
 4. Start the older API. Keep loads and change checks paused, as in any rollback.
 
 To upgrade again:
 
-1. Wait for loads to end, stop every API process, and upgrade the schema.
+1. Follow steps 1 to 3 above: stop the older API, list the pairs to load again, and apply the migrations.
 2. With the API still stopped, put the list back:
 
    ```sql
@@ -214,7 +228,7 @@ To upgrade again:
    LEFT JOIN public.load_runs AS run USING (id) WHERE run.federal_only IS NOT TRUE;
    ```
 
-4. Drop `public.federal_only_runs`. Then follow the steps above from step 2, before trusting update results.
+4. Drop `public.federal_only_runs`. Then continue above from step 4.
 
 If the list wasn't saved, load the affected layers again. Until then their update results can't be trusted.
 

@@ -144,6 +144,8 @@ def test_federal_only_replaces_state_source_rows(api_engine: Engine, provider: P
     assert response.json() == {"loads": asked}
     assert rows(api_engine, texas) == [("L1UBH",), ("PEM1C",)]
     assert len(provider.requests("wetlands_tx.zip")) == 1
+    [last] = client.get(URL).json()
+    assert last["federal_only"] is True
 
 
 def test_federal_only_swap_and_success_commit_together(

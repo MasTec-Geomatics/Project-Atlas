@@ -1949,7 +1949,7 @@ def set_stage(engine: Engine, run_ids: Sequence[int], stage_name: str) -> None:
     with engine.begin() as connection:
         connection.execute(
             update(LoadRun)
-            .where(LoadRun.id.in_(run_ids))
+            .where(LoadRun.id.in_(run_ids), LoadRun.status == "running")
             .values(stage=stage_name, progress_done=None, progress_total=None)
         )
 
@@ -1961,7 +1961,7 @@ def record_progress(
     with engine.begin() as connection:
         connection.execute(
             update(LoadRun)
-            .where(LoadRun.id.in_(run_ids))
+            .where(LoadRun.id.in_(run_ids), LoadRun.status == "running")
             .values(stage=stage_name, progress_done=done, progress_total=total)
         )
 
@@ -2235,7 +2235,7 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     load from now: only the federal ones when its last load was federal-only. A link is
     asked once, even when several layers or states share it. Each answer is recorded in
     ``public.source_checks``. Web services and shares have no file version, so a layer
-    with no file source is not checked.
+    with no file source is not checked, and its earlier results no longer count.
 
     Args:
         engine: Engine for the reference database.
@@ -2261,11 +2261,14 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
 
     to_check: list[tuple[str, str, str | None, list[Source]]] = []
     run_ids: list[int] = []
+    skipped: list[int] = []
     for run in loaded:
         sources = find_sources(engine, run.layer, run.state, federal_only=run.federal_only)
         if any(source.access_type == "file" for source in sources):
             to_check.append((run.layer, run.state, run.source_version, sources))
             run_ids.append(run.id)
+        else:
+            skipped.append(run.id)
 
     versions: dict[str, tuple[str | None, str | None]] = {}
     checks: list[dict[str, Any]] = []
@@ -2274,6 +2277,13 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
             progress(checked, len(to_check), layer, state)
         checks.append(source_check(layer, state, loaded_version, sources, versions))
 
+    if skipped:
+        with engine.begin() as connection:
+            connection.execute(
+                update(SourceCheck)
+                .where(SourceCheck.load_run_id.in_(skipped))
+                .values(load_run_id=None)
+            )
     if checks:
         with engine.begin() as connection:
             connection.execute(

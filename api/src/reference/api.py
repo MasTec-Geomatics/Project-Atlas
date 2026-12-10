@@ -108,6 +108,7 @@ class LoadRead(BaseModel):
         id: The load's run id, for canceling it.
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, such as ``TX``.
+        federal_only: Whether the load left out the state's own sources.
         status: ``queued``, ``running``, ``succeeded``, ``failed``, or ``canceled``.
         stage: While running: ``downloading``, ``unzipping``, ``copying``, or ``swapping``.
         progress_done: How far along the stage is: bytes while downloading or unzipping,
@@ -126,6 +127,7 @@ class LoadRead(BaseModel):
     id: int
     layer: str
     state: str
+    federal_only: bool
     status: str
     stage: str | None
     progress_done: int | None

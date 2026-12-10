@@ -676,8 +676,11 @@ export function ReferenceSourcesPage() {
               {updatesError}
             </Alert>
           )}
-          {lastCheck && lastCheck.checked_count > 0 && lastCheck.updates.length === 0 && (
-            <Text>{`No updates found. Loads checked: ${lastCheck.checked_count}.`}</Text>
+          {lastCheck && lastCheck.checked_count > 0 && (
+            <Text>
+              {lastCheck.updates.length === 0 && "No updates found. "}
+              {`Loads checked: ${lastCheck.checked_count}.`}
+            </Text>
           )}
           {lastCheck && lastCheck.unchecked_count > 0 && (
             <Text size="sm">

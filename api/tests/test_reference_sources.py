@@ -383,6 +383,22 @@ def test_load_during_a_check_drops_its_result(api_engine: Engine, provider: Prov
     assert (found["checked_count"], found["unchecked_count"], found["updates"]) == (0, 1, [])
 
 
+def test_result_is_dropped_once_there_is_no_file_to_check(
+    api_engine: Engine, provider: Provider
+) -> None:
+    """After its source is disabled, the next check stops counting the load's old result."""
+    load_wetlands(api_engine, provider, ["TX"])
+    (provider.folder / "wetlands.zip").unlink()
+    load.check_sources(api_engine)
+    assert client.get(f"{URL}/checks").json()["checked_count"] == 1
+    [source] = client.get(URL).json()
+    client.patch(f"{URL}/{source['id']}", json={"is_enabled": False})
+
+    assert load.check_sources(api_engine) == 0
+
+    assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
+
+
 def test_check_without_its_load_is_not_shown(api_engine: Engine) -> None:
     """A check from an API that didn't record the load counts as not checked."""
     when = datetime(2026, 11, 1, tzinfo=UTC)

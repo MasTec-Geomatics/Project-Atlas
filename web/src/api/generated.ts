@@ -140,6 +140,7 @@ export interface LayerRead {
  *     id: The load's run id, for canceling it.
  *     layer: Layer name, such as ``hydro.wetlands``.
  *     state: Two-letter state code, such as ``TX``.
+ *     federal_only: Whether the load left out the state's own sources.
  *     status: ``queued``, ``running``, ``succeeded``, ``failed``, or ``canceled``.
  *     stage: While running: ``downloading``, ``unzipping``, ``copying``, or ``swapping``.
  *     progress_done: How far along the stage is: bytes while downloading or unzipping,
@@ -156,6 +157,7 @@ export interface LoadRead {
   id: number;
   layer: string;
   state: string;
+  federal_only: boolean;
   status: string;
   stage: string | null;
   progress_done: number | null;

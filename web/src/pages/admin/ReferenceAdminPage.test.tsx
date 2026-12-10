@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -7,6 +7,7 @@ import {
   addSource,
   addWetlandsAndStates,
   clearReference,
+  providerUrl,
   waitForLoadsToFinish,
 } from "@/test/reference";
 import { renderRoute } from "@/test/render";
@@ -107,6 +108,52 @@ describe("/admin/reference all states", () => {
     expect(sent).toEqual(
       states.map(({ code }) => ({ layer: "hydro.wetlands", state: code, federal_only: true })),
     );
+  });
+
+  it("lists a load from a state's own source under Other loads, not in the row", async () => {
+    // The provider sends this file slowly, so the load is still running when it's canceled.
+    await clearReference();
+    await addSource({ layer: "hydro.wetlands" });
+    await addSource({
+      layer: "hydro.wetlands",
+      state: "TX",
+      download_url: `${providerUrl}/slow/wetlands.zip`,
+    });
+    const user = userEvent.setup();
+    renderRoute(PAGE_URL);
+    await pickState("Texas (TX)");
+    await load("Load wetlands for TX");
+
+    await pickState(ALL_STATES);
+
+    const other = await screen.findByRole("table", { name: "Other loads" });
+    expect(within(other).getByRole("rowheader", { name: "hydro.wetlands" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: `Cancel wetlands for ${ALL_STATES}` }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      await within(other).findByRole("button", { name: "Cancel hydro.wetlands for TX" }),
+    );
+    await user.click(await screen.findByRole("button", { name: "Cancel load" }));
+    expect(await within(other).findByText("canceled")).toBeInTheDocument();
+  });
+
+  it("says why when the layers can't be read", async () => {
+    const send = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) =>
+      input === "/api/v1/reference/layers"
+        ? Response.json({ detail: "down" }, { status: 500 })
+        : send(input, init),
+    );
+    renderRoute(PAGE_URL);
+
+    await pickState(ALL_STATES);
+
+    expect(
+      await screen.findByText("The page couldn't read everything it needs"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Loads every state from federal sources/)).not.toBeInTheDocument();
+    expect(screen.queryByText("No layer has an enabled federal source.")).not.toBeInTheDocument();
   });
 
   it("shows every layer, and allows state sources, for a state picked on its own", async () => {
