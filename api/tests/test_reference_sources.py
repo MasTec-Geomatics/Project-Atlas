@@ -721,3 +721,31 @@ def test_legacy_load_version_equality_does_not_verify_source(
     assert load.check_sources(api_engine) == 1
     [unverified] = client.get(f"{URL}/checks").json()["updates"]
     assert "unverified" in unverified["error"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "requires_reload"),
+    [
+        ({"attribution": "Updated credit"}, False),
+        ({"license": "Updated license"}, False),
+        ({"source_layer": "new_layer"}, True),
+        ({"keep": {"name": ["selected"]}}, True),
+    ],
+)
+def test_only_retrieval_settings_invalidate_source_verification(
+    api_engine: Engine, provider: Provider, changes: dict[str, Any], *, requires_reload: bool
+) -> None:
+    load_wetlands(api_engine, provider, ["TX"])
+    assert load.check_sources(api_engine) == 1
+    [source] = client.get(URL).json()
+    assert client.patch(f"{URL}/{source['id']}", json=changes).is_success
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    if requires_reload:
+        assert "source settings changed" in updates[0]["error"]
+    else:
+        assert updates == []
+    assert load.check_sources(api_engine) == 1
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    assert bool(updates) is requires_reload
+    if requires_reload:
+        assert updates[0]["error"] is None

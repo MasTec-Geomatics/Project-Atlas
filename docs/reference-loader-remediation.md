@@ -143,10 +143,11 @@ frame locals.
   The default reference database connection timeout is 15 seconds for both
   SQLAlchemy and GDAL. Set `REFERENCE_DATABASE_CONNECT_TIMEOUT` to override it.
   The CA certificate and TLS mode come from the existing database settings.
-- Apply reference migration head `2d738f74cc39` before starting the updated API. It
+- Apply reference migration head `53cae0c14fb7` before starting the updated API. It
   records the installed version and the effective source settings used by
   checks and loads. Reloading a layer records provenance for older loads that
-  have only a version string.
+  have only a version string. This revision converts fingerprints that still
+  match the source settings, so future metadata-only edits preserve verification.
 - USDA still needs a statewide retrieval strategy that preserves
   coverage under the provider's area cap. The unbounded BLE query remains subject
   to expensive pages and provider errors. The current samples did not establish

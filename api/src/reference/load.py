@@ -358,7 +358,6 @@ def source_signature() -> ColumnElement[str]:
             Source.file_name,
             Source.keep,
             Source.clip_to_state,
-            func.extract("epoch", Source.updated_at),
         ),
         Text,
     )
