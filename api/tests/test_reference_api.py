@@ -15,10 +15,10 @@ from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, insert, select
+from sqlalchemy import Engine, event, insert, select, update
 
 from src.app import app
-from src.reference.models.public import LoadRun
+from src.reference.models.public import LoadRun, Source
 from tests.conftest import Provider
 from tests.datasets import COUNTIES, WETLANDS, write_zip
 from tests.logs import find
@@ -166,6 +166,39 @@ def test_federal_only_needs_an_enabled_federal_source(
     assert response.status_code == 422
     assert response.json() == {"detail": ["No enabled federal source for hydro.wetlands in TX"]}
     assert load_runs(api_engine) == []
+
+
+def test_source_edited_during_planning(api_engine: Engine, provider: Provider) -> None:
+    """Every state loads from the same link when the source changes partway through planning."""
+    write_zip(provider.folder, "wetlands_us", WETLANDS)
+    add_source(api_engine, layer="hydro.wetlands", download_url=f"{provider.url}/wetlands_us.zip")
+    edits: list[str] = []
+
+    def edit_source(*args: object) -> None:
+        """Change the link right after the first state's sources are read."""
+        if "FROM public.sources" in str(args[2]) and not edits:
+            edits.append("edited")
+            with api_engine.begin() as connection:
+                connection.execute(update(Source).values(download_url=f"{provider.url}/new.zip"))
+
+    event.listen(api_engine, "after_cursor_execute", edit_source)
+    try:
+        client.post(
+            URL,
+            json=[
+                {"layer": "hydro.wetlands", "state": state, "federal_only": True}
+                for state in ("LA", "TX")
+            ],
+        )
+    finally:
+        event.remove(api_engine, "after_cursor_execute", edit_source)
+
+    assert edits == ["edited"]
+    assert load_runs(api_engine) == [
+        ("hydro.wetlands", "LA", "succeeded"),
+        ("hydro.wetlands", "TX", "succeeded"),
+    ]
+    assert provider.requests("new.zip") == []
 
 
 def test_pair_with_and_without_federal_only(api_engine: Engine, provider: Provider) -> None:

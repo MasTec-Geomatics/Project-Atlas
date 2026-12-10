@@ -514,11 +514,17 @@ def start_loads(
             )
     plans: list[list[Load]] = []
 
-    for (layer, state), federal_only in pairs.items():
-        try:
-            plans.append(plan_loads(engine, layer, state, federal_only=federal_only))
-        except LoadError as error:
-            problems.append(str(error))
+    # One snapshot of the sources for every pair, so a source edited meanwhile can't give some
+    # states the old link and others the new one.
+    with (
+        engine.connect().execution_options(isolation_level="REPEATABLE READ") as connection,
+        connection.begin(),
+    ):
+        for (layer, state), federal_only in pairs.items():
+            try:
+                plans.append(plan_loads(connection, layer, state, federal_only=federal_only))
+            except LoadError as error:
+                problems.append(str(error))
 
     if problems:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problems)

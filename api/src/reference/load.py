@@ -239,6 +239,7 @@ class Load:
         keep: Provider field to the values to keep. Empty keeps every row.
         clip_to_state: Whether to cut the data at the state line.
         file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
+        federal_only: Whether the load was planned from federal sources only.
     """
 
     layer: str
@@ -250,6 +251,7 @@ class Load:
     keep: dict[str, list[str]]
     clip_to_state: bool
     file_name: str | None = None
+    federal_only: bool = False
 
 
 def fill(text_value: str, state: str) -> str:
@@ -283,7 +285,7 @@ def state_view_name(layer: str, state: str) -> str:
 
 
 def find_sources(
-    engine: Engine, layer: str, state: str, *, federal_only: bool = False
+    engine: Engine | Connection, layer: str, state: str, *, federal_only: bool = False
 ) -> list[Source]:
     """Return the enabled sources a layer uses for a state.
 
@@ -313,11 +315,14 @@ def find_sources(
     return for_state or sources
 
 
-def plan_loads(engine: Engine, layer: str, state: str, *, federal_only: bool = False) -> list[Load]:
+def plan_loads(
+    engine: Engine | Connection, layer: str, state: str, *, federal_only: bool = False
+) -> list[Load]:
     """Build the loads for one layer and state from its sources.
 
     Args:
-        engine: Engine for the reference database.
+        engine: Engine for the reference database, or a connection in a transaction, to
+            plan several loads from one snapshot of the sources.
         layer: Layer name, such as ``boundaries.places``.
         state: Two-letter state code, such as ``TX``.
         federal_only: Whether to use only the layer's federal sources, even when the state
@@ -353,6 +358,7 @@ def plan_loads(engine: Engine, layer: str, state: str, *, federal_only: bool = F
             },
             clip_to_state=source.clip_to_state,
             file_name=None if source.file_name is None else fill(source.file_name, state),
+            federal_only=federal_only,
         )
         for source in sources
     ]
@@ -394,7 +400,15 @@ def queue_runs(engine: Engine, plans: Sequence[Sequence[Load]]) -> list[int]:
         ]
         if loading:
             raise LoadAlreadyActiveError(loading)
-        runs = [LoadRun(layer=layer, state=state, status="queued") for layer, state in asked]
+        runs = [
+            LoadRun(
+                layer=loads[0].layer,
+                state=loads[0].state,
+                federal_only=loads[0].federal_only,
+                status="queued",
+            )
+            for loads in plans
+        ]
         session.add_all(runs)
         session.flush()
         return [run.id for run in runs]
@@ -2170,7 +2184,7 @@ def source_check(
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, such as ``TX``.
         loaded_version: The source version of the layer's last successful load.
-        sources: The sources the layer would load from now.
+        sources: The sources the layer would load from now, the same way as last time.
         versions: Each link's answer so far, so a link is asked once. Filled in here.
 
     Returns:
@@ -2203,9 +2217,10 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     """Ask each loaded layer's sources whether their files changed since the last load.
 
     Every layer and state with a successful load is checked against the sources it would
-    load from now. A link is asked once, even when several layers or states share it.
-    Each answer is recorded in ``public.source_checks``. Web services and shares have no
-    file version, so a layer with no file source is not checked.
+    load from now: only the federal ones when its last load was federal-only. A link is
+    asked once, even when several layers or states share it. Each answer is recorded in
+    ``public.source_checks``. Web services and shares have no file version, so a layer
+    with no file source is not checked.
 
     Args:
         engine: Engine for the reference database.
@@ -2222,13 +2237,13 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
         .order_by(LoadRun.layer, LoadRun.state, LoadRun.started_at.desc())
     )
     with Session(engine) as session:
-        loaded = [(run.layer, run.state, run.source_version) for run in session.scalars(query)]
+        loaded = list(session.scalars(query))
 
     to_check: list[tuple[str, str, str | None, list[Source]]] = []
-    for layer, state, loaded_version in loaded:
-        sources = find_sources(engine, layer, state)
+    for run in loaded:
+        sources = find_sources(engine, run.layer, run.state, federal_only=run.federal_only)
         if any(source.access_type == "file" for source in sources):
-            to_check.append((layer, state, loaded_version, sources))
+            to_check.append((run.layer, run.state, run.source_version, sources))
 
     versions: dict[str, tuple[str | None, str | None]] = {}
     checks: list[dict[str, Any]] = []

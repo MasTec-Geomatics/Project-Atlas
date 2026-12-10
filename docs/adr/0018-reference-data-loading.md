@@ -57,6 +57,10 @@ sources are never used, so every state's rows come from the same provider.
 - The page sends one pair per state with `"federal_only": true`, and the API picks the sources. A layer with no enabled
   federal source answers `422`, and nothing is started.
 - The same pair sent both with and without `federal_only` answers `422`.
+- Every pair in a request is planned from one snapshot of `public.sources`, so a source edited meanwhile can't give some
+  states the old link and others the new one.
+- An API from before `federal_only` ignores it and uses state sources. Don't send federal-only loads while one is still
+  serving requests, during an upgrade or a rollback.
 - Picking states one by one still uses the state source first.
 
 **It replaces data loaded from state sources.** A load replaces all of a state's rows in the layer, whichever source they
@@ -69,10 +73,8 @@ came from. After an all-states load of a layer that has a Texas source:
   current file, which may differ from the one loaded before.
 - A state whose federal load fails or is canceled keeps its previous rows, so a layer can hold federal rows for some
   states and state-source rows for others until those states are loaded again.
-- `public.load_runs` doesn't record which kind of source a load used.
-- The change check compares each loaded version with the source a single-state load would use. For Texas that's the
-  Texas source, so the check can report an update when the federal file hasn't changed. If the Texas source is a service
-  or a share, the check skips Texas and doesn't report a newer federal file.
+- `public.load_runs` records the load as `federal_only`, and the change check then compares Texas with the federal
+  source. It goes back to the Texas source once Texas is loaded on its own.
 
 ### The Loader
 

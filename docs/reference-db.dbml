@@ -41,6 +41,7 @@ Table public.load_runs {
   id bigint [pk, increment]
   layer text [not null, note: 'e.g. hydro.wetlands']
   state text [not null, note: 'e.g. TX']
+  federal_only boolean [not null, default: false, note: "whether the load left out the state's own sources"]
   status text [not null, note: "check: 'running' | 'succeeded' | 'failed'"]
   stage text [note: "while running, check: 'downloading' | 'unzipping' | 'copying' | 'swapping'"]
   progress_done bigint [note: 'how far along the stage is: bytes while downloading or unzipping, percent while copying']

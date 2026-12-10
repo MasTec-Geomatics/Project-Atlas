@@ -64,6 +64,9 @@ class LoadRun(ReferenceBase):
     unzipping, percent while copying, and nothing while swapping. ``progress_total`` is
     also empty while downloading when the source doesn't say the file's size. The stage and
     its progress are cleared when the load ends.
+
+    ``federal_only`` says whether the load left out the state's own sources, so a change
+    check compares ``source_version`` with the same sources.
     """
 
     __tablename__ = "load_runs"
@@ -81,6 +84,7 @@ class LoadRun(ReferenceBase):
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     layer: Mapped[str]
     state: Mapped[str]
+    federal_only: Mapped[bool] = mapped_column(server_default="false")
     status: Mapped[str]
     stage: Mapped[str | None]
     progress_done: Mapped[int | None] = mapped_column(BigInteger)

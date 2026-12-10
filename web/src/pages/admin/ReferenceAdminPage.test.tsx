@@ -30,7 +30,7 @@ async function pickState(label: string) {
 }
 
 /**
- * Check a box, press Load, and return the layer and state pairs the page sent.
+ * Check a box, press Load, and return the layer and state pairs the API accepted.
  */
 async function load(box: string): Promise<LoadRequest[]> {
   const requests = vi.spyOn(globalThis, "fetch");
@@ -38,10 +38,13 @@ async function load(box: string): Promise<LoadRequest[]> {
   await user.click(await screen.findByRole("checkbox", { name: box }));
   await user.click(screen.getByRole("button", { name: "Load" }));
 
-  const sent = () =>
-    requests.mock.calls.filter(([url, init]) => url === LOADS_URL && init?.method === "POST");
-  await waitFor(() => expect(sent()).toHaveLength(1));
-  const body = sent()[0][1]?.body;
+  const isLoadRequest = ([url, init]: Parameters<typeof fetch>) =>
+    url === LOADS_URL && init?.method === "POST";
+  await waitFor(() => expect(requests.mock.calls.filter(isLoadRequest)).toHaveLength(1));
+  const index = requests.mock.calls.findIndex(isLoadRequest);
+  const response = await requests.mock.results[index].value;
+  expect(response.status).toBe(202);
+  const body = requests.mock.calls[index][1]?.body;
   if (typeof body !== "string") throw new Error("Expected a JSON string body");
   return JSON.parse(body) as LoadRequest[];
 }

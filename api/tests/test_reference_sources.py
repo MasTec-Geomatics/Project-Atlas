@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, insert
 
@@ -247,6 +248,29 @@ def test_run_source_checks_streams_each_source(api_engine: Engine, provider: Pro
         {"stage": "checking", "checked": 1, "total": 2, "layer": "hydro.wetlands", "state": "TX"},
         {"stage": "done", "checked": 2, "total": 2},
     ]
+
+
+@pytest.mark.parametrize("access_type", ["file", "service", "share"])
+def test_federal_only_load_is_checked_against_the_federal_source(
+    api_engine: Engine, provider: Provider, access_type: str
+) -> None:
+    """After a federal-only load, the state's own source isn't checked, whatever its type."""
+    write_zip(provider.folder, "wetlands", WETLANDS)
+    add_source(api_engine, layer="hydro.wetlands", download_url=f"{provider.url}/wetlands.zip")
+    add_source(
+        api_engine,
+        layer="hydro.wetlands",
+        state="TX",
+        access_type=access_type,
+        download_url=f"{provider.url}/texas.zip",
+    )
+    run_loads(api_engine, [plan_loads(api_engine, "hydro.wetlands", "TX", federal_only=True)])
+
+    response = client.post(f"{URL}/checks")
+
+    assert check_events(response.text)[-1] == {"stage": "done", "checked": 1, "total": 1}
+    assert client.get(f"{URL}/checks").json()["updates"] == []
+    assert provider.requests("texas.zip") == []
 
 
 def test_run_source_checks_with_nothing_loaded(api_engine: Engine) -> None:
