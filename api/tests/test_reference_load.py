@@ -633,30 +633,64 @@ def database_refuses(engine: Engine, table: str, statement: str, when: str) -> I
             connection.execute(text("DROP FUNCTION public.refuse_load_run()"))
 
 
-def test_failure_is_logged_when_the_database_refuses_it(
+def test_refused_failure_record_leaves_a_running_load_unverified(
     clean_engine: Engine, provider: Provider, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A failed load is logged even when its failure can't be recorded in ``load_runs``."""
     add_source(clean_engine, layer="boundaries.states", download_url=f"{provider.url}/missing.zip")
 
     with (
         database_refuses(clean_engine, "public.load_runs", "UPDATE", "NEW.status = 'failed'"),
-        pytest.raises(LoadError, match="404"),
+        pytest.raises(load.LoadOutcomeUnknownError, match="could not be verified"),
     ):
         load_states(clean_engine, "boundaries.states", ["TX"])
 
-    assert events(caplog)[-2:] == ["load_failed", "load_failure_not_recorded"]
-    failed = find(caplog, "load_failed")
-    assert (failed["layer"], failed["state"], failed["error_category"]) == (
+    assert "load_failed" not in events(caplog)
+    unknown = find(caplog, "load_outcome_unknown")
+    assert (unknown["layer"], unknown["state"], unknown["observed_status"]) == (
         "boundaries.states",
         "TX",
-        "invalid_source_definition",
+        "running",
     )
-    assert failed["http_status"] == 404
-    assert failed["error_location"].startswith("load.py:")
-    assert "exc_info" not in failed
-    recording_failure = find(caplog, "load_failure_not_recorded")
-    assert recording_failure["error_category"] == "database_processing_failure"
+    assert unknown["original_error"]["http_status"] == 404
+    assert unknown["recording_error"]["error_category"] == "database_processing_failure"
+
+
+def test_reconciliation_stays_unknown_while_success_can_still_commit(
+    clean_engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with clean_engine.begin() as connection:
+        run_id = connection.execute(
+            insert(LoadRun)
+            .values(layer="boundaries.states", state="TX", status="running")
+            .returning(LoadRun.id)
+        ).scalar_one()
+
+    def try_record_failure(
+        engine: Engine, run_id: int, *, status: str, error: str | None = None
+    ) -> None:
+        with engine.begin() as connection:
+            connection.execute(text("SET LOCAL lock_timeout = '50ms'"))
+            load.finalize_run(connection, run_id, status=status, error=error)
+
+    monkeypatch.setattr(load, "finish_run", try_record_failure)
+    with clean_engine.begin() as pending:
+        load.finalize_run(pending, run_id, status="succeeded")
+        with pytest.raises(load.LoadOutcomeUnknownError):
+            load.reconcile_failed_run(
+                clean_engine,
+                run_id,
+                RuntimeError("lost reply"),
+                load.log.bind(run_id=run_id),
+                "load_failed",
+            )
+
+    assert "load_failed" not in events(caplog)
+    unknown = find(caplog, "load_outcome_unknown")
+    assert unknown["observed_status"] == "running"
+    assert unknown["recording_error"]["sqlstate"] == "55P03"
+    assert rows(clean_engine, select(LoadRun.status).where(LoadRun.id == run_id)) == [
+        ("succeeded",)
+    ]
 
 
 def test_failed_success_record_rolls_back_the_swap(

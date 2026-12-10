@@ -1077,8 +1077,8 @@ def run_layer(engine: Engine, loads: Sequence[Load], run_id: int) -> list[tuple[
 
     Raises:
         LoadError: A download, staging, or the swap failed, or the load ran past its
-            deadline. The run is recorded as ``failed``, and the layer's rows are
-            unchanged.
+            deadline.
+        LoadOutcomeUnknownError: The run's terminal status could not be verified.
     """
     token = LOAD_DEADLINE.set(time.monotonic() + settings.reference_load_timeout)
     try:
@@ -1090,7 +1090,7 @@ def run_layer(engine: Engine, loads: Sequence[Load], run_id: int) -> list[tuple[
 def reconcile_failed_run(
     engine: Engine, run_id: int, error: BaseException, run_log: Any, event: str
 ) -> bool:
-    """Return whether a reported failure actually committed a successful load."""
+    """Resolve the reported error against the run's persisted terminal status."""
     recording_error = None
     try:
         finish_run(engine, run_id, status="failed", error=readable_error(error))
@@ -1109,9 +1109,14 @@ def reconcile_failed_run(
     if status == "succeeded":
         run_log.warning("load_success_confirmed", **failure_details(error))
         return True
-    if status is None:
+    if status not in {"failed", "canceled"}:
+        if recording_error is not None:
+            outcome_error["recording_error"] = failure_details(recording_error)
         run_log.warning(
-            "load_outcome_unknown", original_error=failure_details(error), **outcome_error
+            "load_outcome_unknown",
+            observed_status=status,
+            original_error=failure_details(error),
+            **outcome_error,
         )
         raise LoadOutcomeUnknownError(
             f"The outcome of load {run_id} could not be verified. Check its status before retrying."
