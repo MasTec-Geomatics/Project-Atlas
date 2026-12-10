@@ -1074,15 +1074,24 @@ def run_layer_until_deadline(
             RUNNING_LOADS.pop(run_id, None)
         run.record("swapping", None, None)
         source_version = "; ".join(run.versions) or None
+        ends = deadline()
         with engine.begin() as connection:
             rows_loaded = swap(connection, layer, state, run.staged)
-            finalize_run(
-                connection,
-                run.run_id,
-                status="succeeded",
-                source_version=source_version,
-                rows_loaded=rows_loaded,
-            )
+            set_database_deadline(connection, ends)
+            check_load_deadline(ends)
+            try:
+                finalize_run(
+                    connection,
+                    run.run_id,
+                    status="succeeded",
+                    source_version=source_version,
+                    rows_loaded=rows_loaded,
+                )
+            except DBAPIError as error:
+                if getattr(error.orig, "sqlstate", None) in {"55P03", "57014"}:
+                    raise LoadDeadlineError(too_long_message()) from error
+                raise
+            check_load_deadline(ends)
         run_log.info("load_succeeded", rows_loaded=rows_loaded)
     except LoadCanceledError:
         run_log.info("load_canceled", error_category="user_cancellation")
@@ -1235,7 +1244,7 @@ def retry_request[T](
         except httpx.InvalidURL as error:
             raise LoadError("The provider URL is invalid. Check the source link.") from error
         except httpx.HTTPError as error:
-            check_load_deadline(ends)
+            check_load_deadline(request_ends)
             if isinstance(error, httpx.HTTPStatusError):
                 status = error.response.status_code
                 retryable = status in RETRYABLE_STATUS
@@ -1298,7 +1307,14 @@ def valid_zip(path: Path, ends: float) -> bool:
                     while contents.read(UNZIP_CHUNK_SIZE):
                         check_load_deadline(ends)
         check_load_deadline(ends)
-    except zipfile.BadZipFile, EOFError, RuntimeError, zlib.error, lzma.LZMAError:
+    except (
+        zipfile.BadZipFile,
+        EOFError,
+        RuntimeError,
+        UnicodeDecodeError,
+        zlib.error,
+        lzma.LZMAError,
+    ):
         return False
     except OSError as error:
         if error.errno is not None:
@@ -1389,8 +1405,7 @@ def download_share_file(
     ends = deadline()
     with lock_or_cancel(download_lock(key), ends):
         kept = kept_download(key)
-        expect_zip = name.lower().endswith(".zip")
-        if reusable_download(key, kept, expect_zip, ends):
+        if reusable_download(key, kept, expect_zip=True, ends=ends):
             if on_progress is not None:
                 size = kept.stat().st_size
                 on_progress(size, size)
@@ -1400,7 +1415,7 @@ def download_share_file(
             with stream_file(share, name, request_timeout(ends)) as response:
                 write_download(response, unfinished, on_progress, ends)
 
-        keep_download(kept, transfer, ends, expect_zip=expect_zip)
+        keep_download(kept, transfer, ends, expect_zip=True)
         return kept
 
 
@@ -2262,10 +2277,17 @@ def staged_rows(
     )
 
 
-def set_lock_deadline(connection: Connection, ends: float) -> None:
+def set_database_deadline(connection: Connection, ends: float) -> None:
+    """Apply the remaining load budget to PostgreSQL waits and statement execution."""
     check_load_deadline(ends)
     remaining_ms = max(1, min(math.floor((ends - time.monotonic()) * 1000), 2_147_483_647))
-    connection.execute(select(func.set_config("lock_timeout", f"{remaining_ms}ms", True)))
+    timeout = f"{remaining_ms}ms"
+    connection.execute(
+        select(
+            func.set_config("lock_timeout", timeout, True),
+            func.set_config("statement_timeout", timeout, True),
+        )
+    )
 
 
 def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[Load, str]]) -> int:
@@ -2291,9 +2313,11 @@ def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[
     # the table or add the same column. Released when the transaction ends.
     ends = deadline()
     check_load_deadline(ends)
-    original_timeout = connection.scalar(select(func.current_setting("lock_timeout")))
+    lock_timeout, statement_timeout = connection.execute(
+        select(func.current_setting("lock_timeout"), func.current_setting("statement_timeout"))
+    ).one()
     try:
-        set_lock_deadline(connection, ends)
+        set_database_deadline(connection, ends)
         connection.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
         check_load_deadline(ends)
         staged_tables = [
@@ -2305,32 +2329,37 @@ def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[
                 f"{layer} is cut at the state line. "
                 f"Load {STATES.schema}.{STATES.name} for {state} first."
             )
-        set_lock_deadline(connection, ends)
+        set_database_deadline(connection, ends)
         table = layer_table(connection, layer)
-        set_lock_deadline(connection, ends)
+        set_database_deadline(connection, ends)
         table = add_columns(connection, table, staged_tables)
 
-        set_lock_deadline(connection, ends)
+        set_database_deadline(connection, ends)
         in_state = table.c.state == state
         connection.execute(delete(table).where(in_state))
         for (load, _), staged_table in zip(staged, staged_tables, strict=True):
             columns, rows = staged_rows(load, staged_table, table)
-            set_lock_deadline(connection, ends)
+            set_database_deadline(connection, ends)
             connection.execute(insert(table).from_select(columns, rows))
 
         view_schema, view_name = state_view_name(layer, state).split(".")
         view = Table(view_name, MetaData(), schema=view_schema)
-        set_lock_deadline(connection, ends)
+        set_database_deadline(connection, ends)
         connection.execute(DropView(view, if_exists=True))
-        set_lock_deadline(connection, ends)
+        set_database_deadline(connection, ends)
         connection.execute(CreateView(select(table).where(in_state), view_name, schema=view_schema))
-        set_lock_deadline(connection, ends)
+        set_database_deadline(connection, ends)
         rows_loaded = connection.scalar(select(func.count()).select_from(table).where(in_state))
     except DBAPIError as error:
-        if getattr(error.orig, "sqlstate", None) == "55P03":
+        if getattr(error.orig, "sqlstate", None) in {"55P03", "57014"}:
             raise LoadDeadlineError(too_long_message()) from error
         raise
-    connection.execute(select(func.set_config("lock_timeout", original_timeout, True)))
+    connection.execute(
+        select(
+            func.set_config("lock_timeout", lock_timeout, True),
+            func.set_config("statement_timeout", statement_timeout, True),
+        )
+    )
     check_load_deadline(ends)
     return rows_loaded or 0
 
@@ -2525,10 +2554,14 @@ def check_link(
         raise LoadError(f"Unknown state code '{state}'")
 
     filled_url = source_url(fill(url, state))
-    settings.reference_work_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix="reference-check-", dir=settings.reference_work_dir
-    ) as work_dir:
+    ends = deadline()
+    with ExitStack() as stack:
+        stack.enter_context(LOAD_DEADLINE.set(ends))
+        check_load_deadline(ends)
+        settings.reference_work_dir.mkdir(parents=True, exist_ok=True)
+        work_dir = stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="reference-check-", dir=settings.reference_work_dir)
+        )
         if access_type == "service":
             dataset = SERVICE_PREFIXES.get(format_, "") + filled_url
         elif access_type == "share":
@@ -2569,6 +2602,7 @@ def check_link(
                 category="invalid_source_response",
             ) from error
 
+    check_load_deadline(ends)
     return CheckedLink(format=driver, layers=layers)
 
 
@@ -2602,7 +2636,7 @@ def check_share_file(url: str, file_name: str, work_dir: Path, progress: Progres
     return folder
 
 
-def current_version(url: str, retry_until: float) -> tuple[str | None, str | None]:
+def current_version(url: str, retry_until: float) -> tuple[str | None, str | None, datetime]:
     """Ask a link for its current version without downloading the file.
 
     Only the response headers are read; the file itself is not downloaded.
@@ -2612,10 +2646,10 @@ def current_version(url: str, retry_until: float) -> tuple[str | None, str | Non
         retry_until: Monotonic end of the scan-wide retry window.
 
     Returns:
-        The ``Last-Modified`` (or ``ETag``) header, and the reason it couldn't be read.
+        The version header, any error, and when the response or failure was observed.
     """
 
-    def request(ends: float) -> str | None:
+    def request(ends: float) -> tuple[str | None, datetime]:
         with (
             DownloadStopper(ends) as stopper,
             httpx.Client(follow_redirects=True, timeout=request_timeout(ends)) as client,
@@ -2625,13 +2659,17 @@ def current_version(url: str, retry_until: float) -> tuple[str | None, str | Non
         ):
             response.raise_for_status()
             check_file_response(response)
-            return response.headers.get("last-modified") or response.headers.get("etag")
+            version = response.headers.get("last-modified") or response.headers.get("etag")
+            return version, datetime.now(UTC)
 
     try:
         ends = min(deadline(), time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS)
-        return retry_request(request, ends, retry_until=retry_until), None
+        version, observed_at = retry_request(request, ends, retry_until=retry_until)
+        return version, None, observed_at
+    except LoadDeadlineError:
+        return None, "The provider version check timed out.", datetime.now(UTC)
     except (LoadError, httpx.InvalidURL) as error:
-        return None, readable_error(error)
+        return None, readable_error(error), datetime.now(UTC)
 
 
 def source_check(
@@ -2646,7 +2684,6 @@ def source_check(
     Args:
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, such as ``TX``.
-        loaded_version: The source version of the layer's last successful load.
         sources: The sources the layer would load from now.
         versions: Each link's answer so far, so a link is asked once. Filled in here.
         retry_until: Monotonic end of the scan-wide retry window.
@@ -2663,8 +2700,7 @@ def source_check(
             continue
         url = fill(source.download_url, state)
         if url not in versions:
-            version, error = current_version(url, retry_until)
-            versions[url] = version, error, datetime.now(UTC)
+            versions[url] = current_version(url, retry_until)
         version, error, checked_at = versions[url]
         observed.append(checked_at)
         current.append(version or "")

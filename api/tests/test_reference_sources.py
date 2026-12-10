@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, func, insert, select
+from sqlalchemy import Engine, event, func, insert, select
 
 from src.app import app
 from src.reference import load
@@ -316,7 +316,20 @@ def test_updates_from_the_last_check(api_engine: Engine) -> None:
     add_check(api_engine, "boundaries.states", "LA", last, update=False, error=None)
     add_check(api_engine, "hydro.wetlands", "TX", last, update=False, error="HTTP 404")
 
-    response = client.get(f"{URL}/checks")
+    statements: list[str] = []
+
+    def capture(_conn, _cursor, statement: str, _params, _context, _many) -> None:
+        statements.append(statement)
+
+    event.listen(api_engine, "before_cursor_execute", capture)
+    try:
+        response = client.get(f"{URL}/checks")
+    finally:
+        event.remove(api_engine, "before_cursor_execute", capture)
+
+    assert len(statements) == 1
+    assert "source_checks" in statements[0]
+    assert "load_runs" in statements[0]
 
     assert response.json() == {
         "checked_at": "2026-11-09T00:00:00Z",
@@ -360,10 +373,10 @@ def test_probe_compares_against_load_completed_during_scan(
 
     add_success('"v1"', 1)
 
-    def observe(_url: str, _retry_until: float) -> tuple[str, None]:
+    def observe(_url: str, _retry_until: float) -> tuple[str, None, datetime]:
         if loaded_during_probe:
             add_success('"v2"', 2)
-        return '"v2"', None
+        return '"v2"', None, datetime.now(UTC)
 
     monkeypatch.setattr(load, "current_version", observe)
     assert load.check_sources(api_engine) == 1
@@ -384,14 +397,14 @@ def test_delayed_scan_publication_keeps_newer_observation_visible(
 
     nested = False
 
-    def observe(url: str, _retry_until: float) -> tuple[str, None]:
+    def observe(url: str, _retry_until: float) -> tuple[str, None, datetime]:
         nonlocal nested
         if "boundaries.states" in url:
-            return ('"v2"' if nested else '"v1"'), None
+            return ('"v2"' if nested else '"v1"'), None, datetime.now(UTC)
         if not nested:
             nested = True
             assert load.check_sources(api_engine) == 2
-        return '"v1"', None
+        return '"v1"', None, datetime.now(UTC)
 
     monkeypatch.setattr(load, "current_version", observe)
     assert load.check_sources(api_engine) == 2
@@ -422,12 +435,12 @@ def test_newer_load_suppresses_older_provider_observation(
         add_source(api_engine, layer=pair, download_url=f"https://example.test/{pair}.zip")
         add_success(pair, '"v1"')
 
-    def observe(url: str, _retry_until: float) -> tuple[str, None]:
+    def observe(url: str, _retry_until: float) -> tuple[str, None, datetime]:
         if layer in url:
-            return ('"v1"' if load_before_publication else '"v2"'), None
+            return ('"v1"' if load_before_publication else '"v2"'), None, datetime.now(UTC)
         if load_before_publication:
             add_success(layer, '"v2"')
-        return '"v1"', None
+        return '"v1"', None, datetime.now(UTC)
 
     monkeypatch.setattr(load, "current_version", observe)
     assert load.check_sources(api_engine) == 2

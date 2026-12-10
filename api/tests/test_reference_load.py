@@ -1207,27 +1207,109 @@ def test_progress_drain_checks_deadline_before_reporting_final_number(
     assert reported == [0]
 
 
-@pytest.mark.parametrize("block_view", [False, True])
-def test_swap_deadline_rolls_back_replacement_lock_timeout(
-    clean_engine: Engine, provider: Provider, *, block_view: bool
+@pytest.mark.parametrize("blocker", ["row_lock", "view_lock", "slow_delete"])
+def test_swap_deadline_rolls_back_replacement(
+    clean_engine: Engine, provider: Provider, blocker: str
 ) -> None:
     add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
     layer = "boundaries.states"
-    with clean_engine.begin() as holder:
-        if block_view:
-            holder.execute(text("LOCK TABLE boundaries.states_tx IN ACCESS SHARE MODE"))
-        else:
-            holder.execute(text("SELECT * FROM boundaries.states FOR UPDATE"))
-        with clean_engine.connect() as waiter:
-            waiter.execute(text("SET LOCAL statement_timeout = '3s'"))
-            token = load.LOAD_DEADLINE.set(time.monotonic() + 0.5)
-            try:
-                with pytest.raises(load.LoadDeadlineError):
-                    load.swap(waiter, layer, "TX", [])
-            finally:
-                load.LOAD_DEADLINE.reset(token)
+    if blocker == "slow_delete":
+        with clean_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE FUNCTION staging.slow_delete() RETURNS trigger LANGUAGE plpgsql "
+                    "AS $$ BEGIN PERFORM pg_sleep(2); RETURN OLD; END $$"
+                )
+            )
+            connection.execute(
+                text(
+                    "CREATE TRIGGER slow_delete BEFORE DELETE ON boundaries.states FOR EACH ROW "
+                    "EXECUTE FUNCTION staging.slow_delete()"
+                )
+            )
+    try:
+        with clean_engine.begin() as holder:
+            if blocker == "view_lock":
+                holder.execute(text("LOCK TABLE boundaries.states_tx IN ACCESS SHARE MODE"))
+            elif blocker == "row_lock":
+                holder.execute(text("SELECT * FROM boundaries.states FOR UPDATE"))
+            with clean_engine.connect() as waiter:
+                waiter.execute(text("SET LOCAL statement_timeout = '3s'"))
+                token = load.LOAD_DEADLINE.set(time.monotonic() + 0.5)
+                try:
+                    with pytest.raises(load.LoadDeadlineError) as raised:
+                        load.swap(waiter, layer, "TX", [])
+                finally:
+                    load.LOAD_DEADLINE.reset(token)
+        if blocker == "slow_delete":
+            cause = raised.value.__cause__
+            assert isinstance(cause, OperationalError)
+            assert getattr(cause.orig, "sqlstate", None) == "57014"
+    finally:
+        if blocker == "slow_delete":
+            with clean_engine.begin() as connection:
+                connection.execute(text("DROP TRIGGER slow_delete ON boundaries.states"))
+                connection.execute(text("DROP FUNCTION staging.slow_delete()"))
 
     assert rows(clean_engine, select(loaded_table(layer, "state").c.state)) == [("TX",)]
     assert rows(clean_engine, select(loaded_table("boundaries.states_tx", "state").c.state)) == [
         ("TX",)
+    ]
+
+
+@pytest.mark.parametrize("server_timeout", [False, True])
+def test_success_update_deadline_rolls_back_rows_view_and_history(
+    clean_engine: Engine,
+    provider: Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    server_timeout: bool,
+) -> None:
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    layer = "boundaries.states"
+    states = loaded_table(layer, "name")
+    view = loaded_table("boundaries.states_tx", "name")
+    with clean_engine.begin() as connection:
+        connection.execute(update(states).values(name="Previously loaded Texas"))
+
+    finalize = load.finalize_run
+    set_timeout = load.set_database_deadline
+    clock = time.monotonic
+    offset = 0.0
+    swapped = False
+    swap = load.swap
+
+    def record_swap(connection, name: str, state: str, staged) -> int:
+        nonlocal swapped
+        count = swap(connection, name, state, staged)
+        swapped = True
+        return count
+
+    def remaining(connection, ends: float) -> None:
+        if swapped and server_timeout:
+            ends = clock() + 0.05
+        set_timeout(connection, ends)
+
+    def stop_during_finalize(connection, run_id: int, **values: Any) -> None:
+        nonlocal offset
+        if values["status"] == "succeeded":
+            if server_timeout:
+                connection.execute(text("SELECT pg_sleep(1)"))
+            finalize(connection, run_id, **values)
+            offset = load.settings.reference_load_timeout
+        else:
+            finalize(connection, run_id, **values)
+
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: clock() + offset))
+    monkeypatch.setattr(load, "set_database_deadline", remaining)
+    monkeypatch.setattr(load, "swap", record_swap)
+    monkeypatch.setattr(load, "finalize_run", stop_during_finalize)
+    with pytest.raises(LoadsFailedError, match="took longer"):
+        load_states(clean_engine, layer, ["TX"])
+
+    assert rows(clean_engine, select(states.c.name)) == [("Previously loaded Texas",)]
+    assert rows(clean_engine, select(view.c.name)) == [("Previously loaded Texas",)]
+    assert rows(clean_engine, select(LoadRun.status).order_by(LoadRun.id)) == [
+        ("succeeded",),
+        ("failed",),
     ]

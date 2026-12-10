@@ -247,8 +247,12 @@ def test_share_retries_listing_and_file(
     provider_http: Callable, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     requests: list[httpx.Request] = []
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as archive:
+        archive.writestr("dataset.shp", b"map")
+    body = content.getvalue()
     page = f'<form id="fileList" action="/list"><input name="{VIEW_STATE}" value="state">'
-    listed = """<![CDATA[<a onclick="send('fileTable:0:dl')">data.gpkg</a>]]>"""
+    listed = """<![CDATA[<a onclick="send('fileTable:0:dl')">data</a>]]>"""
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
@@ -258,13 +262,13 @@ def test_share_retries_listing_and_file(
             return httpx.Response(200, text=page)
         if len(requests) == 3:
             return httpx.Response(200, text=listed)
-        return httpx.Response(200, stream=httpx.ByteStream(b"map"))
+        return httpx.Response(200, stream=httpx.ByteStream(body))
 
     provider_http(handle)
     monkeypatch.setattr(load, "wait_to_retry", lambda *_args: None)
     with load.load_share(URL) as share:
-        path = load.download_share_file(share, "data", "data.gpkg")
-    assert path.read_bytes() == b"map"
+        path = load.download_share_file(share, "data", "data")
+    assert path.read_bytes() == body
     assert [request.method for request in requests] == ["GET", "GET", "POST", "POST", "POST"]
     assert len({request.extensions["trace"] for request in requests}) == 1
 
@@ -325,7 +329,7 @@ def test_expired_scan_retry_budget_still_checks_each_url(provider_http: Callable
     provider_http(respond)
     retry_until = time.monotonic()
     assert "503" in (load.current_version("https://example.test/unavailable", retry_until)[1] or "")
-    assert load.current_version("https://example.test/available", retry_until) == (None, None)
+    assert load.current_version("https://example.test/available", retry_until)[:2] == (None, None)
     assert attempts == ["/unavailable", "/available"]
 
 
@@ -350,7 +354,7 @@ def test_version_probe_uses_file_headers_without_reading_body(
         return httpx.Response(status, headers=headers, stream=UnreadBody())
 
     provider_http(respond)
-    version, problem = load.current_version(URL, time.monotonic())
+    version, problem, _ = load.current_version(URL, time.monotonic())
     if error is None:
         assert (version, problem) == ('"v2"', None)
     else:
@@ -421,3 +425,89 @@ def test_zip_validation_is_reused_for_the_same_published_artifact(
     replacement.replace(cached)
     assert load.download(url)[0] == cached
     assert validated == [cached.with_suffix(".part"), cached]
+
+
+def test_zip_with_invalid_utf8_name_is_evicted(provider_http: Callable) -> None:
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as archive:
+        archive.writestr("é.shp", b"map")
+    invalid = content.getvalue().replace("é".encode(), b"\xff\xfe")
+    url = "https://example.test/malformed.zip"
+    kept = load.kept_download(url)
+    kept.write_bytes(invalid)
+    kept.with_suffix(".version").write_text('"stale"')
+
+    provider_http(lambda _request: httpx.Response(200, stream=httpx.ByteStream(invalid)))
+    with pytest.raises(load.LoadError, match="valid ZIP"):
+        load.download(url)
+    assert not list(load.DOWNLOADS_DIR.iterdir())
+
+
+def test_version_observation_time_precedes_response_cleanup(
+    provider_http: Callable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed = datetime(2026, 12, 9, tzinfo=UTC)
+    now = observed
+
+    class DelayedClose(httpx.SyncByteStream):
+        def close(self) -> None:
+            nonlocal now
+            now += timedelta(seconds=1)
+
+    provider_http(
+        lambda _request: httpx.Response(200, headers={"ETag": '"v2"'}, stream=DelayedClose())
+    )
+    monkeypatch.setattr(load, "datetime", SimpleNamespace(now=lambda _zone: now))
+
+    assert load.current_version(URL, time.monotonic()) == ('"v2"', None, observed)
+    assert now > observed
+
+
+def test_version_probe_reports_its_own_deadline(
+    provider_http: Callable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0.0
+
+    def timeout(_request: httpx.Request) -> httpx.Response:
+        nonlocal now
+        now = load.DOWNLOAD_TIMEOUT_SECONDS
+        raise httpx.ReadTimeout("expired")
+
+    provider_http(timeout)
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(load, "DownloadStopper", lambda _ends: NullStopper())
+
+    version, error, _ = load.current_version(URL, 120)
+    assert (version, error) == (None, "The provider version check timed out.")
+
+
+def test_check_link_uses_one_deadline_from_download_through_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0.0
+    cached = tmp_path / "source"
+    cached.write_bytes(b"map")
+
+    def download(_url: str, _progress: load.Counted | None) -> tuple[Path, None]:
+        nonlocal now
+        assert load.deadline() == 10
+        now = 10
+        return cached, None
+
+    def unexpected_process(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("started GDAL after the Check Link deadline")
+
+    monkeypatch.setattr(load, "download", download)
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(load.shutil, "which", lambda _tool: "/usr/bin/ogrinfo")
+    monkeypatch.setattr(load.subprocess, "Popen", unexpected_process)
+    monkeypatch.setattr(
+        load,
+        "settings",
+        load.settings.model_copy(
+            update={"reference_work_dir": tmp_path, "reference_load_timeout": 10}
+        ),
+    )
+    with pytest.raises(load.LoadDeadlineError):
+        load.check_link("hydro.wetlands", "TX", URL, "file", "GPKG")
+    assert load.LOAD_DEADLINE.get() is None

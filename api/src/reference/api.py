@@ -735,29 +735,35 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
     newest = (
         select(SourceCheck)
         .ext(distinct_on(SourceCheck.layer, SourceCheck.state))
-        .order_by(SourceCheck.layer, SourceCheck.state, SourceCheck.checked_at.desc())
+        .order_by(
+            SourceCheck.layer,
+            SourceCheck.state,
+            SourceCheck.checked_at.desc(),
+            SourceCheck.id.desc(),
+        )
+        .subquery()
     )
     pulled = (
-        select(LoadRun.layer, LoadRun.state, func.max(LoadRun.finished_at))
+        select(LoadRun.layer, LoadRun.state, func.max(LoadRun.finished_at).label("last_pulled"))
         .where(LoadRun.status == "succeeded")
         .group_by(LoadRun.layer, LoadRun.state)
+        .subquery()
+    )
+    # Read observations and the corresponding installed load in one statement snapshot.
+    query = (
+        select(newest, pulled.c.last_pulled)
+        .outerjoin(pulled, (newest.c.layer == pulled.c.layer) & (newest.c.state == pulled.c.state))
+        .order_by(newest.c.layer, newest.c.state)
     )
     with Session(engine) as session:
-        checked_at = session.scalar(select(func.max(SourceCheck.checked_at)))
-        last_pulled = {(layer, state): at for layer, state, at in session.execute(pulled)}
-        updates = []
-        for check in session.scalars(newest):
-            pulled_at = last_pulled.get((check.layer, check.state))
-            fresh_update = check.update_available and (
-                pulled_at is None or check.checked_at >= pulled_at
-            )
-            if fresh_update or check.error is not None:
-                updates.append(
-                    SourceUpdateRead(
-                        layer=check.layer,
-                        state=check.state,
-                        last_pulled=pulled_at,
-                        error=check.error,
-                    )
-                )
+        rows = session.execute(query).all()
+    checked_at = max((row.checked_at for row in rows), default=None)
+    updates = [
+        SourceUpdateRead(
+            layer=row.layer, state=row.state, last_pulled=row.last_pulled, error=row.error
+        )
+        for row in rows
+        if row.error is not None
+        or (row.update_available and (row.last_pulled is None or row.checked_at >= row.last_pulled))
+    ]
     return SourceChecksRead(checked_at=checked_at, updates=updates)
