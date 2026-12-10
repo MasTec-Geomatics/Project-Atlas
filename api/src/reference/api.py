@@ -350,12 +350,15 @@ class SourceUpdateRead(BaseModel):
         layer: Layer name, such as ``hydro.wetlands``.
         state: Two-letter state code, such as ``TX``.
         last_pulled: When the layer last loaded successfully for the state.
+        federal_only: Whether that load left out the state's own sources, and so did the
+            check. Loading the pair again the same way needs ``federal_only`` too.
         error: Why the source couldn't be checked, or ``None`` when it has a newer file.
     """
 
     layer: str
     state: str
     last_pulled: datetime | None
+    federal_only: bool
     error: str | None
 
 
@@ -909,7 +912,11 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
         if available or problem is not None:
             updates.append(
                 SourceUpdateRead(
-                    layer=row.layer, state=row.state, last_pulled=row.last_pulled, error=problem
+                    layer=row.layer,
+                    state=row.state,
+                    last_pulled=row.last_pulled,
+                    federal_only=bool(row.federal_only),
+                    error=problem,
                 )
             )
     return SourceChecksRead(

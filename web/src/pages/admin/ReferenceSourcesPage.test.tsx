@@ -6,13 +6,26 @@ import { renderRoute } from "@/test/render";
 
 // The test talks to the real API (src/test/globalSetup.ts).
 
-async function loadWetlands() {
+async function loadWetlands(federalOnly = false) {
   await fetch("/api/v1/reference/loads", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify([{ layer: "hydro.wetlands", state: "TX" }]),
+    body: JSON.stringify([{ layer: "hydro.wetlands", state: "TX", federal_only: federalOnly }]),
   });
   await waitForLoadsToFinish();
+}
+
+async function editWetlandsSource() {
+  const sources = (await (await fetch("/api/v1/reference/sources")).json()) as {
+    id: number;
+    layer: string;
+  }[];
+  const wetlands = sources.find((source) => source.layer === "hydro.wetlands");
+  await fetch(`/api/v1/reference/sources/${wetlands?.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source_layer: "other" }),
+  });
 }
 
 beforeEach(async () => {
@@ -38,19 +51,22 @@ describe("/admin/reference/sources updates", () => {
     expect(screen.queryByText(/Loads not checked/)).not.toBeInTheDocument();
     page.unmount();
 
-    const sources = (await (await fetch("/api/v1/reference/sources")).json()) as {
-      id: number;
-      layer: string;
-    }[];
-    const wetlands = sources.find((source) => source.layer === "hydro.wetlands");
-    await fetch(`/api/v1/reference/sources/${wetlands?.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source_layer: "other" }),
-    });
+    await editWetlandsSource();
     renderRoute("/admin/reference/sources");
 
     expect(await screen.findByText(/Loads not checked: 1\./)).toBeInTheDocument();
     expect(screen.queryByText(/found no updates/)).not.toBeInTheDocument();
+  });
+
+  it("says an update is for a load from federal sources only", async () => {
+    await loadWetlands(true);
+    await editWetlandsSource();
+    const check = await fetch("/api/v1/reference/sources/checks", { method: "POST" });
+    await check.text();
+
+    renderRoute("/admin/reference/sources");
+
+    expect(await screen.findByText(/Newer file available/)).toBeInTheDocument();
+    expect(screen.getByText(/Loaded from federal sources only\./)).toBeInTheDocument();
   });
 });

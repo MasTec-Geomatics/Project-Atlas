@@ -374,6 +374,25 @@ def test_failed_check_counts_only_for_the_load_before_it(
     assert (after["checked_count"], after["unchecked_count"]) == (0, 1)
 
 
+def test_update_says_whether_the_load_was_federal_only(
+    api_engine: Engine, provider: Provider
+) -> None:
+    """An update for a federal-only load says so, so it can be loaded the same way again."""
+    load_wetlands(api_engine, provider, ["LA"])
+    plan = plan_loads(api_engine, "hydro.wetlands", "TX", federal_only=True)
+    run_loads(api_engine, [plan])
+    [source] = client.get(URL).json()
+    client.patch(f"{URL}/{source['id']}", json={"source_layer": "wetlands"})
+
+    load.check_sources(api_engine)
+
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    assert [(row["state"], row["federal_only"], row["error"]) for row in updates] == [
+        ("LA", False, None),
+        ("TX", True, None),
+    ]
+
+
 def test_check_by_an_older_api_does_not_count_for_a_federal_only_load(
     api_engine: Engine, provider: Provider
 ) -> None:
@@ -451,9 +470,16 @@ def test_updates_from_the_last_check(api_engine: Engine) -> None:
                 "layer": "boundaries.states",
                 "state": "TX",
                 "last_pulled": "2026-11-01T00:00:00Z",
+                "federal_only": False,
                 "error": None,
             },
-            {"layer": "hydro.wetlands", "state": "TX", "last_pulled": None, "error": "HTTP 404"},
+            {
+                "layer": "hydro.wetlands",
+                "state": "TX",
+                "last_pulled": None,
+                "federal_only": False,
+                "error": "HTTP 404",
+            },
         ],
     }
 

@@ -717,6 +717,11 @@ export function ReferenceSourcesPage() {
                         {update.error === null
                           ? "Newer file available"
                           : `Couldn't check: ${update.error}`}
+                        {update.federal_only && (
+                          <Text size="sm">
+                            {`Loaded from federal sources only. Loading ${update.state} on its own uses its state source instead, if it has one.`}
+                          </Text>
+                        )}
                       </Table.Td>
                     </Table.Tr>
                   ))}

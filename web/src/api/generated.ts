@@ -202,12 +202,15 @@ export interface LoadsStarted {
  *     layer: Layer name, such as ``hydro.wetlands``.
  *     state: Two-letter state code, such as ``TX``.
  *     last_pulled: When the layer last loaded successfully for the state.
+ *     federal_only: Whether that load left out the state's own sources, and so did the
+ *         check. Loading the pair again the same way needs ``federal_only`` too.
  *     error: Why the source couldn't be checked, or ``None`` when it has a newer file.
  */
 export interface SourceUpdateRead {
   layer: string;
   state: string;
   last_pulled: string | null;
+  federal_only: boolean;
   error: string | null;
 }
 

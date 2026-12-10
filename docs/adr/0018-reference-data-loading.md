@@ -144,6 +144,9 @@ the federal sources only. When results are read, they're compared with the newes
 - When two checks overlap, the one that asked the source later counts. A check of other source settings never hides one
   of the current settings.
 
+An update for a federal-only load says so. To apply it to that state alone, send the pair with `"federal_only": true`;
+picking the state on the page uses its own source, and **All states (Federal only)** loads every state.
+
 The admin page shows how many loads have a result that still applies, and how many need a check or have no file to check.
 
 ### Upgrading From or Rolling Back to an Older API
