@@ -92,6 +92,7 @@ from sqlalchemy import (
     Select,
     Table,
     Text,
+    case,
     cast,
     delete,
     func,
@@ -300,6 +301,7 @@ class Load:
         keep: Provider field to the values to keep. Empty keeps every row.
         clip_to_state: Whether to cut the data at the state line.
         file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
+        source_signature: Fingerprint of the effective source settings captured at planning.
     """
 
     layer: str
@@ -311,6 +313,7 @@ class Load:
     keep: dict[str, list[str]]
     clip_to_state: bool
     file_name: str | None = None
+    source_signature: str | None = None
 
 
 def fill(text_value: str, state: str) -> str:
@@ -363,16 +366,23 @@ def source_signature() -> ColumnElement[str]:
 
 
 def current_source_signature(
-    layer: ColumnElement[str], state: ColumnElement[str]
+    layer: ColumnElement[str], state: ColumnElement[str], *, require_file: bool = False
 ) -> ColumnElement[str]:
     """Fingerprint the effective ordered source set, honoring state overrides."""
     signatures = func.string_agg(source_signature(), aggregate_order_by(literal(","), Source.id))
+    state_match = Source.state == state
+    federal_match = Source.state.is_(None)
+    state_signature: ColumnElement[str] = signatures.filter(state_match)
+    federal_signature: ColumnElement[str] = signatures.filter(federal_match)
+    if require_file:
+        file_source = Source.access_type == "file"
+        state_signature = case((func.count().filter(state_match, file_source) > 0, state_signature))
+        federal_signature = case(
+            (func.count().filter(federal_match, file_source) > 0, federal_signature)
+        )
     return (
         select(
-            func.coalesce(
-                signatures.filter(Source.state == state),
-                signatures.filter(Source.state.is_(None)),
-            )
+            case((func.count().filter(state_match) > 0, state_signature), else_=federal_signature)
         )
         .where(
             Source.layer == layer,
@@ -400,11 +410,6 @@ def find_sources_with_signature(engine: Engine, layer: str, state: str) -> tuple
     return [source for source, _ in selected], ",".join(signature for _, signature in selected)
 
 
-def find_sources(engine: Engine, layer: str, state: str) -> list[Source]:
-    """Return the enabled state sources or their federal fallback, in source order."""
-    return find_sources_with_signature(engine, layer, state)[0]
-
-
 def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
     """Build the loads for one layer and state from its sources.
 
@@ -423,13 +428,14 @@ def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
         raise LoadError(f"No layer named '{layer}'")
     if state not in STATE_FIPS:
         raise LoadError(f"Unknown state code '{state}'")
-    sources = find_sources(engine, layer, state)
+    sources, signature = find_sources_with_signature(engine, layer, state)
     if not sources:
         raise LoadError(f"No enabled source for {layer} in {state}")
 
     return [
         Load(
             layer=layer,
+            source_signature=signature,
             state=state,
             url=planned_source_url(source.download_url, layer, state),
             access_type=source.access_type,
@@ -1174,6 +1180,7 @@ def run_layer_until_deadline(
                     run.run_id,
                     status="succeeded",
                     source_version=source_version,
+                    source_signature=loads[0].source_signature,
                     rows_loaded=rows_loaded,
                 )
             except DBAPIError as error:
@@ -2556,6 +2563,7 @@ def finalize_run(
     *,
     status: str,
     source_version: str | None = None,
+    source_signature: str | None = None,
     rows_loaded: int | None = None,
     error: str | None = None,
 ) -> None:
@@ -2571,6 +2579,7 @@ def finalize_run(
             progress_done=None,
             progress_total=None,
             source_version=source_version,
+            source_signature=source_signature,
             rows_loaded=rows_loaded,
             error=error,
             finished_at=func.clock_timestamp(),
@@ -2805,12 +2814,16 @@ def source_check(
     }
 
 
-def latest_successful_loads() -> Select[str, str, str | None, datetime]:
+def latest_successful_loads() -> Select[str, str, str | None, datetime, str | None]:
     """Return one installed version and completion timestamp per layer and state."""
     completed_at = func.coalesce(LoadRun.finished_at, LoadRun.started_at)
     return (
         select(
-            LoadRun.layer, LoadRun.state, LoadRun.source_version, completed_at.label("completed_at")
+            LoadRun.layer,
+            LoadRun.state,
+            LoadRun.source_version,
+            completed_at.label("completed_at"),
+            LoadRun.source_signature.label("loaded_signature"),
         )
         .where(LoadRun.status == "succeeded")
         .ext(distinct_on(LoadRun.layer, LoadRun.state))
@@ -2841,7 +2854,10 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     """
     query = latest_successful_loads()
     with Session(engine) as session:
-        loaded = {(layer, state): version for layer, state, version, _ in session.execute(query)}
+        loaded = {
+            (row.layer, row.state): (row.source_version, row.loaded_signature)
+            for row in session.execute(query)
+        }
 
     to_check: list[tuple[str, str, list[Source], str]] = []
     for layer, state in loaded:
@@ -2864,32 +2880,40 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
         with engine.begin() as connection:
             installed_query = query.subquery()
             latest = {
-                (layer, state): (version, finished, signature)
-                for layer, state, version, finished, signature in connection.execute(
+                (row.layer, row.state): row
+                for row in connection.execute(
                     select(
                         installed_query,
-                        current_source_signature(installed_query.c.layer, installed_query.c.state),
+                        current_source_signature(
+                            installed_query.c.layer, installed_query.c.state
+                        ).label("current_signature"),
                     )
                 )
             }
             for check in checks:
                 pair = check["layer"], check["state"]
                 installed = latest.get(pair)
-                comparable = (
-                    installed is not None
-                    and check["source_signature"] == installed[2]
-                    and (
-                        check["checked_at"] >= installed[1]
-                        or (loaded[pair] is not None and installed[0] == loaded[pair])
+                signature = check["source_signature"]
+                check["installed_version"] = None
+                check["update_available"] = False
+                if installed is None or signature != installed.current_signature:
+                    continue
+                if (
+                    installed.loaded_signature is not None
+                    and installed.loaded_signature != signature
+                ):
+                    check["update_available"] = check["error"] is None
+                    continue
+                comparable = check["checked_at"] >= installed.completed_at or (
+                    loaded[pair][0] is not None
+                    and (installed.source_version, installed.loaded_signature) == loaded[pair]
+                )
+                if comparable:
+                    check["installed_version"] = installed.source_version
+                    check["update_available"] = (
+                        check["error"] is None
+                        and check["source_version"] != installed.source_version
                     )
-                )
-                check["installed_version"] = installed[0] if installed and comparable else None
-                check["update_available"] = (
-                    check["error"] is None
-                    and installed is not None
-                    and comparable
-                    and check["source_version"] != installed[0]
-                )
             connection.execute(insert(SourceCheck), checks)
     log.info(
         "sources_checked",

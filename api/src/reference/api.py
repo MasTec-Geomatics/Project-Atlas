@@ -758,19 +758,25 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
             newest,
             pulled.c.completed_at.label("last_pulled"),
             pulled.c.source_version.label("current_version"),
-            current_source_signature(newest.c.layer, newest.c.state).label("current_signature"),
+            pulled.c.loaded_signature,
+            current_source_signature(newest.c.layer, newest.c.state, require_file=True).label(
+                "current_signature"
+            ),
         )
         .outerjoin(pulled, (newest.c.layer == pulled.c.layer) & (newest.c.state == pulled.c.state))
         .order_by(newest.c.layer, newest.c.state)
     )
     with Session(engine) as session:
-        rows = session.execute(query).all()
+        rows = [row for row in session.execute(query) if row.current_signature is not None]
     checked_at = max((row.checked_at for row in rows), default=None)
     updates = []
     for row in rows:
         problem = row.error
         observed_version_is_installed = (
-            row.source_version is not None and row.source_version == row.current_version
+            row.source_signature is not None
+            and row.source_signature == row.loaded_signature
+            and row.source_version is not None
+            and row.source_version == row.current_version
         )
         available = row.update_available and not observed_version_is_installed
         if row.source_signature is not None and row.source_signature != row.current_signature:
@@ -778,9 +784,25 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
             problem = (
                 "The source settings changed after this check started. Check for updates again."
             )
-        if problem is None and row.last_pulled is not None and row.checked_at < row.last_pulled:
+        elif (
+            problem is None
+            and row.source_signature is not None
+            and row.loaded_signature not in (None, row.source_signature)
+        ):
+            available = True
+        elif (
+            problem is None
+            and row.source_signature is not None
+            and row.loaded_signature is None
+            and not available
+        ):
+            problem = "The installed source settings are unverified. Reload to confirm."
+        elif problem is None and row.last_pulled is not None and row.checked_at < row.last_pulled:
             same_version = (
-                row.installed_version is not None and row.installed_version == row.current_version
+                row.source_signature is not None
+                and row.source_signature == row.loaded_signature
+                and row.installed_version is not None
+                and row.installed_version == row.current_version
             )
             if not same_version:
                 available = False

@@ -50,6 +50,7 @@ Table public.load_runs {
   error text
   started_at timestamptz [not null, default: `now()`]
   finished_at timestamptz
+  source_signature text [note: 'Fingerprint of the source settings used by this load']
 
   indexes {
     (layer, state, started_at) [name: 'load_runs_layer_state_started_idx']
