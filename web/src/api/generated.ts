@@ -217,9 +217,9 @@ export interface SourceUpdateRead {
  * Attributes:
  *     checked_at: When the last check ran, or ``None`` before the first one. Layers may
  *         have been loaded again since.
- *     checked_count: How many layers and states have a check of their newest load.
- *     unchecked_count: How many don't: not checked since they loaded, or with no file to
- *         check, such as a service or share.
+ *     checked_count: How many loaded layers and states have a check that still applies.
+ *     unchecked_count: How many don't: never checked, changed since the check, or with no
+ *         file to check, such as a service or share.
  *     updates: The loaded layers with a newer file or an error, by layer and state.
  */
 export interface SourceChecksRead {
@@ -1974,16 +1974,16 @@ export const getReferenceListSourceChecksUrl = () => {
 /**
  * Read what the last change check found.
  *
- * A check counts only for the load it checked. A layer and state loaded again since is
- * left out until it's checked again.
+ * A check counts only while it fits the layer and state's newest load and the sources it
+ * would load from now. Otherwise it's listed as one to check again, or left out.
  *
  * Args:
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, how many layers and states have their newest load checked
- *     and how many don't, and each one whose check found a newer file or an error, with
- *     when it was last loaded.
+ *     When the last check ran, how many loaded layers and states have a check that counts
+ *     and how many don't, and each one whose newest check found a newer file or an error,
+ *     with when it was last loaded.
  * @summary List Source Checks
  */
 export const referenceListSourceChecks = async (
@@ -2031,16 +2031,16 @@ export type ReferenceListSourceChecksQueryError = ErrorType<unknown>;
 /**
  * Read what the last change check found.
  *
- * A check counts only for the load it checked. A layer and state loaded again since is
- * left out until it's checked again.
+ * A check counts only while it fits the layer and state's newest load and the sources it
+ * would load from now. Otherwise it's listed as one to check again, or left out.
  *
  * Args:
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, how many layers and states have their newest load checked
- *     and how many don't, and each one whose check found a newer file or an error, with
- *     when it was last loaded.
+ *     When the last check ran, how many loaded layers and states have a check that counts
+ *     and how many don't, and each one whose newest check found a newer file or an error,
+ *     with when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<
@@ -2066,16 +2066,16 @@ export function useReferenceListSourceChecks<
 /**
  * Read what the last change check found.
  *
- * A check counts only for the load it checked. A layer and state loaded again since is
- * left out until it's checked again.
+ * A check counts only while it fits the layer and state's newest load and the sources it
+ * would load from now. Otherwise it's listed as one to check again, or left out.
  *
  * Args:
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, how many layers and states have their newest load checked
- *     and how many don't, and each one whose check found a newer file or an error, with
- *     when it was last loaded.
+ *     When the last check ran, how many loaded layers and states have a check that counts
+ *     and how many don't, and each one whose newest check found a newer file or an error,
+ *     with when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<
@@ -2101,16 +2101,16 @@ export function useReferenceListSourceChecks<
 /**
  * Read what the last change check found.
  *
- * A check counts only for the load it checked. A layer and state loaded again since is
- * left out until it's checked again.
+ * A check counts only while it fits the layer and state's newest load and the sources it
+ * would load from now. Otherwise it's listed as one to check again, or left out.
  *
  * Args:
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, how many layers and states have their newest load checked
- *     and how many don't, and each one whose check found a newer file or an error, with
- *     when it was last loaded.
+ *     When the last check ran, how many loaded layers and states have a check that counts
+ *     and how many don't, and each one whose newest check found a newer file or an error,
+ *     with when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<
@@ -2128,16 +2128,16 @@ export function useReferenceListSourceChecks<
 /**
  * Read what the last change check found.
  *
- * A check counts only for the load it checked. A layer and state loaded again since is
- * left out until it's checked again.
+ * A check counts only while it fits the layer and state's newest load and the sources it
+ * would load from now. Otherwise it's listed as one to check again, or left out.
  *
  * Args:
  *     engine: Engine for the reference database.
  *
  * Returns:
- *     When the last check ran, how many layers and states have their newest load checked
- *     and how many don't, and each one whose check found a newer file or an error, with
- *     when it was last loaded.
+ *     When the last check ran, how many loaded layers and states have a check that counts
+ *     and how many don't, and each one whose newest check found a newer file or an error,
+ *     with when it was last loaded.
  * @summary List Source Checks
  */
 export function useReferenceListSourceChecks<

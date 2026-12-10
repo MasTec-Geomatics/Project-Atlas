@@ -93,7 +93,9 @@ through these steps together, so the file is downloaded and staged once:
 3. **Swap** each state into the final table in its own transaction, using the field mapping and `keep`, and cutting at
    the state line when `clip_to_state` is set. Only that state's rows are replaced (ADR 0021).
 4. **Record** each state's run in `public.load_runs`: layer, state, status, source version, row count, error, start and
-   finish times. The swap and its success record commit together, so a failed load always leaves the previous rows.
+   finish times. The success record and the data swap commit together. Progress updates can resume after a database
+   disconnect while a download or copy continues. If the database remains unavailable when a run ends, Atlas logs
+   the failure and reconciles unfinished runs when the API next starts with a working database connection.
 
 If the download or staging fails, every state that uses that link is recorded as `failed`.
 
@@ -132,21 +134,23 @@ the file's fields for it.
 A separate change check asks each source for its current version or last-updated date without downloading the data. It
 runs weekly and records the result in `public.source_checks`. A check never starts a load.
 
-Each result records the load it checked and counts only for that load. Once the layer is loaded again for the state, the
-result is no longer shown, even if the check was running during the load. The new load has no result until the next
-check, and never gets one if it has no file source. If a load's file source is disabled or removed, the next check drops
-its old result. The admin page shows how many loads were checked and how many weren't.
+Each load and each result records a fingerprint of the source settings it used. A federal-only load is checked against
+the federal sources only. When results are read, they're compared with the newest load and the current sources, so:
 
-The weekly check and one started from the page can overlap. When both save a result for a load, the one that asked the
-source later counts. Sources can't be edited while a check saves, and a result whose sources changed since they were
-asked isn't saved. After an edit, a result saved before it stays until the next check.
+- After a source is edited, or a state switches between its own source and the federal one, the old result asks for a new
+  check instead of reporting an update.
+- A load from before fingerprints were recorded is shown as unverified until it's loaded again.
+- A load whose file source is disabled or removed has no result.
+- When two checks overlap, the one that asked the source later counts.
+
+The admin page shows how many loads have a result that still applies, and how many need a check or have no file to check.
 
 ### Upgrading From or Rolling Back to an Older API
 
 An API from before `federal_only` differs in two ways that matter here:
 
 - It checks every state against its own source first, so its update results are wrong for states loaded federal-only.
-- It commits a swap and the load's outcome separately. If it stops or loses the database in between, the load is recorded
+- Before #123, it commits a swap and the load's outcome separately. If it stops or loses the database in between, the load is recorded
   as `failed` although its rows were replaced. `public.load_runs` then describes rows that are no longer there.
 
 To roll back:
@@ -155,7 +159,8 @@ To roll back:
   `public.load_runs` keeps which loads were federal-only.
 - **Don't start any loads** while the older API is serving, federal-only or not.
 - **Pause change checks** while the older API is serving: stop the weekly check, and don't use **Check for updates** or
-  act on its results. The newer API ignores checks the older one recorded.
+  act on its results. For federal-only loads, the newer API doesn't use a check the older
+  one made against a state source.
 
 Before trusting update results, the first time the newer API is deployed and each time after a rollback:
 
@@ -226,11 +231,11 @@ To downgrade:
    CREATE TABLE public.federal_only_runs AS SELECT id FROM public.load_runs WHERE federal_only;
    ```
 
-   Downgrade from the newer version's `api/` folder, because the older version doesn't have these migrations. Name the
+   Downgrade from the newer version's `api/` folder, because the older version doesn't have this migration. Name the
    revision exactly; `base` would drop every schema:
 
    ```sh
-   uv run alembic -n reference downgrade ab6b5931326c
+   uv run alembic -n reference downgrade 53cae0c14fb7
    ```
 
 4. Start the older API. Keep loads and change checks paused, as in any rollback.

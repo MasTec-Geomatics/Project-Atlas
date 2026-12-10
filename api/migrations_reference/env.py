@@ -16,7 +16,7 @@ from logging.config import fileConfig
 
 from alembic import context
 from geoalchemy2 import alembic_helpers
-from sqlalchemy import Connection, ForeignKeyConstraint, create_engine, pool
+from sqlalchemy import Connection, create_engine, pool
 from sqlalchemy.sql.schema import SchemaItem
 
 from src.core.config import settings
@@ -29,25 +29,6 @@ if config.config_file_name is not None:
 
 target_metadata = metadata
 database_url = settings.reference_database_url
-
-
-def foreign_key_definition(constraint: ForeignKeyConstraint) -> tuple[object, ...]:
-    """What a foreign key does, with ``public`` left out of the table it points to.
-
-    PostgreSQL reads a key to a ``public`` table back as ``load_runs.id``, and the models
-    write ``public.load_runs.id``. The options are compared the way Alembic compares them:
-    ``NO ACTION`` is the same as none, and a key is deferred, deferrable, or neither.
-    """
-    targets = [
-        (key.parent.name, key.target_fullname.removeprefix("public."))
-        for key in constraint.elements
-    ]
-    actions = [
-        None if action is None or action.upper() == "NO ACTION" else action.upper()
-        for action in (constraint.ondelete, constraint.onupdate)
-    ]
-    deferred = (constraint.initially or "").upper() == "DEFERRED"
-    return targets, actions, deferred, deferred or bool(constraint.deferrable)
 
 
 def include_object(
@@ -75,9 +56,6 @@ def include_object(
     """
     if type_ == "table" and reflected and compare_to is None:
         return False
-    if isinstance(obj, ForeignKeyConstraint) and isinstance(compare_to, ForeignKeyConstraint):
-        # Otherwise autogenerate drops and adds an unchanged key to a public table every time.
-        return foreign_key_definition(obj) != foreign_key_definition(compare_to)
     return bool(alembic_helpers.include_object(obj, name, type_, reflected, compare_to))
 
 

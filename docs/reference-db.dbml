@@ -51,6 +51,7 @@ Table public.load_runs {
   error text
   started_at timestamptz [not null, default: `now()`]
   finished_at timestamptz
+  source_signature text [note: 'Fingerprint of the source settings used by this load']
 
   indexes {
     (layer, state, started_at) [name: 'load_runs_layer_state_started_idx']
@@ -65,11 +66,11 @@ Table public.source_checks {
   source_version text [note: 'Last-Modified / ETag / release date from source']
   update_available boolean [not null]
   error text [note: 'Set when the check itself failed']
-  load_run_id bigint [ref: > public.load_runs.id, note: 'The load that was checked, on delete cascade; NULL when the result no longer counts']
+  installed_version text [note: 'Installed version used when comparing this check']
+  source_signature text [note: 'Fingerprint of the effective source settings used for the check']
 
   indexes {
     (layer, state, checked_at)
-    load_run_id
   }
 }
 

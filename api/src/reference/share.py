@@ -11,10 +11,11 @@ with the file. A share is read the same way:
 """
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from typing import Any
 from urllib.parse import urljoin
 
 import httpx
@@ -28,11 +29,11 @@ ROWS_PER_PAGE = "1000"
 # The click on a file's row, such as ``fileTable:12:j_id_2f``.
 ROW_CLICK = re.compile(r"'(fileTable:\d+:[^']+)'")
 
-# The token in the answer to the request for every row.
-NEW_VIEW_STATE = re.compile(r"ViewState[^>]*><!\[CDATA\[([^]]+)]]>")
-
-# The table in the answer to the request for every row.
-TABLE_UPDATE = re.compile(r"<!\[CDATA\[(.*?)]]>", re.DOTALL)
+# Each GoAnywhere partial-response update has a component ID and a CDATA payload.
+UPDATES = re.compile(
+    r"""<update\s+id\s*=\s*["']([^"']+)["']\s*>\s*<!\[CDATA\[(.*?)]]>\s*</update\s*>""",
+    re.DOTALL,
+)
 
 
 class ShareError(Exception):
@@ -89,21 +90,26 @@ class Share:
         action: Where the page's form is sent.
         view_state: The page's session token.
         files: Each file name to the click that asks for it.
+        trace: The shared connection trace for listing and downloading.
     """
 
     client: httpx.Client
     action: str
     view_state: str
     files: dict[str, str]
+    trace: Callable[[str, dict[str, Any]], None]
 
 
 @contextmanager
-def open_share(url: str, timeout: httpx.Timeout) -> Iterator[Share]:
+def open_share(
+    url: str, timeout: httpx.Timeout, trace: Callable[[str, dict[str, Any]], None]
+) -> Iterator[Share]:
     """Open a share page and list every file on it.
 
     Args:
         url: The share page, such as ``https://mft.rrc.texas.gov/link/<id>``.
         timeout: Connect and read timeouts.
+        trace: Receives connection events so a stalled request can be stopped.
 
     Yields:
         The open share.
@@ -113,12 +119,12 @@ def open_share(url: str, timeout: httpx.Timeout) -> Iterator[Share]:
         httpx.HTTPError: The page couldn't be reached.
     """
     with httpx.Client(follow_redirects=True, timeout=timeout) as client:
-        response = client.get(url)
+        response = client.get(url, extensions={"trace": trace})
         response.raise_for_status()
         page = SharePage()
         page.feed(response.text)
         if page.action is None or page.view_state is None:
-            raise ShareError(f"{url} is not a share page")
+            raise ShareError("The provider response is not a share page.")
         action = urljoin(str(response.url), page.action)
 
         every_row = client.post(
@@ -138,23 +144,36 @@ def open_share(url: str, timeout: httpx.Timeout) -> Iterator[Share]:
                 VIEW_STATE: page.view_state,
             },
             headers={"Faces-Request": "partial/ajax", "X-Requested-With": "XMLHttpRequest"},
+            extensions={"trace": trace},
         )
         every_row.raise_for_status()
+        updates = UPDATES.findall(every_row.text)
+        parts = [part for component, part in updates if component.rsplit(":", 1)[-1] == "fileTable"]
+        if not parts:
+            raise ShareError("The provider did not return a valid share listing.")
         table = SharePage()
-        for part in TABLE_UPDATE.findall(every_row.text):
+        for part in parts:
             table.feed(part)
-        new_view_state = NEW_VIEW_STATE.search(every_row.text)
-        view_state = new_view_state.group(1) if new_view_state else page.view_state
-        yield Share(client=client, action=action, view_state=view_state, files=table.files)
+        view_state = next(
+            (part for component, part in updates if VIEW_STATE in component), page.view_state
+        )
+        yield Share(
+            client=client, action=action, view_state=view_state, files=table.files, trace=trace
+        )
 
 
 @contextmanager
-def stream_file(share: Share, name: str) -> Iterator[httpx.Response]:
+def stream_file(
+    share: Share,
+    name: str,
+    timeout: httpx.Timeout,
+) -> Iterator[httpx.Response]:
     """Ask a share for one of its files.
 
     Args:
         share: The open share.
         name: The file name, such as ``pipeline001.zip``.
+        timeout: Connect and read timeouts.
 
     Yields:
         The response, with the file as its body.
@@ -173,6 +192,10 @@ def stream_file(share: Share, name: str) -> Iterator[httpx.Response]:
         VIEW_STATE: share.view_state,
         click: click,
     }
-    with share.client.stream("POST", share.action, data=data) as response:
+    with share.client.stream(
+        "POST", share.action, data=data, timeout=timeout, extensions={"trace": share.trace}
+    ) as response:
         response.raise_for_status()
+        if response.headers.get("content-type", "").startswith("text/html"):
+            raise ShareError("The provider returned a web page in place of the share file.")
         yield response

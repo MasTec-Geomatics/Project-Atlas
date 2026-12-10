@@ -6,7 +6,6 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
-    ForeignKey,
     Identity,
     Index,
     func,
@@ -95,20 +94,15 @@ class LoadRun(ReferenceBase):
     error: Mapped[str | None]
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    source_signature: Mapped[str | None]
 
 
 class SourceCheck(ReferenceBase):
-    """One row per change check of a layer's source for a state.
-
-    ``load_run_id`` is the load whose version was checked. The result says nothing about
-    any later load. It's empty when the result no longer counts: the check is from before
-    this was recorded, or a later check found the load has no file source anymore.
-    """
+    """One row per change check of a layer's source for a state."""
 
     __tablename__ = "source_checks"
     __table_args__ = (
         Index(None, "layer", "state", "checked_at"),
-        Index(None, "load_run_id"),
         {"schema": "public"},
     )
 
@@ -119,6 +113,5 @@ class SourceCheck(ReferenceBase):
     source_version: Mapped[str | None]
     update_available: Mapped[bool]
     error: Mapped[str | None]
-    load_run_id: Mapped[int | None] = mapped_column(
-        ForeignKey("public.load_runs.id", ondelete="CASCADE")
-    )
+    installed_version: Mapped[str | None]
+    source_signature: Mapped[str | None]

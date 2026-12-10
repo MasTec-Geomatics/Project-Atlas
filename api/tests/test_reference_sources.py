@@ -1,20 +1,20 @@
 """Tests for the sources endpoints, used by the admin page's source forms."""
 
+import errno
 import json
+from compression.zstd import ZstdError
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, event, insert, text
-from sqlalchemy import update as sql_update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import Engine, event, func, insert, select
 
 from src.app import app
-from src.reference import load
+from src.reference import api, load
 from src.reference.load import plan_loads, run_loads
-from src.reference.models.public import LoadRun, Source, SourceCheck
+from src.reference.models.public import LoadRun, SourceCheck
 from tests.conftest import Provider, Share
 from tests.datasets import WETLANDS, write_zip
 from tests.test_reference_load import add_source, database_refuses
@@ -24,19 +24,19 @@ client = TestClient(app)
 
 URL = "/api/v1/reference/sources"
 
-# What the checks endpoint answers with nothing loaded and nothing checked.
-NOT_CHECKED: dict[str, Any] = {
-    "checked_at": None,
-    "checked_count": 0,
-    "unchecked_count": 0,
-    "updates": [],
-}
-
 PLACES_SOURCE: dict[str, Any] = {
     "layer": "boundaries.places",
     "download_url": "https://example.com/tl_2026_{fips}_place.zip",
     "access_type": "file",
     "format": "ESRI Shapefile",
+}
+
+
+NOT_CHECKED: dict[str, Any] = {
+    "checked_at": None,
+    "checked_count": 0,
+    "unchecked_count": 0,
+    "updates": [],
 }
 
 
@@ -158,6 +158,31 @@ def test_check_bad_link(api_engine: Engine) -> None:
     assert last["error"]
 
 
+def test_check_full_work_directory_reports_errno_without_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FullDirectory:
+        def mkdir(self, **_options: object) -> None:
+            raise OSError(errno.ENOSPC, "private detail", "/private/work-directory")
+
+    settings = load.settings.model_copy(update={"reference_work_dir": FullDirectory()})
+    monkeypatch.setattr(load, "settings", settings)
+    response = client.post(
+        f"{URL}/check",
+        json={
+            "layer": "boundaries.places",
+            "state": "TX",
+            "download_url": "https://example.com/a.zip",
+        },
+    )
+
+    *_, last = check_events(response.text)
+    assert last["stage"] == "failed"
+    assert "ENOSPC" in last["error"]
+    assert "No space left on device" in last["error"]
+    assert "private" not in last["error"]
+
+
 def test_check_unknown_layer(api_engine: Engine) -> None:
     """An unknown layer answers 422 before anything is checked."""
     response = client.post(
@@ -223,31 +248,8 @@ def test_check_passes_the_share_file_name(api_engine: Engine, share: Share, tmp_
     assert share.downloads() == ["well001.zip"]
 
 
-def add_run(engine: Engine, layer: str, state: str, finished: datetime) -> int:
-    """Insert one successful ``public.load_runs`` row and return its id."""
-    with engine.begin() as connection:
-        return connection.execute(
-            insert(LoadRun)
-            .values(
-                layer=layer,
-                state=state,
-                status="succeeded",
-                started_at=finished,
-                finished_at=finished,
-            )
-            .returning(LoadRun.id)
-        ).scalar_one()
-
-
 def add_check(
-    engine: Engine,
-    layer: str,
-    state: str,
-    checked: datetime,
-    *,
-    run_id: int | None,
-    update: bool,
-    error: str | None,
+    engine: Engine, layer: str, state: str, checked: datetime, *, update: bool, error: str | None
 ) -> None:
     """Insert one ``public.source_checks`` row."""
     with engine.begin() as connection:
@@ -258,7 +260,6 @@ def add_check(
                 checked_at=checked,
                 update_available=update,
                 error=error,
-                load_run_id=run_id,
             )
         )
 
@@ -308,6 +309,38 @@ def test_federal_only_load_is_checked_against_the_federal_source(
     assert provider.requests("texas.zip") == []
 
 
+def test_update_results_follow_the_load_mode(api_engine: Engine, provider: Provider) -> None:
+    """Switching a pair between federal-only and state sources needs a new check each time."""
+    load_wetlands(api_engine, provider, ["TX"])
+    write_zip(provider.folder, "texas", WETLANDS)
+    add_source(
+        api_engine, layer="hydro.wetlands", state="TX", download_url=f"{provider.url}/texas.zip"
+    )
+    for federal_only in (True, False, True):
+        plan = plan_loads(api_engine, "hydro.wetlands", "TX", federal_only=federal_only)
+        run_loads(api_engine, [plan])
+        before = client.get(f"{URL}/checks").json()
+        assert (before["checked_count"], before["unchecked_count"]) == (0, 1)
+
+        assert load.check_sources(api_engine) == 1
+
+        after = client.get(f"{URL}/checks").json()
+        assert (after["checked_count"], after["unchecked_count"]) == (1, 0)
+        assert after["updates"] == []
+
+
+def test_check_by_an_older_api_does_not_count_for_a_federal_only_load(
+    api_engine: Engine, provider: Provider
+) -> None:
+    """A check with no source fingerprint may have asked the state's own source."""
+    load_wetlands(api_engine, provider, [])
+    plan = plan_loads(api_engine, "hydro.wetlands", "TX", federal_only=True)
+    run_loads(api_engine, [plan])
+    add_check(api_engine, "hydro.wetlands", "TX", datetime.now(UTC), update=True, error=None)
+
+    assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
+
+
 def test_run_source_checks_with_nothing_loaded(api_engine: Engine) -> None:
     """With no layer loaded yet, the check ends right away with nothing checked."""
     response = client.post(f"{URL}/checks")
@@ -329,189 +362,455 @@ def test_run_source_checks_failure(api_engine: Engine, provider: Provider) -> No
 
 def test_updates_from_the_last_check(api_engine: Engine) -> None:
     """Only the layers whose last check found an update or an error are listed."""
+    for layer in ("boundaries.states", "hydro.wetlands"):
+        add_source(api_engine, layer=layer, download_url="https://example.test/file.zip")
     pulled = datetime(2026, 11, 1, tzinfo=UTC)
-    states_tx = add_run(api_engine, "boundaries.states", "TX", pulled)
-    states_la = add_run(api_engine, "boundaries.states", "LA", pulled)
-    wetlands = add_run(api_engine, "hydro.wetlands", "TX", pulled)
+    with api_engine.begin() as connection:
+        connection.execute(
+            insert(LoadRun).values(
+                layer="boundaries.states",
+                state="TX",
+                status="succeeded",
+                started_at=pulled,
+                finished_at=pulled,
+            )
+        )
     first = datetime(2026, 11, 2, tzinfo=UTC)
     last = datetime(2026, 11, 9, tzinfo=UTC)
-    for layer, state, checked, run_id, update, error in (
-        ("boundaries.states", "TX", first, states_tx, False, None),
-        ("boundaries.states", "TX", last, states_tx, True, None),
-        ("boundaries.states", "LA", last, states_la, False, None),
-        ("hydro.wetlands", "TX", last, wetlands, False, "HTTP 404"),
-    ):
-        add_check(api_engine, layer, state, checked, run_id=run_id, update=update, error=error)
+    add_check(api_engine, "boundaries.states", "TX", first, update=False, error=None)
+    add_check(api_engine, "boundaries.states", "TX", last, update=True, error=None)
+    add_check(api_engine, "boundaries.states", "LA", last, update=False, error=None)
+    add_check(api_engine, "hydro.wetlands", "TX", last, update=False, error="HTTP 404")
 
-    response = client.get(f"{URL}/checks")
+    statements: list[str] = []
 
-    pulled_text = "2026-11-01T00:00:00Z"
+    def capture(_conn, _cursor, statement: str, _params, _context, _many) -> None:
+        statements.append(statement)
+
+    event.listen(api_engine, "before_cursor_execute", capture)
+    try:
+        response = client.get(f"{URL}/checks")
+    finally:
+        event.remove(api_engine, "before_cursor_execute", capture)
+
+    assert len(statements) == 1
+    assert "source_checks" in statements[0]
+    assert "load_runs" in statements[0]
+
     assert response.json() == {
         "checked_at": "2026-11-09T00:00:00Z",
-        "checked_count": 3,
+        "checked_count": 1,
         "unchecked_count": 0,
         "updates": [
             {
                 "layer": "boundaries.states",
                 "state": "TX",
-                "last_pulled": pulled_text,
+                "last_pulled": "2026-11-01T00:00:00Z",
                 "error": None,
             },
-            {
-                "layer": "hydro.wetlands",
-                "state": "TX",
-                "last_pulled": pulled_text,
-                "error": "HTTP 404",
-            },
+            {"layer": "hydro.wetlands", "state": "TX", "last_pulled": None, "error": "HTTP 404"},
         ],
     }
-
-
-def test_load_during_a_check_drops_its_result(api_engine: Engine, provider: Provider) -> None:
-    """A check that started before a load finished says nothing about the new load."""
-    load_wetlands(api_engine, provider, ["TX"])
-    (provider.folder / "wetlands.zip").unlink()
-    load.check_sources(api_engine)
-    assert len(client.get(f"{URL}/checks").json()["updates"]) == 1
-
-    def load_again(*_: object) -> None:
-        """Finish another load once the check has read which loads to check."""
-        add_run(api_engine, "hydro.wetlands", "TX", datetime.now(UTC))
-
-    load.check_sources(api_engine, progress=load_again)
-
-    found = client.get(f"{URL}/checks").json()
-    assert found["checked_at"] is not None
-    assert (found["checked_count"], found["unchecked_count"], found["updates"]) == (0, 1, [])
-
-
-def test_result_is_dropped_once_there_is_no_file_to_check(
-    api_engine: Engine, provider: Provider
-) -> None:
-    """After its source is disabled, the next check stops counting the load's old result."""
-    load_wetlands(api_engine, provider, ["TX"])
-    (provider.folder / "wetlands.zip").unlink()
-    load.check_sources(api_engine)
-    assert client.get(f"{URL}/checks").json()["checked_count"] == 1
-    [source] = client.get(URL).json()
-    client.patch(f"{URL}/{source['id']}", json={"is_enabled": False})
-
-    assert load.check_sources(api_engine) == 0
-
-    assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
-
-
-@pytest.mark.parametrize("enabled_first", [True, False])
-def test_slow_check_does_not_undo_a_newer_one(
-    api_engine: Engine,
-    provider: Provider,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    enabled_first: bool,
-) -> None:
-    """A source is switched on or off, and checked again, while an older check is running."""
-    load_wetlands(api_engine, provider, ["TX"])
-    [wetlands] = client.get(URL).json()
-    # A second loaded layer, so the older check has a link to wait for either way.
-    add_source(api_engine, layer="hydro.streams", download_url=f"{provider.url}/streams.zip")
-    add_run(api_engine, "hydro.streams", "TX", datetime(2026, 12, 1, tzinfo=UTC))
-    client.patch(f"{URL}/{wetlands['id']}", json={"is_enabled": enabled_first})
-    ask = load.current_version
-    newer: list[int] = []
-
-    def switch_and_check_again(url: str) -> tuple[str | None, str | None]:
-        """Run a whole newer check while the older one waits for its first answer."""
-        monkeypatch.setattr(load, "current_version", ask)
-        client.patch(f"{URL}/{wetlands['id']}", json={"is_enabled": not enabled_first})
-        newer.append(load.check_sources(api_engine))
-        return ask(url)
-
-    monkeypatch.setattr(load, "current_version", switch_and_check_again)
-
-    assert load.check_sources(api_engine) == 1
-
-    assert newer == [1 if enabled_first else 2]
-    checks = client.get(f"{URL}/checks").json()
-    assert checks["checked_count"] == newer[0]
-    assert checks["unchecked_count"] == 2 - newer[0]
-
-
-def test_result_is_dropped_when_the_link_changes_meanwhile(
-    api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An answer from a link that was replaced during the check isn't saved."""
-    load_wetlands(api_engine, provider, ["TX"])
-    [source] = client.get(URL).json()
-
-    def replace_link(_url: str) -> tuple[str | None, str | None]:
-        new_link = {"download_url": f"{provider.url}/new.zip"}
-        assert client.patch(f"{URL}/{source['id']}", json=new_link).is_success
-        return "old link's version", None
-
-    monkeypatch.setattr(load, "current_version", replace_link)
-
-    assert load.check_sources(api_engine) == 0
-
-    assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
-
-
-def test_answer_asked_later_counts(
-    api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A check that asked first but saved last doesn't hide the newer check's update."""
-    load_wetlands(api_engine, provider, ["TX"])
-    ask = load.current_version
-
-    def newer_check_finishes_first(url: str) -> tuple[str | None, str | None]:
-        """Answer with the loaded version, after a newer check saved a newer version."""
-        answer = ask(url)
-        monkeypatch.setattr(load, "current_version", lambda _url: ("newer version", None))
-        assert load.check_sources(api_engine) == 1
-        return answer
-
-    monkeypatch.setattr(load, "current_version", newer_check_finishes_first)
-
-    assert load.check_sources(api_engine) == 1
-
-    [update_found] = client.get(f"{URL}/checks").json()["updates"]
-    assert (update_found["layer"], update_found["error"]) == ("hydro.wetlands", None)
-
-
-def test_sources_cannot_be_edited_while_a_check_saves(
-    api_engine: Engine, provider: Provider
-) -> None:
-    """An edit can't land between the check's last look at the sources and its save."""
-    load_wetlands(api_engine, provider, ["TX"])
-    refused: list[str | None] = []
-
-    def edit_source(*args: Any) -> None:
-        """Try to edit the source right before the results are inserted."""
-        if "INSERT INTO public.source_checks" not in args[2]:
-            return
-        with api_engine.connect() as connection:
-            connection.execute(text("SET LOCAL lock_timeout = '100ms'"))
-            with pytest.raises(DBAPIError) as error:
-                connection.execute(sql_update(Source).values(is_enabled=False))
-            refused.append(getattr(error.value.orig, "sqlstate", None))
-
-    event.listen(api_engine, "before_cursor_execute", edit_source)
-    try:
-        assert load.check_sources(api_engine) == 1
-    finally:
-        event.remove(api_engine, "before_cursor_execute", edit_source)
-
-    assert refused == ["55P03"]
-
-
-def test_check_without_its_load_is_not_shown(api_engine: Engine) -> None:
-    """A check from an API that didn't record the load counts as not checked."""
-    when = datetime(2026, 11, 1, tzinfo=UTC)
-    add_run(api_engine, "hydro.wetlands", "TX", when)
-    add_check(api_engine, "hydro.wetlands", "TX", when, run_id=None, update=True, error=None)
-
-    assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
 
 
 def test_no_checks_yet(api_engine: Engine) -> None:
     """Before the first check, there's no check time and nothing to list."""
     assert client.get(f"{URL}/checks").json() == NOT_CHECKED
+
+
+@pytest.mark.parametrize("loaded_during_probe", [False, True])
+def test_probe_compares_against_load_completed_during_scan(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, *, loaded_during_probe: bool
+) -> None:
+    layer = "hydro.wetlands"
+    add_source(api_engine, layer=layer, download_url="https://example.test/wetlands.zip")
+
+    def add_success(version: str, day: int) -> None:
+        at = datetime(2026, 12, day, tzinfo=UTC)
+        with api_engine.begin() as connection:
+            connection.execute(
+                insert(LoadRun).values(
+                    layer=layer,
+                    state="TX",
+                    status="succeeded",
+                    source_version=version,
+                    source_signature=load.find_sources_with_signature(api_engine, layer, "TX")[1],
+                    started_at=at,
+                    finished_at=at,
+                )
+            )
+
+    add_success('"v1"', 1)
+
+    def observe(_url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        if loaded_during_probe:
+            add_success('"v2"', 2)
+        return '"v2"', None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 1
+    assert bool(client.get(f"{URL}/checks").json()["updates"]) is not loaded_during_probe
+
+
+def test_delayed_scan_publication_keeps_newer_observation_visible(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for layer in ("boundaries.states", "hydro.wetlands"):
+        add_source(api_engine, layer=layer, download_url=f"https://example.test/{layer}.zip")
+        with api_engine.begin() as connection:
+            connection.execute(
+                insert(LoadRun).values(
+                    layer=layer,
+                    state="TX",
+                    status="succeeded",
+                    source_version='"v1"',
+                    source_signature=load.find_sources_with_signature(api_engine, layer, "TX")[1],
+                )
+            )
+
+    nested = False
+
+    def observe(url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        nonlocal nested
+        if "boundaries.states" in url:
+            return ('"v2"' if nested else '"v1"'), None, datetime.now(UTC)
+        if not nested:
+            nested = True
+            assert load.check_sources(api_engine) == 2
+        return '"v1"', None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 2
+    assert [row["layer"] for row in client.get(f"{URL}/checks").json()["updates"]] == [
+        "boundaries.states"
+    ]
+
+
+@pytest.mark.parametrize("load_before_publication", [False, True])
+def test_newer_load_suppresses_older_provider_observation(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, *, load_before_publication: bool
+) -> None:
+    layer = "boundaries.states"
+
+    def add_success(pair: str, version: str) -> None:
+        with api_engine.begin() as connection:
+            connection.execute(
+                insert(LoadRun).values(
+                    layer=pair,
+                    state="TX",
+                    status="succeeded",
+                    source_version=version,
+                    source_signature=load.find_sources_with_signature(api_engine, pair, "TX")[1],
+                    finished_at=func.clock_timestamp(),
+                )
+            )
+
+    for pair in (layer, "hydro.wetlands"):
+        add_source(api_engine, layer=pair, download_url=f"https://example.test/{pair}.zip")
+        add_success(pair, '"v1"')
+
+    def observe(url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        if layer in url:
+            return ('"v1"' if load_before_publication else '"v2"'), None, datetime.now(UTC)
+        if load_before_publication:
+            add_success(layer, '"v2"')
+        return '"v1"', None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 2
+
+    with api_engine.connect() as connection:
+        stored = connection.scalar(
+            select(SourceCheck.update_available).where(SourceCheck.layer == layer)
+        )
+    assert stored is not load_before_publication
+    if not load_before_publication:
+        assert len(client.get(f"{URL}/checks").json()["updates"]) == 1
+        add_success(layer, '"v2"')
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    if load_before_publication:
+        assert len(updates) == 1
+        assert updates[0]["layer"] == layer
+        assert "Check for updates again" in updates[0]["error"]
+    else:
+        assert updates == []
+
+
+@pytest.mark.parametrize("reload_before_publication", [False, True])
+def test_source_update_survives_same_version_reload(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, *, reload_before_publication: bool
+) -> None:
+    layer = "boundaries.states"
+
+    def installed(pair: str, version: str) -> None:
+        with api_engine.begin() as connection:
+            connection.execute(
+                insert(LoadRun).values(
+                    layer=pair,
+                    state="TX",
+                    status="succeeded",
+                    source_version=version,
+                    source_signature=load.find_sources_with_signature(api_engine, pair, "TX")[1],
+                    finished_at=func.clock_timestamp(),
+                )
+            )
+
+    for pair in (layer, "hydro.wetlands"):
+        add_source(api_engine, layer=pair, download_url=f"https://example.test/{pair}.zip")
+        installed(pair, '"v1"')
+
+    def observe(url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        if layer in url:
+            return '"v2"', None, datetime.now(UTC)
+        if reload_before_publication:
+            installed(layer, '"v1"')
+        return '"v1"', None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 2
+    if not reload_before_publication:
+        installed(layer, '"v1"')
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    assert [(update["layer"], update["error"]) for update in updates] == [(layer, None)]
+
+    installed(layer, '"v3"')
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    assert len(updates) == 1
+    assert "Check for updates again" in updates[0]["error"]
+
+
+def test_check_link_reports_zstandard_extraction_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        raise ZstdError("private decoder detail")
+
+    monkeypatch.setattr(api, "check_link", unreadable)
+    response = client.post(
+        f"{URL}/check",
+        json={
+            "layer": "boundaries.places",
+            "state": "TX",
+            "download_url": "https://example.com/a.zip",
+        },
+    )
+    assert check_events(response.text) == [
+        {"stage": "failed", "error": "The provider returned malformed data. Check the source link."}
+    ]
+
+
+def test_get_clears_notice_when_observed_version_is_already_installed(api_engine: Engine) -> None:
+    layer = "hydro.wetlands"
+    add_source(api_engine, layer=layer, download_url="https://example.test/file.zip")
+    signature = load.find_sources_with_signature(api_engine, layer, "TX")[1]
+    finished = datetime(2026, 12, 8, tzinfo=UTC)
+    observed = datetime(2026, 12, 9, tzinfo=UTC)
+    with api_engine.begin() as connection:
+        connection.execute(
+            insert(LoadRun).values(
+                layer=layer,
+                state="TX",
+                status="succeeded",
+                source_version='"v2"',
+                source_signature=signature,
+                started_at=finished,
+                finished_at=finished,
+            )
+        )
+        connection.execute(
+            insert(SourceCheck).values(
+                layer=layer,
+                state="TX",
+                source_version='"v2"',
+                source_signature=signature,
+                installed_version='"v1"',
+                checked_at=observed,
+                update_available=True,
+            )
+        )
+
+    assert client.get(f"{URL}/checks").json()["updates"] == []
+
+
+@pytest.mark.parametrize("changed_during_probe", [False, True])
+def test_source_check_is_unverified_after_url_replacement(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, *, changed_during_probe: bool
+) -> None:
+    layer = "hydro.wetlands"
+    old_url = "https://example.test/old.zip"
+    new_url = "https://example.test/new.zip"
+    source = client.post(URL, json={**PLACES_SOURCE, "layer": layer, "download_url": old_url})
+
+    def installed(version: str) -> None:
+        with api_engine.begin() as connection:
+            connection.execute(
+                insert(LoadRun).values(
+                    layer=layer,
+                    state="TX",
+                    status="succeeded",
+                    source_version=version,
+                    source_signature=load.find_sources_with_signature(api_engine, layer, "TX")[1],
+                    finished_at=func.clock_timestamp(),
+                )
+            )
+
+    def replace() -> None:
+        assert client.patch(
+            f"{URL}/{source.json()['id']}", json={"download_url": new_url}
+        ).is_success
+        installed('"new"')
+
+    installed('"old"')
+
+    def observe(url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        assert url == old_url
+        if changed_during_probe:
+            replace()
+        return '"old"', None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 1
+    with api_engine.connect() as connection:
+        assert connection.scalar(select(SourceCheck.update_available)) is False
+    if not changed_during_probe:
+        assert client.get(f"{URL}/checks").json()["updates"] == []
+        replace()
+
+    [unverified] = client.get(f"{URL}/checks").json()["updates"]
+    assert unverified["layer"] == layer
+    assert "source settings changed" in unverified["error"]
+
+    def observe_replacement(url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        assert url == new_url
+        return '"new"', None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe_replacement)
+    assert load.check_sources(api_engine) == 1
+    assert client.get(f"{URL}/checks").json()["updates"] == []
+
+
+def test_source_signature_tracks_effective_state_override(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layer = "hydro.wetlands"
+    state_url = "https://example.test/texas.zip"
+    federal = client.post(URL, json={**PLACES_SOURCE, "layer": layer}).json()
+    state_source = client.post(
+        URL, json={**PLACES_SOURCE, "layer": layer, "state": "TX", "download_url": state_url}
+    ).json()
+    with api_engine.begin() as connection:
+        connection.execute(
+            insert(LoadRun).values(layer=layer, state="TX", status="succeeded", source_version="v1")
+        )
+
+    def observe(url: str, _retry_until: float) -> tuple[str, None, datetime]:
+        assert url == state_url
+        return "v2", None, datetime.now(UTC)
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 1
+    assert client.patch(
+        f"{URL}/{federal['id']}", json={"download_url": "https://example.test/other.zip"}
+    ).is_success
+    [update] = client.get(f"{URL}/checks").json()["updates"]
+    assert update["error"] is None
+
+    assert client.patch(f"{URL}/{state_source['id']}", json={"is_enabled": False}).is_success
+    [unverified] = client.get(f"{URL}/checks").json()["updates"]
+    assert "source settings changed" in unverified["error"]
+
+
+def test_old_queued_load_cannot_clear_replacement_source_notice(
+    api_engine: Engine, provider: Provider
+) -> None:
+    layer = "hydro.wetlands"
+    load_wetlands(api_engine, provider, ["TX"])
+    [source] = client.get(URL).json()
+    old_plan = plan_loads(api_engine, layer, "TX")
+    old_runs = load.queue_runs(api_engine, [old_plan])
+
+    # nginx serves the same version header under both distinct URLs.
+    replacement = f"{source['download_url']}?replacement=1"
+    assert client.patch(f"{URL}/{source['id']}", json={"download_url": replacement}).is_success
+    assert load.check_sources(api_engine) == 1
+    assert client.get(f"{URL}/checks").json()["updates"][0]["error"] is None
+
+    run_loads(api_engine, [old_plan], old_runs)
+    with api_engine.connect() as connection:
+        installed = connection.execute(load.latest_successful_loads()).one()
+        checked = connection.execute(
+            select(SourceCheck.source_version, SourceCheck.source_signature)
+        ).one()
+    assert installed.source_version == checked.source_version
+    assert installed.loaded_signature == old_plan[0].source_signature
+    assert installed.loaded_signature != checked.source_signature
+    assert client.get(f"{URL}/checks").json()["updates"][0]["error"] is None
+
+    run_loads(api_engine, [plan_loads(api_engine, layer, "TX")])
+    assert client.get(f"{URL}/checks").json()["updates"] == []
+
+
+@pytest.mark.parametrize("mode", ["disable", "convert", "override"])
+def test_check_disappears_when_pair_has_no_effective_file_source(
+    api_engine: Engine, provider: Provider, mode: str
+) -> None:
+    load_wetlands(api_engine, provider, ["TX"])
+    assert load.check_sources(api_engine) == 1
+    [source] = client.get(URL).json()
+    if mode == "override":
+        assert client.post(
+            URL,
+            json={
+                **PLACES_SOURCE,
+                "layer": "hydro.wetlands",
+                "state": "TX",
+                "access_type": "service",
+            },
+        ).is_success
+    else:
+        changes = {"is_enabled": False} if mode == "disable" else {"access_type": "service"}
+        assert client.patch(f"{URL}/{source['id']}", json=changes).is_success
+    assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
+
+
+def test_legacy_load_version_equality_does_not_verify_source(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layer = "hydro.wetlands"
+    add_source(api_engine, layer=layer, download_url="https://example.test/file.zip")
+    with api_engine.begin() as connection:
+        connection.execute(
+            insert(LoadRun).values(layer=layer, state="TX", status="succeeded", source_version="v1")
+        )
+    monkeypatch.setattr(
+        load, "current_version", lambda _url, _retry: ("v1", None, datetime.now(UTC))
+    )
+    assert load.check_sources(api_engine) == 1
+    [unverified] = client.get(f"{URL}/checks").json()["updates"]
+    assert "unverified" in unverified["error"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "requires_reload"),
+    [
+        ({"attribution": "Updated credit"}, False),
+        ({"license": "Updated license"}, False),
+        ({"source_layer": "new_layer"}, True),
+        ({"keep": {"name": ["selected"]}}, True),
+    ],
+)
+def test_only_retrieval_settings_invalidate_source_verification(
+    api_engine: Engine, provider: Provider, changes: dict[str, Any], *, requires_reload: bool
+) -> None:
+    load_wetlands(api_engine, provider, ["TX"])
+    assert load.check_sources(api_engine) == 1
+    [source] = client.get(URL).json()
+    assert client.patch(f"{URL}/{source['id']}", json=changes).is_success
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    if requires_reload:
+        assert "source settings changed" in updates[0]["error"]
+    else:
+        assert updates == []
+    assert load.check_sources(api_engine) == 1
+    updates = client.get(f"{URL}/checks").json()["updates"]
+    assert bool(updates) is requires_reload
+    if requires_reload:
+        assert updates[0]["error"] is None

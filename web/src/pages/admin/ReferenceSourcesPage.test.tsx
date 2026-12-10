@@ -22,7 +22,7 @@ beforeEach(async () => {
 });
 
 describe("/admin/reference/sources updates", () => {
-  it("says there are no updates only while the newest load has been checked", async () => {
+  it("says how many loads were checked, and which need a check after a source edit", async () => {
     await loadWetlands();
     const unchecked = renderRoute("/admin/reference/sources");
     expect(await screen.findByText("Not checked for updates yet")).toBeInTheDocument();
@@ -32,14 +32,25 @@ describe("/admin/reference/sources updates", () => {
     const check = await fetch("/api/v1/reference/sources/checks", { method: "POST" });
     await check.text();
     const page = renderRoute("/admin/reference/sources");
-    expect(await screen.findByText("No updates found. Loads checked: 1.")).toBeInTheDocument();
+    expect(
+      await screen.findByText("The latest source checks found no updates. Loads checked: 1."),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/Loads not checked/)).not.toBeInTheDocument();
     page.unmount();
 
-    await loadWetlands();
+    const sources = (await (await fetch("/api/v1/reference/sources")).json()) as {
+      id: number;
+      layer: string;
+    }[];
+    const wetlands = sources.find((source) => source.layer === "hydro.wetlands");
+    await fetch(`/api/v1/reference/sources/${wetlands?.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source_layer: "other" }),
+    });
     renderRoute("/admin/reference/sources");
 
     expect(await screen.findByText(/Loads not checked: 1\./)).toBeInTheDocument();
-    expect(screen.queryByText(/No updates found/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/found no updates/)).not.toBeInTheDocument();
   });
 });

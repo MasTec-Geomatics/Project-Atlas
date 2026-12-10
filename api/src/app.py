@@ -12,7 +12,7 @@ from src.core.logging import configure_logging
 from src.core.project import PROJECT_NAME, PROJECT_VERSION
 from src.reference.api import get_reference_engine
 from src.reference.api import router as reference_router
-from src.reference.load import fail_interrupted_runs
+from src.reference.load import fail_interrupted_runs, failure_details
 
 configure_logging(settings.app_env, settings.root_log_level, settings.log_dir)
 
@@ -63,8 +63,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     engine = application.dependency_overrides.get(get_reference_engine, get_reference_engine)()
     try:
         fail_interrupted_runs(engine)
-    except SQLAlchemyError:
-        log.exception("interrupted_loads_not_checked")
+    except SQLAlchemyError as error:
+        log.error("interrupted_loads_not_checked", **failure_details(error))
     yield
 
 

@@ -10,14 +10,18 @@ import time
 import zipfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from sqlalchemy import (
+    Connection,
     Engine,
     Executable,
     TableClause,
+    create_engine,
     event,
     func,
     insert,
@@ -28,7 +32,7 @@ from sqlalchemy import (
 )
 from sqlalchemy import column as sql_column
 from sqlalchemy import table as sql_table
-from sqlalchemy.exc import DataError
+from sqlalchemy.exc import DataError, OperationalError
 
 from src.reference import load
 from src.reference.load import (
@@ -671,25 +675,151 @@ def test_load_ended_by_another_api_does_not_swap(clean_engine: Engine, provider:
     ]
 
 
-def test_failure_is_logged_when_the_database_refuses_it(
+def test_refused_failure_record_leaves_a_running_load_unverified(
     clean_engine: Engine, provider: Provider, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A failed load is logged even when its failure can't be recorded in ``load_runs``."""
     add_source(clean_engine, layer="boundaries.states", download_url=f"{provider.url}/missing.zip")
 
     with (
         database_refuses(clean_engine, "public.load_runs", "UPDATE", "NEW.status = 'failed'"),
-        pytest.raises(LoadError, match="404"),
+        pytest.raises(load.LoadOutcomeUnknownError, match="could not be verified"),
     ):
         load_states(clean_engine, "boundaries.states", ["TX"])
 
-    assert events(caplog)[-2:] == ["load_failed", "load_failure_not_recorded"]
-    failed = find(caplog, "load_failed")
-    assert (failed["layer"], failed["state"], bool(failed["exc_info"])) == (
+    assert "load_failed" not in events(caplog)
+    unknown = find(caplog, "load_outcome_unknown")
+    assert (unknown["layer"], unknown["state"], unknown["observed_status"]) == (
         "boundaries.states",
         "TX",
-        True,
+        "running",
     )
+    assert unknown["original_error"]["http_status"] == 404
+    assert unknown["recording_error"]["error_category"] == "database_processing_failure"
+
+
+def test_reconciliation_stays_unknown_while_success_can_still_commit(
+    clean_engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with clean_engine.begin() as connection:
+        run_id = connection.execute(
+            insert(LoadRun)
+            .values(layer="boundaries.states", state="TX", status="running")
+            .returning(LoadRun.id)
+        ).scalar_one()
+
+    def try_record_failure(
+        engine: Engine, run_id: int, *, status: str, error: str | None = None
+    ) -> None:
+        with engine.begin() as connection:
+            connection.execute(text("SET LOCAL lock_timeout = '50ms'"))
+            load.finalize_run(connection, run_id, status=status, error=error)
+
+    monkeypatch.setattr(load, "finish_run", try_record_failure)
+    with clean_engine.begin() as pending:
+        load.finalize_run(pending, run_id, status="succeeded")
+        with pytest.raises(load.LoadOutcomeUnknownError):
+            load.reconcile_failed_run(
+                clean_engine,
+                run_id,
+                RuntimeError("lost reply"),
+                load.log.bind(run_id=run_id),
+                "load_failed",
+            )
+
+    assert "load_failed" not in events(caplog)
+    unknown = find(caplog, "load_outcome_unknown")
+    assert unknown["observed_status"] == "running"
+    assert unknown["recording_error"]["sqlstate"] == "55P03"
+    assert rows(clean_engine, select(LoadRun.status).where(LoadRun.id == run_id)) == [
+        ("succeeded",)
+    ]
+
+
+def test_failed_success_record_rolls_back_the_swap(
+    clean_engine: Engine, provider: Provider
+) -> None:
+    """If writing success fails, the old rows and their view survive the failed load."""
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    states = loaded_table("boundaries.states", "name")
+    view = loaded_table("boundaries.states_tx", "name")
+    with clean_engine.begin() as connection:
+        connection.execute(update(states).values(name="Previously loaded Texas"))
+
+    with (
+        database_refuses(clean_engine, "public.load_runs", "UPDATE", "NEW.status = 'succeeded'"),
+        pytest.raises(LoadsFailedError),
+    ):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+
+    assert rows(clean_engine, select(states.c.name)) == [("Previously loaded Texas",)]
+    assert rows(clean_engine, select(view.c.name)) == [("Previously loaded Texas",)]
+    assert rows(clean_engine, select(LoadRun.status).order_by(LoadRun.id)) == [
+        ("succeeded",),
+        ("failed",),
+    ]
+    assert inspect(clean_engine).get_table_names(schema="staging") == []
+
+
+def test_swap_deadline_bounds_the_advisory_lock_wait(clean_engine: Engine) -> None:
+    layer = "boundaries.states"
+    applied: list[tuple[str, str]] = []
+    with clean_engine.begin() as holder:
+        holder.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
+        with clean_engine.connect() as waiter:
+            waiter.execute(text("SET LOCAL statement_timeout = '2s'"))
+
+            def inspect_timeout(connection, _cursor, statement, _params, _context, _many):
+                if "pg_advisory_xact_lock" in statement:
+                    applied.append(
+                        tuple(
+                            connection.execute(
+                                text(
+                                    "SELECT current_setting('lock_timeout'), "
+                                    "current_setting('statement_timeout')"
+                                )
+                            ).one()
+                        )
+                    )
+
+            event.listen(waiter, "before_cursor_execute", inspect_timeout)
+            token = load.LOAD_DEADLINE.set(time.monotonic() + 0.5)
+            try:
+                with pytest.raises(load.LoadDeadlineError):
+                    load.swap(waiter, layer, "TX", [])
+            finally:
+                load.LOAD_DEADLINE.reset(token)
+
+    assert len(applied) == 1
+    lock, statement = applied[0]
+    assert lock == statement
+    assert lock.endswith("ms")
+    assert 0 < int(lock[:-2]) <= 500
+    assert not inspect(clean_engine).has_table("states", schema="boundaries")
+
+
+def test_progress_recovers_after_database_disconnect(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed progress update leaves the copy running, and a later update can succeed."""
+    engine = create_engine("postgresql+psycopg://unused/db")
+    attempts: list[int | None] = []
+
+    def record(
+        database: Engine, run_ids: list[int], stage: str, done: int | None, total: int | None
+    ) -> None:
+        assert (database, run_ids, stage, total) == (engine, [74], "copying", 100)
+        attempts.append(done)
+        if done != 30:
+            raise OperationalError(None, None, Exception("SSL EOF"), connection_invalidated=True)
+
+    monkeypatch.setattr(load, "record_progress", record)
+    run = load.LayerRun(engine, 74)
+    for done in (10, 20, 30):
+        run.record("copying", done, 100)
+
+    assert attempts == [10, 20, 30]
+    assert events(caplog).count("load_progress_unavailable") == 1
+    assert not run.progress_unavailable
 
 
 def test_load_that_cannot_start_is_logged(
@@ -711,11 +841,13 @@ def test_load_that_cannot_start_is_logged(
         load_states(clean_engine, "boundaries.states", ["TX"])
 
     not_started = find(caplog, "load_not_started")
-    assert (not_started["layer"], not_started["state"], bool(not_started["exc_info"])) == (
+    assert (not_started["layer"], not_started["state"], not_started["error_category"]) == (
         "boundaries.states",
         "TX",
-        True,
+        "database_processing_failure",
     )
+    assert not_started["sqlstate"] == "P0001"
+    assert "exc_info" not in not_started
 
 
 def test_failed_loads_are_listed(clean_engine: Engine, provider: Provider) -> None:
@@ -1074,3 +1206,301 @@ def test_other_errors_keep_only_the_error_lines() -> None:
     )
 
     assert explain_gdal_error(stderr) == "Field 'usps' not found."
+
+
+def test_swap_deadline_bounds_live_table_ddl(clean_engine: Engine, provider: Provider) -> None:
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    layer = "boundaries.states"
+    source = plan_loads(clean_engine, layer, "TX")[0]
+    with clean_engine.begin() as connection:
+        connection.execute(text("CREATE TABLE staging.review_ddl (new_field text)"))
+
+    with clean_engine.begin() as holder:
+        holder.execute(text("LOCK TABLE boundaries.states IN ACCESS SHARE MODE"))
+        with clean_engine.connect() as waiter:
+            waiter.execute(text("SET LOCAL statement_timeout = '3s'"))
+            token = load.LOAD_DEADLINE.set(time.monotonic() + 0.5)
+            try:
+                with pytest.raises(load.LoadDeadlineError):
+                    load.swap(waiter, layer, "TX", [(source, "review_ddl")])
+            finally:
+                load.LOAD_DEADLINE.reset(token)
+
+    assert "new_field" not in {
+        column["name"]
+        for column in inspect(clean_engine).get_columns("states", schema="boundaries")
+    }
+    assert rows(clean_engine, select(loaded_table(layer, "state").c.state)) == [("TX",)]
+
+
+def test_stage_marker_disconnect_does_not_fail_the_load(
+    clean_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_zip(provider.folder, "states", STATES)
+    add_source(clean_engine, layer="boundaries.states", download_url=f"{provider.url}/states.zip")
+    record = load.record_progress
+    stages: list[str] = []
+
+    def record_with_disconnect(
+        engine: Engine, run_ids: Sequence[int], stage: str, done: int | None, total: int | None
+    ) -> None:
+        if done is None and total is None:
+            stages.append(stage)
+            raise OperationalError(None, None, Exception("SSL EOF"), connection_invalidated=True)
+        record(engine, run_ids, stage, done, total)
+
+    monkeypatch.setattr(load, "record_progress", record_with_disconnect)
+    load_states(clean_engine, "boundaries.states", ["TX"])
+
+    assert stages == ["downloading", "copying", "swapping"]
+    assert rows(clean_engine, select(LoadRun.status)) == [("succeeded",)]
+
+
+def test_progress_disconnect_past_deadline_stops_buffered_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    writes: list[int | None] = []
+
+    def disconnect(
+        _engine: Engine, _ids: Sequence[int], _stage: str, done: int | None, _total: int | None
+    ) -> None:
+        nonlocal now
+        writes.append(done)
+        now = 5
+        raise OperationalError(None, None, Exception("SSL EOF"), connection_invalidated=True)
+
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(load, "record_progress", disconnect)
+    token = load.LOAD_DEADLINE.set(5)
+    run = load.LayerRun(create_engine("postgresql+psycopg://unused/db"), 74)
+    try:
+        with pytest.raises(load.LoadDeadlineError):
+            load.read_progress(
+                BytesIO(b"0...10...20..."),
+                lambda done, total: run.record("copying", done, total),
+                5,
+            )
+        with pytest.raises(load.LoadDeadlineError):
+            run.record("copying", 50, 100)
+    finally:
+        load.LOAD_DEADLINE.reset(token)
+    assert writes == [0]
+
+
+def test_progress_drain_checks_deadline_before_reporting_final_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    reported: list[int] = []
+
+    def report(done: int, _total: int | None) -> None:
+        nonlocal now
+        reported.append(done)
+        now = 5
+
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: now))
+    with pytest.raises(load.LoadDeadlineError):
+        load.read_progress(BytesIO(b"0...10"), report, 5)
+    assert reported == [0]
+
+
+@pytest.mark.parametrize("blocker", ["row_lock", "view_lock", "slow_delete"])
+def test_swap_deadline_rolls_back_replacement(
+    clean_engine: Engine, provider: Provider, blocker: str
+) -> None:
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    layer = "boundaries.states"
+    if blocker == "slow_delete":
+        with clean_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE FUNCTION staging.slow_delete() RETURNS trigger LANGUAGE plpgsql "
+                    "AS $$ BEGIN PERFORM pg_sleep(2); RETURN OLD; END $$"
+                )
+            )
+            connection.execute(
+                text(
+                    "CREATE TRIGGER slow_delete BEFORE DELETE ON boundaries.states FOR EACH ROW "
+                    "EXECUTE FUNCTION staging.slow_delete()"
+                )
+            )
+    try:
+        with clean_engine.begin() as holder:
+            if blocker == "view_lock":
+                holder.execute(text("LOCK TABLE boundaries.states_tx IN ACCESS SHARE MODE"))
+            elif blocker == "row_lock":
+                holder.execute(text("SELECT * FROM boundaries.states FOR UPDATE"))
+            with clean_engine.connect() as waiter:
+                waiter.execute(text("SET LOCAL statement_timeout = '3s'"))
+                token = load.LOAD_DEADLINE.set(time.monotonic() + 0.5)
+                try:
+                    with pytest.raises(load.LoadDeadlineError) as raised:
+                        load.swap(waiter, layer, "TX", [])
+                finally:
+                    load.LOAD_DEADLINE.reset(token)
+        if blocker == "slow_delete":
+            cause = raised.value.__cause__
+            assert isinstance(cause, OperationalError)
+            assert getattr(cause.orig, "sqlstate", None) == "57014"
+    finally:
+        if blocker == "slow_delete":
+            with clean_engine.begin() as connection:
+                connection.execute(text("DROP TRIGGER slow_delete ON boundaries.states"))
+                connection.execute(text("DROP FUNCTION staging.slow_delete()"))
+
+    assert rows(clean_engine, select(loaded_table(layer, "state").c.state)) == [("TX",)]
+    assert rows(clean_engine, select(loaded_table("boundaries.states_tx", "state").c.state)) == [
+        ("TX",)
+    ]
+
+
+@pytest.mark.parametrize("server_timeout", [False, True])
+def test_success_update_deadline_rolls_back_rows_view_and_history(
+    clean_engine: Engine,
+    provider: Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    server_timeout: bool,
+) -> None:
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    layer = "boundaries.states"
+    states = loaded_table(layer, "name")
+    view = loaded_table("boundaries.states_tx", "name")
+    with clean_engine.begin() as connection:
+        connection.execute(update(states).values(name="Previously loaded Texas"))
+
+    finalize = load.finalize_run
+    set_timeout = load.set_database_deadline
+    clock = time.monotonic
+    offset = 0.0
+    swapped = False
+    swap = load.swap
+
+    def record_swap(connection, name: str, state: str, staged) -> int:
+        nonlocal swapped
+        count = swap(connection, name, state, staged)
+        swapped = True
+        return count
+
+    def remaining(connection, ends: float) -> None:
+        if swapped and server_timeout:
+            ends = clock() + 0.05
+        set_timeout(connection, ends)
+
+    def stop_during_finalize(connection, run_id: int, **values: Any) -> None:
+        nonlocal offset
+        if values["status"] == "succeeded":
+            if server_timeout:
+                connection.execute(text("SELECT pg_sleep(1)"))
+            finalize(connection, run_id, **values)
+            offset = load.settings.reference_load_timeout
+        else:
+            finalize(connection, run_id, **values)
+
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: clock() + offset))
+    monkeypatch.setattr(load, "set_database_deadline", remaining)
+    monkeypatch.setattr(load, "swap", record_swap)
+    monkeypatch.setattr(load, "finalize_run", stop_during_finalize)
+    with pytest.raises(LoadsFailedError, match="took longer"):
+        load_states(clean_engine, layer, ["TX"])
+
+    assert rows(clean_engine, select(states.c.name)) == [("Previously loaded Texas",)]
+    assert rows(clean_engine, select(view.c.name)) == [("Previously loaded Texas",)]
+    assert rows(clean_engine, select(LoadRun.status).order_by(LoadRun.id)) == [
+        ("succeeded",),
+        ("failed",),
+    ]
+
+
+@pytest.mark.parametrize("confirm_status", [False, True])
+def test_lost_commit_response_uses_persisted_load_outcome(
+    clean_engine: Engine,
+    provider: Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    confirm_status: bool,
+) -> None:
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    layer = "boundaries.states"
+    begin = clean_engine.begin
+    connect = clean_engine.connect
+    finalize = load.finalize_run
+    success_connection: Connection | None = None
+    unavailable = 0
+
+    def mark_success(connection: Connection, run_id: int, **values: Any) -> None:
+        nonlocal success_connection
+        finalize(connection, run_id, **values)
+        if values["status"] == "succeeded":
+            success_connection = connection
+
+    @contextmanager
+    def lose_commit_response() -> Iterator[Connection]:
+        nonlocal unavailable
+        with begin() as connection:
+            yield connection
+        if connection is success_connection:
+            unavailable = 0 if confirm_status else 2
+            raise OperationalError(
+                None, None, Exception("lost commit reply"), connection_invalidated=True
+            )
+
+    def connect_after_commit() -> Connection:
+        nonlocal unavailable
+        if unavailable:
+            unavailable -= 1
+            raise OperationalError(
+                None, None, Exception("no connection"), connection_invalidated=True
+            )
+        return connect()
+
+    monkeypatch.setattr(load, "finalize_run", mark_success)
+    monkeypatch.setattr(clean_engine, "begin", lose_commit_response)
+    monkeypatch.setattr(clean_engine, "connect", connect_after_commit)
+    if confirm_status:
+        load_states(clean_engine, layer, ["TX"])
+        assert "load_success_confirmed" in events(caplog)
+    else:
+        with pytest.raises(load.LoadOutcomeUnknownError, match="could not be verified"):
+            load_states(clean_engine, layer, ["TX"])
+        unknown = find(caplog, "load_outcome_unknown")
+        assert unknown["original_error"]["error_category"] == "database_connectivity_failure"
+        assert unknown["original_error"]["error_location"] != unknown["error_location"]
+
+    assert "load_failed" not in events(caplog)
+    assert rows(clean_engine, select(LoadRun.status)) == [("succeeded",), ("succeeded",)]
+
+
+def test_each_new_column_gets_only_the_remaining_deadline(
+    clean_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = time.monotonic
+    offset = 0.0
+    budgets: list[int] = []
+
+    def observe(connection, _cursor, statement, _params, _context, _many) -> None:
+        nonlocal offset
+        if statement.startswith("ALTER TABLE"):
+            timeout = connection.scalar(text("SELECT current_setting('lock_timeout')"))
+            budgets.append(int(timeout.removesuffix("ms")))
+            offset += 0.3
+
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: clock() + offset))
+    staged = load.Table(
+        "incoming",
+        load.MetaData(),
+        load.Column("first", load.Text),
+        load.Column("second", load.Text),
+    )
+    with clean_engine.begin() as connection:
+        table = load.layer_table(connection, "boundaries.states")
+        event.listen(connection, "before_cursor_execute", observe)
+        try:
+            load.add_columns(connection, table, [staged], clock() + 0.9)
+        finally:
+            event.remove(connection, "before_cursor_execute", observe)
+
+    assert len(budgets) == 2
+    assert 0 < budgets[1] <= budgets[0] - 250

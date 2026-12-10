@@ -678,13 +678,13 @@ export function ReferenceSourcesPage() {
           )}
           {lastCheck && lastCheck.checked_count > 0 && (
             <Text>
-              {lastCheck.updates.length === 0 && "No updates found. "}
+              {lastCheck.updates.length === 0 && "The latest source checks found no updates. "}
               {`Loads checked: ${lastCheck.checked_count}.`}
             </Text>
           )}
           {lastCheck && lastCheck.unchecked_count > 0 && (
             <Text size="sm">
-              {`Loads not checked: ${lastCheck.unchecked_count}. They haven't been checked since they loaded, or have no file to check, such as a service or share.`}
+              {`Loads not checked: ${lastCheck.unchecked_count}. They need a check, or have no file to check, such as a service or share.`}
             </Text>
           )}
           {lastCheck && lastCheck.updates.length > 0 && (

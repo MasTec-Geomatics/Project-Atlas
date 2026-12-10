@@ -17,6 +17,7 @@
 import queue
 import threading
 from collections.abc import Callable, Iterator, Sequence
+from compression.zstd import ZstdError
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -25,7 +26,7 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Engine, and_, func, select
+from sqlalchemy import Engine, and_, false, func, select
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -36,13 +37,18 @@ from src.reference.load import (
     Load,
     LoadAlreadyActiveError,
     LoadError,
+    LoadOutcomeUnknownError,
     LoadsFailedError,
     cancel_run,
     check_link,
     check_sources,
+    current_source_signature,
+    failure_details,
     is_layer_name,
+    latest_successful_loads,
     plan_loads,
     queue_runs,
+    readable_error,
     run_loads,
 )
 from src.reference.models.public import LoadRun, Source, SourceCheck
@@ -359,9 +365,9 @@ class SourceChecksRead(BaseModel):
     Attributes:
         checked_at: When the last check ran, or ``None`` before the first one. Layers may
             have been loaded again since.
-        checked_count: How many layers and states have a check of their newest load.
-        unchecked_count: How many don't: not checked since they loaded, or with no file to
-            check, such as a service or share.
+        checked_count: How many loaded layers and states have a check that still applies.
+        unchecked_count: How many don't: never checked, changed since the check, or with no
+            file to check, such as a service or share.
         updates: The loaded layers with a newer file or an error, by layer and state.
     """
 
@@ -396,8 +402,12 @@ def run_background_loads(
         run_loads(engine, plans, run_ids)
     except LoadsFailedError as error:
         log.warning("background_load_failed", failed=error.failed, total=len(plans))
-    except LoadError, httpx.HTTPError, OSError, SQLAlchemyError:
-        log.exception("background_load_failed", total=len(plans))
+        if error.unknown:
+            log.warning("background_load_outcome_unknown", unknown=error.unknown, total=len(plans))
+    except LoadOutcomeUnknownError as error:
+        log.warning("background_load_outcome_unknown", total=len(plans), **failure_details(error))
+    except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
+        log.error("background_load_failed", total=len(plans), **failure_details(error))
 
 
 def check_layer_and_state(layer: str, state: str | None) -> None:
@@ -724,8 +734,11 @@ def check_source(body: CheckRequest) -> StreamingResponse:
                 progress=report,
             )
             send(CheckEvent(stage="done", result=check_result(checked)))
-        except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError) as error:
-            send(CheckEvent(stage="failed", error=str(error) or repr(error)))
+        except (LoadError, httpx.HTTPError, OSError, SQLAlchemyError, ZstdError) as error:
+            log.warning(
+                "source_check_failed", layer=body.layer, state=body.state, **failure_details(error)
+            )
+            send(CheckEvent(stage="failed", error=readable_error(error)))
 
     return stream_events(run)
 
@@ -760,8 +773,8 @@ def run_source_checks(engine: ReferenceEngine) -> StreamingResponse:
             count = check_sources(engine, progress=report)
             send(SourcesCheckEvent(stage="done", checked=count, total=count))
         except (httpx.HTTPError, OSError, SQLAlchemyError) as error:
-            log.exception("source_checks_failed")
-            send(SourcesCheckEvent(stage="failed", error=str(error) or repr(error)))
+            log.error("source_checks_failed", **failure_details(error))
+            send(SourcesCheckEvent(stage="failed", error=readable_error(error)))
 
     return stream_events(run)
 
@@ -770,60 +783,116 @@ def run_source_checks(engine: ReferenceEngine) -> StreamingResponse:
 def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
     """Read what the last change check found.
 
-    A check counts only for the load it checked. A layer and state loaded again since is
-    left out until it's checked again.
+    A check counts only while it fits the layer and state's newest load and the sources it
+    would load from now. Otherwise it's listed as one to check again, or left out.
 
     Args:
         engine: Engine for the reference database.
 
     Returns:
-        When the last check ran, how many layers and states have their newest load checked
-        and how many don't, and each one whose check found a newer file or an error, with
-        when it was last loaded.
+        When the last check ran, how many loaded layers and states have a check that counts
+        and how many don't, and each one whose newest check found a newer file or an error,
+        with when it was last loaded.
     """
-    loaded = (
-        select(LoadRun.id, LoadRun.layer, LoadRun.state, LoadRun.finished_at)
-        .where(LoadRun.status == "succeeded")
-        .ext(distinct_on(LoadRun.layer, LoadRun.state))
+    newest = (
+        select(SourceCheck)
+        .ext(distinct_on(SourceCheck.layer, SourceCheck.state))
         .order_by(
-            LoadRun.layer,
-            LoadRun.state,
-            func.coalesce(LoadRun.finished_at, LoadRun.started_at).desc(),
-            LoadRun.id.desc(),
+            SourceCheck.layer,
+            SourceCheck.state,
+            SourceCheck.checked_at.desc(),
+            SourceCheck.id.desc(),
         )
         .subquery()
     )
-    last_check = (
-        select(func.max(SourceCheck.checked_at))
-        .where(SourceCheck.load_run_id.is_not(None))
-        .scalar_subquery()
-    )
-    # Each newest load with its own newest check, or with none. One query, so a load or check
-    # that finishes meanwhile can't make the counts, updates, and time disagree.
-    newest = (
+    pulled = latest_successful_loads().subquery()
+    # Read observations and the corresponding installed load in one statement snapshot.
+    query = (
         select(
-            loaded.c.layer,
-            loaded.c.state,
-            loaded.c.finished_at,
-            SourceCheck,
-            last_check.label("last_check"),
+            newest,
+            pulled.c.completed_at.label("last_pulled"),
+            pulled.c.source_version.label("current_version"),
+            pulled.c.loaded_signature,
+            pulled.c.federal_only,
+            current_source_signature(
+                newest.c.layer,
+                newest.c.state,
+                func.coalesce(pulled.c.federal_only, false()),
+                require_file=True,
+            ).label("current_signature"),
         )
-        .outerjoin(SourceCheck, SourceCheck.load_run_id == loaded.c.id)
-        .ext(distinct_on(loaded.c.layer, loaded.c.state))
-        .order_by(
-            loaded.c.layer, loaded.c.state, SourceCheck.checked_at.desc(), SourceCheck.id.desc()
+        # Full, so loads without a check are counted too.
+        .outerjoin(
+            pulled,
+            (newest.c.layer == pulled.c.layer) & (newest.c.state == pulled.c.state),
+            full=True,
         )
+        .order_by(newest.c.layer, newest.c.state)
     )
     with Session(engine) as session:
-        found = session.execute(newest).all()
-    checked = [row for row in found if row.SourceCheck is not None]
+        found = session.execute(query).all()
+    load_count = sum(row.last_pulled is not None for row in found)
+    rows = [
+        row
+        for row in found
+        if row.current_signature is not None
+        # A check without a signature is from an API that always put state sources first.
+        and not (row.federal_only and row.source_signature is None)
+    ]
+    checked_at = max((row.checked_at for row in rows), default=None)
+    checked_count = 0
+    updates = []
+    for row in rows:
+        outdated = False
+        problem = row.error
+        observed_version_is_installed = (
+            row.source_signature is not None
+            and row.source_signature == row.loaded_signature
+            and row.source_version is not None
+            and row.source_version == row.current_version
+        )
+        available = row.update_available and not observed_version_is_installed
+        if row.source_signature is not None and row.source_signature != row.current_signature:
+            available = False
+            outdated = True
+            problem = (
+                "The source settings changed after this check started. Check for updates again."
+            )
+        elif (
+            problem is None
+            and row.source_signature is not None
+            and row.loaded_signature not in (None, row.source_signature)
+        ):
+            available = True
+        elif (
+            problem is None
+            and row.source_signature is not None
+            and row.loaded_signature is None
+            and not available
+        ):
+            problem = "The installed source settings are unverified. Reload to confirm."
+        elif problem is None and row.last_pulled is not None and row.checked_at < row.last_pulled:
+            same_version = (
+                row.source_signature is not None
+                and row.source_signature == row.loaded_signature
+                and row.installed_version is not None
+                and row.installed_version == row.current_version
+            )
+            if not same_version:
+                available = False
+                if not observed_version_is_installed:
+                    outdated = True
+                    problem = "This check predates the latest load. Check for updates again."
+        checked_count += row.last_pulled is not None and not outdated
+        if available or problem is not None:
+            updates.append(
+                SourceUpdateRead(
+                    layer=row.layer, state=row.state, last_pulled=row.last_pulled, error=problem
+                )
+            )
     return SourceChecksRead(
-        checked_at=found[0].last_check if found else None,
-        checked_count=len(checked),
-        unchecked_count=len(found) - len(checked),
-        updates=[
-            SourceUpdateRead(layer=layer, state=state, last_pulled=last_pulled, error=check.error)
-            for layer, state, last_pulled, check, _ in checked
-            if check.update_available or check.error is not None
-        ],
+        checked_at=checked_at,
+        checked_count=checked_count,
+        unchecked_count=load_count - checked_count,
+        updates=updates,
     )
