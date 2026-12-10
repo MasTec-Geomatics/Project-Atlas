@@ -360,7 +360,7 @@ def test_check_planned_for_the_old_mode_does_not_hide_a_newer_result(
 def test_failed_check_counts_only_for_the_load_before_it(
     api_engine: Engine, provider: Provider
 ) -> None:
-    """After a reload, a check that failed before it no longer counts as checked."""
+    """After a reload, a check that failed before it asks for a new one."""
     load_wetlands(api_engine, provider, ["TX"])
     (provider.folder / "wetlands.zip").unlink()
     assert load.check_sources(api_engine) == 1
@@ -372,6 +372,8 @@ def test_failed_check_counts_only_for_the_load_before_it(
 
     after = client.get(f"{URL}/checks").json()
     assert (after["checked_count"], after["unchecked_count"]) == (0, 1)
+    [outdated] = after["updates"]
+    assert "predates the latest load" in outdated["error"]
 
 
 def test_update_says_whether_the_load_was_federal_only(

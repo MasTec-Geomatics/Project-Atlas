@@ -1,4 +1,5 @@
 import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { addWetlandsAndStates, clearReference, waitForLoadsToFinish } from "@/test/reference";
@@ -68,5 +69,21 @@ describe("/admin/reference/sources updates", () => {
 
     expect(await screen.findByText(/Newer file available/)).toBeInTheDocument();
     expect(screen.getByText(/Loaded from federal sources only\./)).toBeInTheDocument();
+  });
+
+  it("updates the counts after a source is edited on the page", async () => {
+    await loadWetlands();
+    const check = await fetch("/api/v1/reference/sources/checks", { method: "POST" });
+    await check.text();
+    const user = userEvent.setup();
+    renderRoute("/admin/reference/sources");
+    expect(await screen.findByText(/Loads checked: 1\./)).toBeInTheDocument();
+
+    await user.click(await screen.findByRole("button", { name: /Edit.*wetlands/i }));
+    await user.click(await screen.findByLabelText("Enabled"));
+    await user.click(await screen.findByRole("button", { name: "Save" }));
+
+    expect(await screen.findByText(/Loads not checked: 1\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Loads checked/)).not.toBeInTheDocument();
   });
 });

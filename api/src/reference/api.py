@@ -475,6 +475,10 @@ def list_layers(engine: ReferenceEngine) -> list[LayerRead]:
     return layers
 
 
+# Shown for a check whose answer may not fit a load that finished after it.
+PREDATES_LOAD = "This check predates the latest load. Check for updates again."
+
+
 @router.get("/loads")
 def list_loads(engine: ReferenceEngine) -> list[LoadRead]:
     """List the last load of each layer and state, federal-only and not.
@@ -877,7 +881,7 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
             and row.checked_at < row.last_pulled
             and (row.error is not None or row.loaded_signature is None)
         )
-        problem = row.error
+        problem = PREDATES_LOAD if outdated and row.error is not None else row.error
         observed_version_is_installed = (
             row.source_signature is not None
             and row.source_signature == row.loaded_signature
@@ -915,7 +919,7 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
                 available = False
                 if not observed_version_is_installed:
                     outdated = True
-                    problem = "This check predates the latest load. Check for updates again."
+                    problem = PREDATES_LOAD
         checked_count += row.last_pulled is not None and not outdated
         if available or problem is not None:
             updates.append(

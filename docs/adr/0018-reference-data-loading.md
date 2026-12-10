@@ -1,6 +1,6 @@
 # 0018. Reference Data Loading
 
-**Status:** Accepted **Date:** 2026-11-12 **Updated:** 2026-12-09
+**Status:** Accepted **Date:** 2026-11-12 **Updated:** 2026-12-10
 
 ## Context
 
@@ -62,6 +62,8 @@ sources are never used, so every state's rows come from the same provider.
 - An API from before `federal_only` ignores it and uses state sources. Don't send federal-only loads while one is still
   serving requests (see [Upgrading From or Rolling Back to an Older API](#upgrading-from-or-rolling-back-to-an-older-api)).
 - The page's all-states row shows only federal-only loads. Other loads in progress are listed under it.
+  `GET /api/v1/reference/loads` returns the newest load of each kind for a layer and state, so loading a state from its
+  own source doesn't hide how its federal-only load ended.
 - Picking states one by one still uses the state source first.
 
 **It replaces data loaded from state sources.** A load replaces all of a state's rows in the layer, whichever source they
@@ -140,7 +142,9 @@ the federal sources only. When results are read, they're compared with the newes
 - After a source is edited, or a state switches between its own source and the federal one, the old result asks for a new
   check instead of reporting an update. An earlier result for the same settings and file version applies again.
 - A load from before fingerprints were recorded is shown as unverified until it's loaded again.
-- A load whose file source is disabled or removed has no result.
+- A load with no enabled file source left to check has no result. If a state source is disabled and a federal file source
+  takes over, the old result asks for a new check.
+- A check that failed before the latest load asks for a new one.
 - When two checks overlap, the one that asked the source later counts. A check of other source settings never hides one
   of the current settings.
 
@@ -154,8 +158,9 @@ The admin page shows how many loads have a result that still applies, and how ma
 An API from before `federal_only` differs in two ways that matter here:
 
 - It checks every state against its own source first, so its update results are wrong for states loaded federal-only.
-- Before #123, it commits a swap and the load's outcome separately. If it stops or loses the database in between, the load is recorded
-  as `failed` although its rows were replaced. `public.load_runs` then describes rows that are no longer there.
+- Before #123, it commits a swap and the load's outcome separately. If it stops or loses the database in between, the
+  load is recorded as `failed` although its rows were replaced. `public.load_runs` then describes rows that are no
+  longer there.
 
 To roll back:
 
@@ -163,8 +168,8 @@ To roll back:
   `public.load_runs` keeps which loads were federal-only.
 - **Don't start any loads** while the older API is serving, federal-only or not.
 - **Pause change checks** while the older API is serving: stop the weekly check, and don't use **Check for updates** or
-  act on its results. For federal-only loads, the newer API doesn't use a check the older
-  one made against a state source.
+  act on its results. For federal-only loads, the newer API doesn't use a check the older one made against a state
+  source.
 
 Before trusting update results, the first time the newer API is deployed and each time after a rollback:
 
@@ -196,9 +201,9 @@ Before trusting update results, the first time the newer API is deployed and eac
 4. Start the newer API and deploy the matching web app. Reload any admin page that was already open: an older page sends
    **All states** without `federal_only`, which uses state sources.
 5. Note the newest run, with `SELECT max(id) FROM public.load_runs;`. Then load every pair on the list again, and only
-   those. To use the state source first, pick the state on the admin page.
-   To use only federal sources, send the pair to `POST /api/v1/reference/loads`. Don't use **All states (Federal only)**
-   for this: it also replaces the layer's other states, including ones meant to keep state data.
+   those. To use the state source first, pick the state on the admin page. To use only federal sources, send the pair to
+   `POST /api/v1/reference/loads`. Don't use **All states (Federal only)** for this: it also replaces the layer's other
+   states, including ones meant to keep state data.
 
    ```json
    [{ "layer": "hydro.wetlands", "state": "TX", "federal_only": true }]

@@ -619,7 +619,11 @@ export function ReferenceSourcesPage() {
 
   async function saved() {
     setEditing(null);
-    await queryClient.invalidateQueries({ queryKey: getReferenceListSourcesQueryKey() });
+    // A source's settings decide which check results still apply.
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: getReferenceListSourcesQueryKey() }),
+      queryClient.invalidateQueries({ queryKey: getReferenceListSourceChecksQueryKey() }),
+    ]);
   }
 
   return (

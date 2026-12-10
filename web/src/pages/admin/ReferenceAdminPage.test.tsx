@@ -174,6 +174,69 @@ describe("/admin/reference all states", () => {
     await user.click(await screen.findByRole("button", { name: "Cancel load" }));
   });
 
+  it("keeps a state's federal result after loading that state from this page", async () => {
+    // The provider sends this file slowly, so each load runs until it's canceled.
+    const slow = `${providerUrl}/slow/wetlands.zip`;
+    await clearReference();
+    await addSource({ layer: "hydro.wetlands", download_url: slow });
+    await addSource({ layer: "hydro.wetlands", state: "TX", download_url: slow });
+    const user = userEvent.setup();
+    await fetch(LOADS_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(
+        ["LA", "TX"].map((state) => ({ layer: "hydro.wetlands", state, federal_only: true })),
+      ),
+    });
+    renderRoute(PAGE_URL);
+    await user.click(await screen.findByRole("button", { name: "Cancel wetlands for TX" }));
+    await user.click(await screen.findByRole("button", { name: "Cancel load" }));
+    expect(await screen.findByText("canceled", {}, { timeout: 8000 })).toBeInTheDocument();
+
+    await load("Load wetlands for TX");
+    await pickState(ALL_STATES);
+
+    // Louisiana is still loading, and Texas's federal load still counts as done.
+    expect(await screen.findByText("1 of 2 states done")).toBeInTheDocument();
+    expect(await screen.findByRole("table", { name: "Other loads" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel all" }));
+    await user.click(await screen.findByRole("button", { name: "Cancel loads" }));
+    expect(
+      await screen.findByText("0 succeeded, 0 failed, 2 canceled", {}, { timeout: 8000 }),
+    ).toBeInTheDocument();
+  }, 30_000);
+
+  it("shows a state's newest load even when the page never saw it running", async () => {
+    // Louisiana's load runs until it's canceled, so the page keeps its results.
+    await clearReference();
+    await addSource({
+      layer: "hydro.wetlands",
+      download_url: `${providerUrl}/slow/wetlands.zip`,
+    });
+    await addSource({ layer: "hydro.wetlands", state: "TX" });
+    const start = (states: string[], federalOnly: boolean) =>
+      fetch(LOADS_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          states.map((state) => ({ layer: "hydro.wetlands", state, federal_only: federalOnly })),
+        ),
+      });
+    const user = userEvent.setup();
+    await start(["LA", "TX"], true);
+    renderRoute(PAGE_URL);
+    await user.click(await screen.findByRole("button", { name: "Cancel wetlands for TX" }));
+    await user.click(await screen.findByRole("button", { name: "Cancel load" }));
+    expect(await screen.findByText("canceled", {}, { timeout: 8000 })).toBeInTheDocument();
+
+    expect((await start(["TX"], false)).status).toBe(202);
+
+    expect(await screen.findByText("succeeded", {}, { timeout: 6000 })).toBeInTheDocument();
+    expect(screen.queryByText("canceled")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel all" }));
+    await user.click(await screen.findByRole("button", { name: /^Cancel loads?$/ }));
+  }, 30_000);
+
   it("says why when the layers can't be read", async () => {
     const send = globalThis.fetch;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) =>
