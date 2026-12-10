@@ -794,29 +794,32 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
         and how many don't, and each one whose newest check found a newer file or an error,
         with when it was last loaded.
     """
-    newest = (
+    # The newest check of each set of source settings a layer and state was checked with.
+    checks = (
         select(SourceCheck)
-        .ext(distinct_on(SourceCheck.layer, SourceCheck.state))
+        .ext(distinct_on(SourceCheck.layer, SourceCheck.state, SourceCheck.source_signature))
         .order_by(
             SourceCheck.layer,
             SourceCheck.state,
+            SourceCheck.source_signature,
             SourceCheck.checked_at.desc(),
             SourceCheck.id.desc(),
         )
         .subquery()
     )
     pulled = latest_successful_loads().subquery()
-    # Read observations and the corresponding installed load in one statement snapshot.
-    query = (
+    compared = (
         select(
-            newest,
+            checks,
+            func.coalesce(checks.c.layer, pulled.c.layer).label("pair_layer"),
+            func.coalesce(checks.c.state, pulled.c.state).label("pair_state"),
             pulled.c.completed_at.label("last_pulled"),
             pulled.c.source_version.label("current_version"),
             pulled.c.loaded_signature,
             pulled.c.federal_only,
             current_source_signature(
-                newest.c.layer,
-                newest.c.state,
+                checks.c.layer,
+                checks.c.state,
                 func.coalesce(pulled.c.federal_only, false()),
                 require_file=True,
             ).label("current_signature"),
@@ -824,10 +827,24 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
         # Full, so loads without a check are counted too.
         .outerjoin(
             pulled,
-            (newest.c.layer == pulled.c.layer) & (newest.c.state == pulled.c.state),
+            (checks.c.layer == pulled.c.layer) & (checks.c.state == pulled.c.state),
             full=True,
         )
-        .order_by(newest.c.layer, newest.c.state)
+        .subquery()
+    )
+    # One check per layer and state: the newest of the current settings, or else the newest.
+    # Read observations and the corresponding installed load in one statement snapshot.
+    fits = func.coalesce(compared.c.source_signature == compared.c.current_signature, false())
+    query = (
+        select(compared)
+        .ext(distinct_on(compared.c.pair_layer, compared.c.pair_state))
+        .order_by(
+            compared.c.pair_layer,
+            compared.c.pair_state,
+            fits.desc(),
+            compared.c.checked_at.desc(),
+            compared.c.id.desc(),
+        )
     )
     with Session(engine) as session:
         found = session.execute(query).all()
@@ -843,7 +860,12 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
     checked_count = 0
     updates = []
     for row in rows:
-        outdated = False
+        # A failed check, or one of an unverified load, says nothing about a later load.
+        outdated = (
+            row.last_pulled is not None
+            and row.checked_at < row.last_pulled
+            and (row.error is not None or row.loaded_signature is None)
+        )
         problem = row.error
         observed_version_is_installed = (
             row.source_signature is not None

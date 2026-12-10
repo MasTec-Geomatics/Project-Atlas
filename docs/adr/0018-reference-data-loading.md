@@ -138,10 +138,11 @@ Each load and each result records a fingerprint of the source settings it used. 
 the federal sources only. When results are read, they're compared with the newest load and the current sources, so:
 
 - After a source is edited, or a state switches between its own source and the federal one, the old result asks for a new
-  check instead of reporting an update.
+  check instead of reporting an update. An earlier result for the same settings and file version applies again.
 - A load from before fingerprints were recorded is shown as unverified until it's loaded again.
 - A load whose file source is disabled or removed has no result.
-- When two checks overlap, the one that asked the source later counts.
+- When two checks overlap, the one that asked the source later counts. A check of other source settings never hides one
+  of the current settings.
 
 The admin page shows how many loads have a result that still applies, and how many need a check or have no file to check.
 
@@ -191,7 +192,8 @@ Before trusting update results, the first time the newer API is deployed and eac
    without them the newer API starts but can't list or start loads. After an API-only rollback there are none to apply.
 4. Start the newer API and deploy the matching web app. Reload any admin page that was already open: an older page sends
    **All states** without `federal_only`, which uses state sources.
-5. Load every pair on the list again, and only those. To use the state source first, pick the state on the admin page.
+5. Note the newest run, with `SELECT max(id) FROM public.load_runs;`. Then load every pair on the list again, and only
+   those. To use the state source first, pick the state on the admin page.
    To use only federal sources, send the pair to `POST /api/v1/reference/loads`. Don't use **All states (Federal only)**
    for this: it also replaces the layer's other states, including ones meant to keep state data.
 
@@ -199,11 +201,14 @@ Before trusting update results, the first time the newer API is deployed and eac
    [{ "layer": "hydro.wetlands", "state": "TX", "federal_only": true }]
    ```
 
-6. Make sure each pair's newest load succeeded and has the `federal_only` value you meant:
+6. Once the loads end, list the ones started since, with the id from step 5 as `:newest_id`. Every pair on the list must
+   be there, `succeeded`, with the `federal_only` value you meant. If one is missing, its request never arrived; send it
+   again:
 
    ```sql
    SELECT DISTINCT ON (layer, state) layer, state, status, federal_only
    FROM public.load_runs
+   WHERE id > :newest_id
    ORDER BY layer, state, id DESC;
    ```
 
