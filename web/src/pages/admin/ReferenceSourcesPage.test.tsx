@@ -24,6 +24,11 @@ beforeEach(async () => {
 describe("/admin/reference/sources updates", () => {
   it("says there are no updates only while the newest load has been checked", async () => {
     await loadWetlands();
+    const unchecked = renderRoute("/admin/reference/sources");
+    expect(await screen.findByText("Not checked for updates yet")).toBeInTheDocument();
+    expect(screen.getByText(/Loads not checked: 1\./)).toBeInTheDocument();
+    unchecked.unmount();
+
     const check = await fetch("/api/v1/reference/sources/checks", { method: "POST" });
     await check.text();
     const page = renderRoute("/admin/reference/sources");

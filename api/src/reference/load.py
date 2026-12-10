@@ -2249,7 +2249,12 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
         select(LoadRun)
         .where(LoadRun.status == "succeeded")
         .ext(distinct_on(LoadRun.layer, LoadRun.state))
-        .order_by(LoadRun.layer, LoadRun.state, LoadRun.started_at.desc())
+        .order_by(
+            LoadRun.layer,
+            LoadRun.state,
+            func.coalesce(LoadRun.finished_at, LoadRun.started_at).desc(),
+            LoadRun.id.desc(),
+        )
     )
     with Session(engine) as session:
         loaded = list(session.scalars(query))

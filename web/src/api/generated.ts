@@ -216,8 +216,8 @@ export interface SourceUpdateRead {
  *     checked_at: When the last check ran, or ``None`` before the first one. Layers may
  *         have been loaded again since.
  *     checked_count: How many layers and states have a check of their newest load.
- *     unchecked_count: How many don't: loaded since the last check, or loaded only from
- *         services or shares, which can't be checked.
+ *     unchecked_count: How many don't: not checked since they loaded, or with no file to
+ *         check, such as a service or share.
  *     updates: The loaded layers with a newer file or an error, by layer and state.
  */
 export interface SourceChecksRead {

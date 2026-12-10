@@ -358,8 +358,8 @@ class SourceChecksRead(BaseModel):
         checked_at: When the last check ran, or ``None`` before the first one. Layers may
             have been loaded again since.
         checked_count: How many layers and states have a check of their newest load.
-        unchecked_count: How many don't: loaded since the last check, or loaded only from
-            services or shares, which can't be checked.
+        unchecked_count: How many don't: not checked since they loaded, or with no file to
+            check, such as a service or share.
         updates: The loaded layers with a newer file or an error, by layer and state.
     """
 
@@ -511,13 +511,13 @@ def start_loads(
             already has a queued or running load, or is asked for both with and without
             ``federal_only``. Nothing is started when any pair has a problem.
     """
-    pairs: dict[tuple[str, str], bool] = {}
-    problems: list[str] = []
-    for item in body:
-        if pairs.setdefault((item.layer, item.state), item.federal_only) != item.federal_only:
-            problems.append(
-                f"{item.layer} in {item.state} is asked for both with and without federal_only"
-            )
+    pairs = {(item.layer, item.state): item.federal_only for item in body}
+    asked = dict.fromkeys((item.layer, item.state, item.federal_only) for item in body)
+    problems = [
+        f"{layer} in {state} is asked for both with and without federal_only"
+        for layer, state in pairs
+        if (layer, state, True) in asked and (layer, state, False) in asked
+    ]
     plans: list[list[Load]] = []
 
     # One snapshot of the sources for every pair, so a source edited meanwhile can't give some
@@ -783,7 +783,12 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
         select(LoadRun.id, LoadRun.layer, LoadRun.state, LoadRun.finished_at)
         .where(LoadRun.status == "succeeded")
         .ext(distinct_on(LoadRun.layer, LoadRun.state))
-        .order_by(LoadRun.layer, LoadRun.state, LoadRun.started_at.desc())
+        .order_by(
+            LoadRun.layer,
+            LoadRun.state,
+            func.coalesce(LoadRun.finished_at, LoadRun.started_at).desc(),
+            LoadRun.id.desc(),
+        )
         .subquery()
     )
     last_check = (
@@ -803,7 +808,9 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
         )
         .outerjoin(SourceCheck, SourceCheck.load_run_id == loaded.c.id)
         .ext(distinct_on(loaded.c.layer, loaded.c.state))
-        .order_by(loaded.c.layer, loaded.c.state, SourceCheck.checked_at.desc())
+        .order_by(
+            loaded.c.layer, loaded.c.state, SourceCheck.checked_at.desc(), SourceCheck.id.desc()
+        )
     )
     with Session(engine) as session:
         found = session.execute(newest).all()

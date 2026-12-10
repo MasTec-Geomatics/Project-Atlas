@@ -34,6 +34,6 @@ def downgrade() -> None:
     """Downgrade schema.
 
     This loses which loads were federal-only, and upgrading again doesn't bring it back.
-    Save them first (ADR 0018, Rolling Back).
+    Save them first (ADR 0018, Downgrading the Schema).
     """
     op.drop_column("load_runs", "federal_only", schema="public")

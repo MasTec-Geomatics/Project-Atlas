@@ -60,7 +60,7 @@ sources are never used, so every state's rows come from the same provider.
 - Every pair in a request is planned from one snapshot of `public.sources`, so a source edited meanwhile can't give some
   states the old link and others the new one.
 - An API from before `federal_only` ignores it and uses state sources. Don't send federal-only loads while one is still
-  serving requests, during an upgrade or a rollback.
+  serving requests (see [Upgrading From or Rolling Back to an Older API](#upgrading-from-or-rolling-back-to-an-older-api)).
 - Picking states one by one still uses the state source first.
 
 **It replaces data loaded from state sources.** A load replaces all of a state's rows in the layer, whichever source they
@@ -133,20 +133,52 @@ runs weekly and records the result in `public.source_checks`. A check never star
 
 Each result records the load it checked and counts only for that load. Once the layer is loaded again for the state, the
 result is no longer shown, even if the check was running during the load. The new load has no result until the next
-check, and never gets one if its sources are all services or shares. The admin page shows how many loads were checked
+check, and never gets one if it has no file source. The admin page shows how many loads were checked
 and how many weren't.
 
-### Rolling Back
+### Upgrading From or Rolling Back to an Older API
 
-An API from before `federal_only` checks every state against its own source first, so its update results are wrong for
-states loaded federal-only.
+An API from before `federal_only` differs in two ways that matter here:
+
+- It checks every state against its own source first, so its update results are wrong for states loaded federal-only.
+- It commits a swap and the load's outcome separately. If it stops or loses the database in between, the load is recorded
+  as `failed` although its rows were replaced. `public.load_runs` then describes rows that are no longer there.
+
+To roll back:
 
 - **Roll back the API only.** Leave the reference migrations in place; the older API works with them, and
   `public.load_runs` keeps which loads were federal-only.
+- **Don't start any loads** while the older API is serving, federal-only or not.
 - **Pause change checks** while the older API is serving: stop the weekly check, and don't use **Check for updates** or
-  act on its results. The newer API ignores checks the older one recorded. After upgrading again, run a check.
-- **If the schema has to be downgraded** below `7d1e5c0a9b42`, save the federal-only loads first. The downgrade drops the
-  column, and upgrading again marks every load as not federal-only.
+  act on its results. The newer API ignores checks the older one recorded.
+
+Before trusting update results, the first time the newer API is deployed and each time after a rollback:
+
+1. Wait for loads to end and stop every older API process.
+2. List each layer and state whose last load by an older API may have replaced its rows without recording it. Run this
+   before the newer API starts any loads:
+
+   ```sql
+   SELECT DISTINCT unsure.layer, unsure.state
+   FROM public.load_runs AS unsure
+   WHERE unsure.status IN ('queued', 'running', 'failed')
+     AND NOT EXISTS (
+       SELECT 1 FROM public.load_runs AS later
+       WHERE later.layer = unsure.layer AND later.state = unsure.state
+         AND later.status = 'succeeded' AND later.id > unsure.id
+     )
+   ORDER BY unsure.layer, unsure.state;
+   ```
+
+   Most of these failed before the swap and are unchanged, but the records can't tell which.
+3. Start the newer API and load every pair on the list again, the way it should be loaded: on its own for the state
+   source, or with **All states (Federal only)**. Until a pair loads successfully, don't trust its update result.
+4. Run a check, and start the weekly check again.
+
+### Downgrading the Schema
+
+Avoid this; the older API doesn't need it. Downgrading below `7d1e5c0a9b42` drops which loads were federal-only, and
+upgrading again marks every load as not federal-only, so the list has to be saved and put back.
 
 To downgrade:
 
@@ -164,7 +196,7 @@ To downgrade:
    CREATE TABLE public.federal_only_runs AS SELECT id FROM public.load_runs WHERE federal_only;
    ```
 
-4. Start the older API. Keep change checks paused.
+4. Start the older API. Keep loads and change checks paused, as in any rollback.
 
 To upgrade again:
 
@@ -182,7 +214,7 @@ To upgrade again:
    LEFT JOIN public.load_runs AS run USING (id) WHERE run.federal_only IS NOT TRUE;
    ```
 
-4. Drop `public.federal_only_runs`, start the new API, run a check, and start the weekly check again.
+4. Drop `public.federal_only_runs`. Then follow the steps above from step 2, before trusting update results.
 
 If the list wasn't saved, load the affected layers again. Until then their update results can't be trusted.
 
