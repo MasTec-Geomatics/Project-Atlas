@@ -335,3 +335,66 @@ def test_updates_from_the_last_check(api_engine: Engine) -> None:
 def test_no_checks_yet(api_engine: Engine) -> None:
     """Before the first check, there's no check time and nothing to list."""
     assert client.get(f"{URL}/checks").json() == {"checked_at": None, "updates": []}
+
+
+@pytest.mark.parametrize("loaded_during_probe", [False, True])
+def test_probe_compares_against_load_completed_during_scan(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, *, loaded_during_probe: bool
+) -> None:
+    layer = "hydro.wetlands"
+    add_source(api_engine, layer=layer, download_url="https://example.test/wetlands.zip")
+
+    def add_success(version: str, day: int) -> None:
+        at = datetime(2026, 12, day, tzinfo=UTC)
+        with api_engine.begin() as connection:
+            connection.execute(
+                insert(LoadRun).values(
+                    layer=layer,
+                    state="TX",
+                    status="succeeded",
+                    source_version=version,
+                    started_at=at,
+                    finished_at=at,
+                )
+            )
+
+    add_success('"v1"', 1)
+
+    def observe(_url: str, _retry_until: float) -> tuple[str, None]:
+        if loaded_during_probe:
+            add_success('"v2"', 2)
+        return '"v2"', None
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 1
+    assert bool(client.get(f"{URL}/checks").json()["updates"]) is not loaded_during_probe
+
+
+def test_delayed_scan_publication_keeps_newer_observation_visible(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for layer in ("boundaries.states", "hydro.wetlands"):
+        add_source(api_engine, layer=layer, download_url=f"https://example.test/{layer}.zip")
+        with api_engine.begin() as connection:
+            connection.execute(
+                insert(LoadRun).values(
+                    layer=layer, state="TX", status="succeeded", source_version='"v1"'
+                )
+            )
+
+    nested = False
+
+    def observe(url: str, _retry_until: float) -> tuple[str, None]:
+        nonlocal nested
+        if "boundaries.states" in url:
+            return ('"v2"' if nested else '"v1"'), None
+        if not nested:
+            nested = True
+            assert load.check_sources(api_engine) == 2
+        return '"v1"', None
+
+    monkeypatch.setattr(load, "current_version", observe)
+    assert load.check_sources(api_engine) == 2
+    assert [row["layer"] for row in client.get(f"{URL}/checks").json()["updates"]] == [
+        "boundaries.states"
+    ]

@@ -1106,3 +1106,51 @@ def test_other_errors_keep_only_the_error_lines() -> None:
     )
 
     assert explain_gdal_error(stderr) == "Field 'usps' not found."
+
+
+def test_swap_deadline_bounds_live_table_ddl(clean_engine: Engine, provider: Provider) -> None:
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    layer = "boundaries.states"
+    source = plan_loads(clean_engine, layer, "TX")[0]
+    with clean_engine.begin() as connection:
+        connection.execute(text("CREATE TABLE staging.review_ddl (new_field text)"))
+
+    with clean_engine.begin() as holder:
+        holder.execute(text("LOCK TABLE boundaries.states IN ACCESS SHARE MODE"))
+        with clean_engine.connect() as waiter:
+            waiter.execute(text("SET LOCAL statement_timeout = '3s'"))
+            token = load.LOAD_DEADLINE.set(time.monotonic() + 0.5)
+            try:
+                with pytest.raises(load.LoadDeadlineError):
+                    load.swap(waiter, layer, "TX", [(source, "review_ddl")])
+            finally:
+                load.LOAD_DEADLINE.reset(token)
+
+    assert "new_field" not in {
+        column["name"]
+        for column in inspect(clean_engine).get_columns("states", schema="boundaries")
+    }
+    assert rows(clean_engine, select(loaded_table(layer, "state").c.state)) == [("TX",)]
+
+
+def test_stage_marker_disconnect_does_not_fail_the_load(
+    clean_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_zip(provider.folder, "states", STATES)
+    add_source(clean_engine, layer="boundaries.states", download_url=f"{provider.url}/states.zip")
+    record = load.record_progress
+    stages: list[str] = []
+
+    def record_with_disconnect(
+        engine: Engine, run_ids: Sequence[int], stage: str, done: int | None, total: int | None
+    ) -> None:
+        if done is None and total is None:
+            stages.append(stage)
+            raise OperationalError(None, None, Exception("SSL EOF"), connection_invalidated=True)
+        record(engine, run_ids, stage, done, total)
+
+    monkeypatch.setattr(load, "record_progress", record_with_disconnect)
+    load_states(clean_engine, "boundaries.states", ["TX"])
+
+    assert stages == ["downloading", "copying", "swapping"]
+    assert rows(clean_engine, select(LoadRun.status)) == [("succeeded",)]

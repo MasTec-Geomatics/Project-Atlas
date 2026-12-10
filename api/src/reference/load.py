@@ -120,6 +120,7 @@ STAGING_SCHEMA = "staging"
 # Connect and read timeouts. Read is per chunk, so large downloads are not cut off. A
 # server that keeps sending a little at a time is stopped by the load's deadline instead.
 DOWNLOAD_TIMEOUT_SECONDS = 60.0
+FILE_REQUEST_HEADERS = {"Accept-Encoding": "identity"}
 DOWNLOAD_ATTEMPTS = 4
 MAX_RETRY_DELAY = 120
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
@@ -966,7 +967,7 @@ class LayerRun:
                     self.stage_dataset(county_load, county_dataset)
             return
         if source.access_type == "file":
-            set_stage(self.engine, [self.run_id], "downloading")
+            self.record("downloading", None, None)
             self.downloaded.append((source.url, source.url))
         dataset_path, version = open_dataset(source, source_dir, self.record)
         self.versions.append(version or "")
@@ -979,7 +980,7 @@ class LayerRun:
             source: The load the dataset belongs to.
             dataset_path: The dataset path or service address.
         """
-        set_stage(self.engine, [self.run_id], "copying")
+        self.record("copying", None, None)
         layer_name = source.layer.replace(".", "_")
         staged_name = f"{layer_name}_{source.state.lower()}_{self.run_id}_{len(self.staged)}"
         extent = state_extent(self.engine, [source.state]) if source.clip_to_state else None
@@ -1069,7 +1070,7 @@ def run_layer_until_deadline(
         with RUNNING_LOADS_LOCK:
             check_load_deadline(deadline())
             RUNNING_LOADS.pop(run_id, None)
-        set_stage(engine, [run.run_id], "swapping")
+        run.record("swapping", None, None)
         source_version = "; ".join(run.versions) or None
         with engine.begin() as connection:
             rows_loaded = swap(connection, layer, state, run.staged)
@@ -1305,12 +1306,25 @@ def valid_zip(path: Path, ends: float) -> bool:
     return True
 
 
+# Accessed under the download's per-link lock. Restarted workers validate old files.
+VALIDATED_ZIPS: dict[Path, tuple[int, int, int, int, int]] = {}
+
+
+def zip_identity(path: Path) -> tuple[int, int, int, int, int]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def reusable_download(key: str, kept: Path, expect_zip: bool, ends: float) -> bool:
     if not kept.exists():
         return False
-    if expect_zip and not valid_zip(kept, ends):
-        delete_download(key)
-        return False
+    if expect_zip:
+        identity = zip_identity(kept)
+        if VALIDATED_ZIPS.get(kept) != identity:
+            if not valid_zip(kept, ends) or identity != zip_identity(kept):
+                delete_download(key)
+                return False
+            VALIDATED_ZIPS[kept] = identity
     return True
 
 
@@ -1340,9 +1354,17 @@ def keep_download(
                 "The provider did not return a valid ZIP archive.",
                 category="invalid_source_response",
             )
-        if version_file is not None:
-            version_file.write_text(result or "")
-        unfinished.replace(kept)
+        try:
+            if version_file is not None:
+                version_file.write_text(result or "")
+            check_load_deadline(ends)
+            unfinished.replace(kept)
+        except BaseException:
+            if version_file is not None:
+                version_file.unlink(missing_ok=True)
+            raise
+        if expect_zip:
+            VALIDATED_ZIPS[kept] = zip_identity(kept)
         return result
     finally:
         unfinished.unlink(missing_ok=True)
@@ -1476,7 +1498,7 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
                 client.stream(
                     "GET",
                     url,
-                    headers={"Accept-Encoding": "identity"},
+                    headers=FILE_REQUEST_HEADERS,
                     extensions={"trace": stopper.trace},
                 ) as response,
             ):
@@ -1571,6 +1593,21 @@ class DownloadStopper:
                     opened.shutdown(socket.SHUT_RDWR)
 
 
+def check_file_response(response: httpx.Response) -> None:
+    """Reject responses that cannot describe a complete provider file."""
+    if response.status_code == 206 or "content-range" in response.headers:
+        raise LoadError(
+            "The provider sent a partial file without a range request.",
+            category="invalid_source_response",
+        )
+    media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type in {"text/html", "application/xhtml+xml"}:
+        raise LoadError(
+            "The provider sent a web page in place of the data file.",
+            category="invalid_source_response",
+        )
+
+
 def write_download(
     response: httpx.Response, path: Path, on_progress: Counted | None, ends: float
 ) -> None:
@@ -1583,16 +1620,7 @@ def write_download(
             and once when the download is complete.
         ends: The deadline shared by the lock and all transfer attempts.
     """
-    if response.status_code == 206 or "content-range" in response.headers:
-        raise LoadError(
-            "The provider sent a partial file without a range request.",
-            category="invalid_source_response",
-        )
-    if response.headers.get("content-type", "").lower().startswith("text/html"):
-        raise LoadError(
-            "The provider sent a web page in place of the data file.",
-            category="invalid_source_response",
-        )
+    check_file_response(response)
     length = response.headers.get("content-length")
     total = int(length) if length is not None and length.isdigit() else None
     reported_at = time.monotonic()
@@ -1617,6 +1645,7 @@ def delete_download(url: str) -> None:
     """Delete a link's kept download, if there is one."""
     kept = kept_download(url)
     kept.unlink(missing_ok=True)
+    VALIDATED_ZIPS.pop(kept, None)
     kept.with_suffix(".version").unlink(missing_ok=True)
 
 
@@ -2228,6 +2257,12 @@ def staged_rows(
     )
 
 
+def set_lock_deadline(connection: Connection, ends: float) -> None:
+    check_load_deadline(ends)
+    remaining_ms = max(1, min(math.floor((ends - time.monotonic()) * 1000), 2_147_483_647))
+    connection.execute(select(func.set_config("lock_timeout", f"{remaining_ms}ms", True)))
+
+
 def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[Load, str]]) -> int:
     """Replace the state's rows in a layer with its staged sources, in one transaction.
 
@@ -2252,27 +2287,29 @@ def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[
     ends = deadline()
     check_load_deadline(ends)
     original_timeout = connection.scalar(select(func.current_setting("lock_timeout")))
-    remaining_ms = max(1, min(math.floor((ends - time.monotonic()) * 1000), 2_147_483_647))
-    connection.execute(select(func.set_config("lock_timeout", f"{remaining_ms}ms", True)))
     try:
+        set_lock_deadline(connection, ends)
         connection.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
+        check_load_deadline(ends)
+        staged_tables = [
+            Table(name, MetaData(), schema=STAGING_SCHEMA, autoload_with=connection)
+            for _, name in staged
+        ]
+        if any(load.clip_to_state for load, _ in staged) and not has_outline(connection, state):
+            raise LoadError(
+                f"{layer} is cut at the state line. "
+                f"Load {STATES.schema}.{STATES.name} for {state} first."
+            )
+        set_lock_deadline(connection, ends)
+        table = layer_table(connection, layer)
+        set_lock_deadline(connection, ends)
+        table = add_columns(connection, table, staged_tables)
     except DBAPIError as error:
         if getattr(error.orig, "sqlstate", None) == "55P03":
             raise LoadDeadlineError(too_long_message()) from error
         raise
-    check_load_deadline(ends)
     connection.execute(select(func.set_config("lock_timeout", original_timeout, True)))
-    staged_tables = [
-        Table(name, MetaData(), schema=STAGING_SCHEMA, autoload_with=connection)
-        for _, name in staged
-    ]
-    if any(load.clip_to_state for load, _ in staged) and not has_outline(connection, state):
-        raise LoadError(
-            f"{layer} is cut at the state line. "
-            f"Load {STATES.schema}.{STATES.name} for {state} first."
-        )
     check_load_deadline(ends)
-    table = add_columns(connection, layer_table(connection, layer), staged_tables)
 
     in_state = table.c.state == state
     connection.execute(delete(table).where(in_state))
@@ -2329,16 +2366,6 @@ def start_run(engine: Engine, run_id: int) -> bool:
             .values(status="running", started_at=func.now())
         )
     return bool(result.rowcount)
-
-
-def set_stage(engine: Engine, run_ids: Sequence[int], stage_name: str) -> None:
-    """Record the stage the given running loads are in, with no progress yet."""
-    with engine.begin() as connection:
-        connection.execute(
-            update(LoadRun)
-            .where(LoadRun.id.in_(run_ids))
-            .values(stage=stage_name, progress_done=None, progress_total=None)
-        )
 
 
 def record_progress(
@@ -2582,9 +2609,12 @@ def current_version(url: str, retry_until: float) -> tuple[str | None, str | Non
         with (
             DownloadStopper(ends) as stopper,
             httpx.Client(follow_redirects=True, timeout=request_timeout(ends)) as client,
-            client.stream("GET", url, extensions={"trace": stopper.trace}) as response,
+            client.stream(
+                "GET", url, headers=FILE_REQUEST_HEADERS, extensions={"trace": stopper.trace}
+            ) as response,
         ):
             response.raise_for_status()
+            check_file_response(response)
             return response.headers.get("last-modified") or response.headers.get("etag")
 
     try:
@@ -2597,9 +2627,8 @@ def current_version(url: str, retry_until: float) -> tuple[str | None, str | Non
 def source_check(
     layer: str,
     state: str,
-    loaded_version: str | None,
     sources: Sequence[Source],
-    versions: dict[str, tuple[str | None, str | None]],
+    versions: dict[str, tuple[str | None, str | None, datetime]],
     retry_until: float,
 ) -> dict[str, Any]:
     """Ask one layer and state's file sources for their versions, as a ``source_checks`` row.
@@ -2617,14 +2646,17 @@ def source_check(
     """
     current: list[str] = []
     errors: list[str] = []
+    observed: list[datetime] = []
     for source in sources:
         if source.access_type != "file":
             current.append("")
             continue
         url = fill(source.download_url, state)
         if url not in versions:
-            versions[url] = current_version(url, retry_until)
-        version, error = versions[url]
+            version, error = current_version(url, retry_until)
+            versions[url] = version, error, datetime.now(UTC)
+        version, error, checked_at = versions[url]
+        observed.append(checked_at)
         current.append(version or "")
         if error is not None:
             errors.append(error)
@@ -2633,7 +2665,7 @@ def source_check(
         "layer": layer,
         "state": state,
         "source_version": version_text,
-        "update_available": not errors and version_text != loaded_version,
+        "checked_at": min(observed),
         "error": "; ".join(errors) or None,
     }
 
@@ -2655,31 +2687,43 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
         How many layers and states were checked.
     """
     query = (
-        select(LoadRun)
+        select(LoadRun.layer, LoadRun.state, LoadRun.source_version)
         .where(LoadRun.status == "succeeded")
         .ext(distinct_on(LoadRun.layer, LoadRun.state))
-        .order_by(LoadRun.layer, LoadRun.state, LoadRun.started_at.desc())
+        .order_by(
+            LoadRun.layer,
+            LoadRun.state,
+            func.coalesce(LoadRun.finished_at, LoadRun.started_at).desc(),
+            LoadRun.id.desc(),
+        )
     )
     with Session(engine) as session:
-        loaded = [(run.layer, run.state, run.source_version) for run in session.scalars(query)]
+        loaded = [(layer, state) for layer, state, _ in session.execute(query)]
 
-    to_check: list[tuple[str, str, str | None, list[Source]]] = []
-    for layer, state, loaded_version in loaded:
+    to_check: list[tuple[str, str, list[Source]]] = []
+    for layer, state in loaded:
         sources = find_sources(engine, layer, state)
         if any(source.access_type == "file" for source in sources):
-            to_check.append((layer, state, loaded_version, sources))
+            to_check.append((layer, state, sources))
 
-    versions: dict[str, tuple[str | None, str | None]] = {}
+    versions: dict[str, tuple[str | None, str | None, datetime]] = {}
     checks: list[dict[str, Any]] = []
     # Once the scan's retry window expires, later URLs still get one attempt.
     retry_until = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
-    for checked, (layer, state, loaded_version, sources) in enumerate(to_check):
+    for checked, (layer, state, sources) in enumerate(to_check):
         if progress is not None:
             progress(checked, len(to_check), layer, state)
-        checks.append(source_check(layer, state, loaded_version, sources, versions, retry_until))
+        checks.append(source_check(layer, state, sources, versions, retry_until))
 
     if checks:
         with engine.begin() as connection:
+            latest = {
+                (layer, state): version for layer, state, version in connection.execute(query)
+            }
+            for check in checks:
+                check["update_available"] = check["error"] is None and check[
+                    "source_version"
+                ] != latest.get((check["layer"], check["state"]))
             connection.execute(insert(SourceCheck), checks)
     log.info(
         "sources_checked",

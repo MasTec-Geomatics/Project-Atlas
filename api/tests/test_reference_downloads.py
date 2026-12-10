@@ -326,3 +326,97 @@ def test_expired_scan_retry_budget_still_checks_each_url(provider_http: Callable
     assert "503" in (load.current_version("https://example.test/unavailable", retry_until)[1] or "")
     assert load.current_version("https://example.test/available", retry_until) == (None, None)
     assert attempts == ["/unavailable", "/available"]
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "error"),
+    [
+        (200, {"ETag": '"v2"'}, None),
+        (200, {"Content-Type": "text/html", "ETag": '"login"'}, "web page"),
+        (206, {"ETag": '"partial"'}, "partial file"),
+        (200, {"Content-Range": "bytes 0-5/10", "ETag": '"partial"'}, "partial file"),
+    ],
+)
+def test_version_probe_uses_file_headers_without_reading_body(
+    provider_http: Callable, status: int, headers: dict[str, str], error: str | None
+) -> None:
+    class UnreadBody(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            pytest.fail("version probe read the response body")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(status, headers=headers, stream=UnreadBody())
+
+    provider_http(respond)
+    version, problem = load.current_version(URL, time.monotonic())
+    if error is None:
+        assert (version, problem) == ('"v2"', None)
+    else:
+        assert version is None
+        assert error in (problem or "")
+
+
+@pytest.mark.parametrize("canceled", [False, True])
+def test_cache_metadata_is_cleaned_if_publication_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, canceled: bool
+) -> None:
+    kept = tmp_path / "data"
+    version_file = kept.with_suffix(".version")
+    started = time.monotonic()
+    ends = started + 10
+    now = started
+    cancel = threading.Event()
+    write_text = Path.write_text
+
+    def write_version(path: Path, value: str) -> int:
+        nonlocal now
+        result = write_text(path, value)
+        if canceled:
+            cancel.set()
+        else:
+            now = ends
+        return result
+
+    def transfer(unfinished: Path, _ends: float) -> str:
+        unfinished.write_bytes(b"data")
+        return '"v2"'
+
+    monkeypatch.setattr(load, "DOWNLOADS_DIR", tmp_path)
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(Path, "write_text", write_version)
+    token = load.LOAD_CANCEL.set(cancel)
+    try:
+        with pytest.raises(load.LoadCanceledError if canceled else load.LoadDeadlineError):
+            load.keep_download(kept, transfer, ends, expect_zip=False, version_file=version_file)
+    finally:
+        load.LOAD_CANCEL.reset(token)
+    assert not list(tmp_path.iterdir())
+
+
+def test_zip_validation_is_reused_for_the_same_published_artifact(
+    provider_http: Callable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as archive:
+        archive.writestr("dataset.gpkg", b"original")
+    good = content.getvalue()
+    provider_http(lambda _request: httpx.Response(200, stream=httpx.ByteStream(good)))
+    validate = load.valid_zip
+    validated: list[Path] = []
+
+    def validate_once(path: Path, ends: float) -> bool:
+        validated.append(path)
+        return validate(path, ends)
+
+    monkeypatch.setattr(load, "valid_zip", validate_once)
+    url = "https://example.test/features.zip"
+    cached = load.download(url)[0]
+    assert load.download(url)[0] == cached
+    assert validated == [cached.with_suffix(".part")]
+
+    replacement = cached.with_suffix(".replacement")
+    replacement.write_bytes(good)
+    replacement.replace(cached)
+    assert load.download(url)[0] == cached
+    assert validated == [cached.with_suffix(".part"), cached]
