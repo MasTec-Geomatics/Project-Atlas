@@ -133,6 +133,9 @@ STOP_CHECK_INTERVAL = 0.5
 # The PostgreSQL advisory lock held while a request checks and records its queued loads.
 QUEUE_LOCK_KEY = 4_120_011
 
+# The PostgreSQL advisory lock held while a change check saves its results.
+CHECK_LOCK_KEY = 4120012
+
 # Downloads kept between Check link and the load, so a file is downloaded once.
 DOWNLOADS_DIR = settings.reference_work_dir / "downloads"
 
@@ -2228,6 +2231,13 @@ def source_check(
     }
 
 
+def links_to_check(sources: Sequence[Source]) -> list[tuple[int, str, str]]:
+    """Return what a change check reads from a load's sources, or nothing without a file."""
+    if not any(source.access_type == "file" for source in sources):
+        return []
+    return [(source.id, source.access_type, source.download_url) for source in sources]
+
+
 def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) -> int:
     """Ask each loaded layer's sources whether their files changed since the last load.
 
@@ -2237,13 +2247,17 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
     ``public.source_checks``. Web services and shares have no file version, so a layer
     with no file source is not checked, and its earlier results no longer count.
 
+    Two checks can overlap, and sources can be edited meanwhile. Checks save one at a time,
+    each against the sources as they are then, so a slow check can't undo a newer one. A
+    result is dropped when its sources changed since they were asked.
+
     Args:
         engine: Engine for the reference database.
         progress: Called before each layer and state is checked, with how many are
             checked so far, how many there are, and the layer and state.
 
     Returns:
-        How many layers and states were checked.
+        How many layers and states have a saved result from this check.
     """
     query = (
         select(LoadRun)
@@ -2260,15 +2274,12 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
         loaded = list(session.scalars(query))
 
     to_check: list[tuple[str, str, str | None, list[Source]]] = []
-    run_ids: list[int] = []
-    skipped: list[int] = []
+    asked: list[tuple[int, list[tuple[int, str, str]]]] = []
     for run in loaded:
         sources = find_sources(engine, run.layer, run.state, federal_only=run.federal_only)
-        if any(source.access_type == "file" for source in sources):
+        if links := links_to_check(sources):
             to_check.append((run.layer, run.state, run.source_version, sources))
-            run_ids.append(run.id)
-        else:
-            skipped.append(run.id)
+            asked.append((run.id, links))
 
     versions: dict[str, tuple[str | None, str | None]] = {}
     checks: list[dict[str, Any]] = []
@@ -2277,22 +2288,25 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
             progress(checked, len(to_check), layer, state)
         checks.append(source_check(layer, state, loaded_version, sources, versions))
 
-    if skipped:
-        with engine.begin() as connection:
-            connection.execute(
-                update(SourceCheck)
-                .where(SourceCheck.load_run_id.in_(skipped))
-                .values(load_run_id=None)
+    with engine.begin() as connection:
+        connection.execute(select(func.pg_advisory_xact_lock(CHECK_LOCK_KEY)))
+        links_now = {
+            run.id: links_to_check(
+                find_sources(connection, run.layer, run.state, federal_only=run.federal_only)
             )
-    if checks:
-        with engine.begin() as connection:
-            connection.execute(
-                insert(SourceCheck),
-                [
-                    {**check, "load_run_id": run_id}
-                    for check, run_id in zip(checks, run_ids, strict=True)
-                ],
-            )
+            for run in loaded
+        }
+        no_file = [run_id for run_id, links in links_now.items() if not links]
+        connection.execute(
+            update(SourceCheck).where(SourceCheck.load_run_id.in_(no_file)).values(load_run_id=None)
+        )
+        checks = [
+            {**check, "load_run_id": run_id}
+            for check, (run_id, links) in zip(checks, asked, strict=True)
+            if links == links_now[run_id]
+        ]
+        if checks:
+            connection.execute(insert(SourceCheck), checks)
     log.info(
         "sources_checked",
         checked=len(checks),

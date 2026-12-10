@@ -399,6 +399,60 @@ def test_result_is_dropped_once_there_is_no_file_to_check(
     assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
 
 
+@pytest.mark.parametrize("enabled_first", [True, False])
+def test_slow_check_does_not_undo_a_newer_one(
+    api_engine: Engine,
+    provider: Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    enabled_first: bool,
+) -> None:
+    """A source is switched on or off, and checked again, while an older check is running."""
+    load_wetlands(api_engine, provider, ["TX"])
+    [wetlands] = client.get(URL).json()
+    # A second loaded layer, so the older check has a link to wait for either way.
+    add_source(api_engine, layer="hydro.streams", download_url=f"{provider.url}/streams.zip")
+    add_run(api_engine, "hydro.streams", "TX", datetime(2026, 12, 1, tzinfo=UTC))
+    client.patch(f"{URL}/{wetlands['id']}", json={"is_enabled": enabled_first})
+    ask = load.current_version
+    newer: list[int] = []
+
+    def switch_and_check_again(url: str) -> tuple[str | None, str | None]:
+        """Run a whole newer check while the older one waits for its first answer."""
+        monkeypatch.setattr(load, "current_version", ask)
+        client.patch(f"{URL}/{wetlands['id']}", json={"is_enabled": not enabled_first})
+        newer.append(load.check_sources(api_engine))
+        return ask(url)
+
+    monkeypatch.setattr(load, "current_version", switch_and_check_again)
+
+    assert load.check_sources(api_engine) == 1
+
+    assert newer == [1 if enabled_first else 2]
+    checks = client.get(f"{URL}/checks").json()
+    assert checks["checked_count"] == newer[0]
+    assert checks["unchecked_count"] == 2 - newer[0]
+
+
+def test_result_is_dropped_when_the_link_changes_meanwhile(
+    api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An answer from a link that was replaced during the check isn't saved."""
+    load_wetlands(api_engine, provider, ["TX"])
+    [source] = client.get(URL).json()
+
+    def replace_link(_url: str) -> tuple[str | None, str | None]:
+        new_link = {"download_url": f"{provider.url}/new.zip"}
+        assert client.patch(f"{URL}/{source['id']}", json=new_link).is_success
+        return "old link's version", None
+
+    monkeypatch.setattr(load, "current_version", replace_link)
+
+    assert load.check_sources(api_engine) == 0
+
+    assert client.get(f"{URL}/checks").json() == {**NOT_CHECKED, "unchecked_count": 1}
+
+
 def test_check_without_its_load_is_not_shown(api_engine: Engine) -> None:
     """A check from an API that didn't record the load counts as not checked."""
     when = datetime(2026, 11, 1, tzinfo=UTC)

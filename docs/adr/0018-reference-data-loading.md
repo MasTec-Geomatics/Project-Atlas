@@ -135,8 +135,10 @@ runs weekly and records the result in `public.source_checks`. A check never star
 Each result records the load it checked and counts only for that load. Once the layer is loaded again for the state, the
 result is no longer shown, even if the check was running during the load. The new load has no result until the next
 check, and never gets one if it has no file source. If a load's file source is disabled or removed, the next check drops
-its old result. The admin page shows how many loads were checked
-and how many weren't.
+its old result. The admin page shows how many loads were checked and how many weren't.
+
+The weekly check and one started from the page can overlap. Checks save their results one at a time, against the sources
+as they are then, so a slow check can't undo a newer one. A result whose sources changed during the check isn't saved.
 
 ### Upgrading From or Rolling Back to an Older API
 
@@ -158,29 +160,42 @@ Before trusting update results, the first time the newer API is deployed and eac
 
 1. Wait for loads to end and stop every older API process. A load left `running` by a lost database connection ends only
    when an API starts; the query in step 2 includes it.
-2. List each layer and state whose last load by an older API may have replaced its rows without recording it. Run this
-   before the newer API starts any loads:
+2. List each layer and state where an older API may have replaced the rows without recording it. Run this before the
+   newer API starts any loads:
 
    ```sql
-   SELECT DISTINCT unsure.layer, unsure.state
-   FROM public.load_runs AS unsure
-   WHERE unsure.status IN ('queued', 'running', 'failed')
-     AND NOT EXISTS (
-       SELECT 1 FROM public.load_runs AS later
-       WHERE later.layer = unsure.layer AND later.state = unsure.state
-         AND later.status = 'succeeded' AND later.id > unsure.id
-     )
-   ORDER BY unsure.layer, unsure.state;
+   SELECT DISTINCT layer, state
+   FROM public.load_runs
+   WHERE status IN ('queued', 'running', 'failed')
+   ORDER BY layer, state;
    ```
 
-   Most of these failed before the swap and are unchanged, but the records can't tell which.
+   Most of these failed before the swap and are unchanged, but the records can't tell which. A later successful load
+   doesn't clear a pair by itself: if two API processes overlapped, the older load may have swapped last. Leave a pair
+   out only if you know every API process was stopped between its last unsuccessful load and a later successful one.
+   After a rollback, pairs loaded again since the first upgrade can be left out too, unless the older API loaded them.
 3. Apply the reference migrations with `just db-migrate-reference`. Neither the API nor its container applies them, and
    without them the newer API starts but can't list or start loads. After an API-only rollback there are none to apply.
 4. Start the newer API and deploy the matching web app. Reload any admin page that was already open: an older page sends
    **All states** without `federal_only`, which uses state sources.
-5. Load every pair on the list again, the way it should be loaded: on its own for the state
-   source, or with **All states (Federal only)**. Until a pair loads successfully, don't trust its update result.
-6. Run a check, and start the weekly check again.
+5. Load every pair on the list again, and only those. To use the state source first, pick the state on the admin page.
+   To use only federal sources, send the pair to `POST /api/v1/reference/loads`. Don't use **All states (Federal only)**
+   for this: it also replaces the layer's other states, including ones meant to keep state data.
+
+   ```json
+   [{ "layer": "hydro.wetlands", "state": "TX", "federal_only": true }]
+   ```
+
+6. Make sure each pair's newest load succeeded and has the `federal_only` value you meant:
+
+   ```sql
+   SELECT DISTINCT ON (layer, state) layer, state, status, federal_only
+   FROM public.load_runs
+   ORDER BY layer, state, id DESC;
+   ```
+
+   Until a pair loads successfully, don't trust its update result.
+7. Run a check, and start the weekly check again.
 
 ### Downgrading the Schema
 
