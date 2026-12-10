@@ -1,14 +1,17 @@
 """Tests for the sources endpoints, used by the admin page's source forms."""
 
+import errno
 import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, insert
 
 from src.app import app
+from src.reference import load
 from src.reference.load import plan_loads, run_loads
 from src.reference.models.public import LoadRun, SourceCheck
 from tests.conftest import Provider, Share
@@ -144,6 +147,31 @@ def test_check_bad_link(api_engine: Engine) -> None:
     *_, last = check_events(response.text)
     assert last["stage"] == "failed"
     assert last["error"]
+
+
+def test_check_full_work_directory_reports_errno_without_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FullDirectory:
+        def mkdir(self, **_options: object) -> None:
+            raise OSError(errno.ENOSPC, "private detail", "/private/work-directory")
+
+    settings = load.settings.model_copy(update={"reference_work_dir": FullDirectory()})
+    monkeypatch.setattr(load, "settings", settings)
+    response = client.post(
+        f"{URL}/check",
+        json={
+            "layer": "boundaries.places",
+            "state": "TX",
+            "download_url": "https://example.com/a.zip",
+        },
+    )
+
+    *_, last = check_events(response.text)
+    assert last["stage"] == "failed"
+    assert "ENOSPC" in last["error"]
+    assert "No space left on device" in last["error"]
+    assert "private" not in last["error"]
 
 
 def test_check_unknown_layer(api_engine: Engine) -> None:

@@ -40,8 +40,11 @@ A change check asks each loaded layer's sources whether their files changed sinc
 last load, without downloading them, and records the answer in ``public.source_checks``.
 """
 
+import errno
 import hashlib
 import json
+import lzma
+import math
 import os
 import random
 import re
@@ -55,6 +58,7 @@ import threading
 import time
 import traceback
 import zipfile
+import zlib
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
@@ -382,7 +386,7 @@ def plan_loads(engine: Engine, layer: str, state: str) -> list[Load]:
         Load(
             layer=layer,
             state=state,
-            url=source_url(fill(source.download_url, state)),
+            url=planned_source_url(source.download_url, layer, state),
             access_type=source.access_type,
             format=source.format,
             source_layer=None if source.source_layer is None else fill(source.source_layer, state),
@@ -551,6 +555,13 @@ def load_hosts(loads: Sequence[Load]) -> list[str]:
     return sorted({urlparse(load.url).hostname or "" for load in loads})
 
 
+def planned_source_url(url: str, layer: str, state: str) -> str:
+    try:
+        return source_url(fill(url, state))
+    except LoadError as error:
+        raise LoadError(f"{layer} in {state}: {error}") from error
+
+
 def source_url(url: str) -> str:
     """Validate a provider URL without changing the source query or path."""
     try:
@@ -666,16 +677,16 @@ download_lock = KeyLocks()
 
 
 @contextmanager
-def lock_or_cancel(lock: threading.Lock) -> Iterator[None]:
+def lock_or_cancel(lock: threading.Lock, ends: float) -> Iterator[None]:
     """Hold a lock, waiting for it in short steps so a canceled load stops waiting.
 
     Args:
         lock: The lock to hold, such as a download's ``download_lock``.
+        ends: The deadline shared with the work protected by the lock.
 
     Raises:
         LoadCanceledError: The load was canceled while it waited for the lock.
     """
-    ends = deadline()
     while True:
         check_load_deadline(ends)
         if lock.acquire(timeout=min(STOP_CHECK_INTERVAL, max(0, ends - time.monotonic()))):
@@ -800,6 +811,11 @@ def readable_error(error: BaseException) -> str:
         return redact_source_links(str(error))
     if isinstance(error, SQLAlchemyError):
         return "The reference database could not process the operation."
+    if isinstance(error, OSError) and error.errno is not None and error.errno in errno.errorcode:
+        return (
+            f"Filesystem operation failed ({errno.errorcode[error.errno]}): "
+            f"{os.strerror(error.errno)}."
+        )
     return "The loader encountered an unexpected error. Check the API log for the run."
 
 
@@ -1189,7 +1205,9 @@ def retry_after(value: str | None) -> float:
         date = parsedate_to_datetime(value)
     except ValueError, OverflowError:
         return 0
-    return max(0, (date - datetime.now(UTC)).total_seconds()) if date.tzinfo else 0
+    if date.tzinfo is None:
+        date = date.replace(tzinfo=UTC)
+    return max(0, (date - datetime.now(UTC)).total_seconds())
 
 
 def wait_to_retry(delay: float, ends: float) -> None:
@@ -1202,12 +1220,15 @@ def wait_to_retry(delay: float, ends: float) -> None:
     check_load_deadline(ends)
 
 
-def retry_request[T](request: Callable[[float], T], ends: float) -> T:
+def retry_request[T](
+    request: Callable[[float], T], ends: float, *, retry_until: float | None = None
+) -> T:
     """Retry a provider read within the time available to this load."""
     for attempt in range(DOWNLOAD_ATTEMPTS):
-        check_load_deadline(ends)
+        request_ends = min(ends, retry_until) if attempt and retry_until is not None else ends
+        check_load_deadline(request_ends)
         try:
-            result = request(ends)
+            result = request(request_ends)
         except httpx.InvalidURL as error:
             raise LoadError("The provider URL is invalid. Check the source link.") from error
         except httpx.HTTPError as error:
@@ -1232,9 +1253,11 @@ def retry_request[T](request: Callable[[float], T], ends: float) -> T:
                 raise ProviderRequestError(error) from error
             interval = 2**attempt
             delay = max(minimum_delay, random.uniform(interval / 2, interval))  # noqa: S311
+            if retry_until is not None and time.monotonic() + delay >= retry_until:
+                raise ProviderRequestError(error) from error
             wait_to_retry(delay, ends)
         else:
-            check_load_deadline(ends)
+            check_load_deadline(request_ends)
             return result
     raise AssertionError("A request should succeed or raise on its final attempt")
 
@@ -1248,12 +1271,12 @@ def load_share(url: str) -> Iterator[Share]:
     """Open the listing with a fresh session on each retry."""
     ends = deadline()
     with ExitStack() as stack:
+        stopper = stack.enter_context(DownloadStopper(ends))
         token = LOAD_DEADLINE.set(ends)
         stack.callback(LOAD_DEADLINE.reset, token)
 
         def connect(ends: float) -> Share:
             with ExitStack() as attempt:
-                stopper = attempt.enter_context(DownloadStopper(ends))
                 share = attempt.enter_context(open_share(url, request_timeout(ends), stopper.trace))
                 stack.enter_context(attempt.pop_all())
                 return share
@@ -1261,9 +1284,40 @@ def load_share(url: str) -> Iterator[Share]:
         yield retry_request(connect, ends)
 
 
+def valid_zip(path: Path, ends: float) -> bool:
+    """Read each member through its CRC check without extracting files."""
+    try:
+        check_load_deadline(ends)
+        with zipfile.ZipFile(path) as archive:
+            for member in archive.infolist():
+                check_load_deadline(ends)
+                with archive.open(member) as contents:
+                    while contents.read(UNZIP_CHUNK_SIZE):
+                        check_load_deadline(ends)
+        check_load_deadline(ends)
+    except zipfile.BadZipFile, EOFError, RuntimeError, zlib.error, lzma.LZMAError:
+        return False
+    except OSError as error:
+        if error.errno is not None:
+            raise
+        # The bzip2 decompressor reports invalid data as OSError without errno.
+        return False
+    return True
+
+
+def reusable_download(key: str, kept: Path, expect_zip: bool, ends: float) -> bool:
+    if not kept.exists():
+        return False
+    if expect_zip and not valid_zip(kept, ends):
+        delete_download(key)
+        return False
+    return True
+
+
 def keep_download(
     kept: Path,
     transfer: Callable[[Path, float], str | None],
+    ends: float,
     *,
     expect_zip: bool,
     version_file: Path | None = None,
@@ -1280,8 +1334,8 @@ def keep_download(
             raise
 
     try:
-        result = retry_request(attempt, deadline())
-        if expect_zip and not zipfile.is_zipfile(unfinished):
+        result = retry_request(attempt, ends)
+        if expect_zip and not valid_zip(unfinished, ends):
             raise LoadError(
                 "The provider did not return a valid ZIP archive.",
                 category="invalid_source_response",
@@ -1308,23 +1362,21 @@ def download_share_file(
     Returns:
         Path to the kept file.
     """
-    with lock_or_cancel(download_lock(key)):
+    ends = deadline()
+    with lock_or_cancel(download_lock(key), ends):
         kept = kept_download(key)
         expect_zip = name.lower().endswith(".zip")
-        if kept.exists() and (not expect_zip or zipfile.is_zipfile(kept)):
+        if reusable_download(key, kept, expect_zip, ends):
             if on_progress is not None:
                 size = kept.stat().st_size
                 on_progress(size, size)
             return kept
 
         def transfer(unfinished: Path, ends: float) -> None:
-            with (
-                DownloadStopper(ends) as stopper,
-                stream_file(share, name, request_timeout(ends), stopper.trace) as response,
-            ):
-                write_download(response, unfinished, on_progress)
+            with stream_file(share, name, request_timeout(ends)) as response:
+                write_download(response, unfinished, on_progress, ends)
 
-        keep_download(kept, transfer, expect_zip=expect_zip)
+        keep_download(kept, transfer, ends, expect_zip=expect_zip)
         return kept
 
 
@@ -1405,11 +1457,12 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
     Raises:
         LoadError: The link did not return the file.
     """
-    with lock_or_cancel(download_lock(url)):
+    ends = deadline()
+    with lock_or_cancel(download_lock(url), ends):
         kept = kept_download(url)
         version_file = kept.with_suffix(".version")
-        expect_zip = link_suffix(url).lower() == ".zip"
-        if kept.exists() and (not expect_zip or zipfile.is_zipfile(kept)):
+        expect_zip = is_zip_link(url)
+        if reusable_download(url, kept, expect_zip, ends):
             if on_progress is not None:
                 size = kept.stat().st_size
                 on_progress(size, size)
@@ -1431,10 +1484,12 @@ def download(url: str, on_progress: Counted | None = None) -> tuple[Path, str | 
                 source_version = response.headers.get("last-modified") or response.headers.get(
                     "etag"
                 )
-                write_download(response, unfinished, on_progress)
+                write_download(response, unfinished, on_progress, ends)
             return source_version
 
-        version = keep_download(kept, transfer, expect_zip=expect_zip, version_file=version_file)
+        version = keep_download(
+            kept, transfer, ends, expect_zip=expect_zip, version_file=version_file
+        )
         return kept, version
 
 
@@ -1516,7 +1571,9 @@ class DownloadStopper:
                     opened.shutdown(socket.SHUT_RDWR)
 
 
-def write_download(response: httpx.Response, path: Path, on_progress: Counted | None) -> None:
+def write_download(
+    response: httpx.Response, path: Path, on_progress: Counted | None, ends: float
+) -> None:
     """Write a download's body to a file as it arrives.
 
     Args:
@@ -1524,6 +1581,7 @@ def write_download(response: httpx.Response, path: Path, on_progress: Counted | 
         path: File to write to.
         on_progress: Called about once a second with the bytes downloaded and the total,
             and once when the download is complete.
+        ends: The deadline shared by the lock and all transfer attempts.
     """
     if response.status_code == 206 or "content-range" in response.headers:
         raise LoadError(
@@ -1538,12 +1596,9 @@ def write_download(response: httpx.Response, path: Path, on_progress: Counted | 
     length = response.headers.get("content-length")
     total = int(length) if length is not None and length.isdigit() else None
     reported_at = time.monotonic()
-    ends = deadline()
     with path.open("wb") as file:
         for chunk in response.iter_raw():
-            check_canceled()
-            if time.monotonic() > ends:
-                raise LoadDeadlineError(too_long_message())
+            check_load_deadline(ends)
             file.write(chunk)
             if on_progress is not None and time.monotonic() - reported_at >= PROGRESS_INTERVAL:
                 on_progress(response.num_bytes_downloaded, total)
@@ -1563,6 +1618,10 @@ def delete_download(url: str) -> None:
     kept = kept_download(url)
     kept.unlink(missing_ok=True)
     kept.with_suffix(".version").unlink(missing_ok=True)
+
+
+def is_zip_link(url: str) -> bool:
+    return PurePosixPath(urlparse(url).path).suffix.lower() == ".zip"
 
 
 def link_suffix(url: str) -> str:
@@ -1597,7 +1656,7 @@ def find_dataset(
             outside the folder it's unzipped into.
     """
     if not zipfile.is_zipfile(downloaded):
-        if link_suffix(url).lower() == ".zip":
+        if is_zip_link(url):
             raise LoadError(
                 "The provider did not return a valid ZIP archive.",
                 category="invalid_source_response",
@@ -2190,7 +2249,19 @@ def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[
     """
     # One swap of a layer at a time, so two states loading at once don't both create
     # the table or add the same column. Released when the transaction ends.
-    connection.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
+    ends = deadline()
+    check_load_deadline(ends)
+    original_timeout = connection.scalar(select(func.current_setting("lock_timeout")))
+    remaining_ms = max(1, min(math.floor((ends - time.monotonic()) * 1000), 2_147_483_647))
+    connection.execute(select(func.set_config("lock_timeout", f"{remaining_ms}ms", True)))
+    try:
+        connection.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
+    except DBAPIError as error:
+        if getattr(error.orig, "sqlstate", None) == "55P03":
+            raise LoadDeadlineError(too_long_message()) from error
+        raise
+    check_load_deadline(ends)
+    connection.execute(select(func.set_config("lock_timeout", original_timeout, True)))
     staged_tables = [
         Table(name, MetaData(), schema=STAGING_SCHEMA, autoload_with=connection)
         for _, name in staged
@@ -2200,6 +2271,7 @@ def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[
             f"{layer} is cut at the state line. "
             f"Load {STATES.schema}.{STATES.name} for {state} first."
         )
+    check_load_deadline(ends)
     table = add_columns(connection, layer_table(connection, layer), staged_tables)
 
     in_state = table.c.state == state
@@ -2493,13 +2565,14 @@ def check_share_file(url: str, file_name: str, work_dir: Path, progress: Progres
     return folder
 
 
-def current_version(url: str) -> tuple[str | None, str | None]:
+def current_version(url: str, retry_until: float) -> tuple[str | None, str | None]:
     """Ask a link for its current version without downloading the file.
 
     Only the response headers are read; the file itself is not downloaded.
 
     Args:
         url: Download link.
+        retry_until: Monotonic end of the scan-wide retry window.
 
     Returns:
         The ``Last-Modified`` (or ``ETag``) header, and the reason it couldn't be read.
@@ -2515,7 +2588,8 @@ def current_version(url: str) -> tuple[str | None, str | None]:
             return response.headers.get("last-modified") or response.headers.get("etag")
 
     try:
-        return retry_request(request, deadline()), None
+        ends = min(deadline(), time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS)
+        return retry_request(request, ends, retry_until=retry_until), None
     except (LoadError, httpx.InvalidURL) as error:
         return None, readable_error(error)
 
@@ -2526,6 +2600,7 @@ def source_check(
     loaded_version: str | None,
     sources: Sequence[Source],
     versions: dict[str, tuple[str | None, str | None]],
+    retry_until: float,
 ) -> dict[str, Any]:
     """Ask one layer and state's file sources for their versions, as a ``source_checks`` row.
 
@@ -2535,6 +2610,7 @@ def source_check(
         loaded_version: The source version of the layer's last successful load.
         sources: The sources the layer would load from now.
         versions: Each link's answer so far, so a link is asked once. Filled in here.
+        retry_until: Monotonic end of the scan-wide retry window.
 
     Returns:
         The row to insert into ``public.source_checks``.
@@ -2547,7 +2623,7 @@ def source_check(
             continue
         url = fill(source.download_url, state)
         if url not in versions:
-            versions[url] = current_version(url)
+            versions[url] = current_version(url, retry_until)
         version, error = versions[url]
         current.append(version or "")
         if error is not None:
@@ -2595,10 +2671,12 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
 
     versions: dict[str, tuple[str | None, str | None]] = {}
     checks: list[dict[str, Any]] = []
+    # Once the scan's retry window expires, later URLs still get one attempt.
+    retry_until = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
     for checked, (layer, state, loaded_version, sources) in enumerate(to_check):
         if progress is not None:
             progress(checked, len(to_check), layer, state)
-        checks.append(source_check(layer, state, loaded_version, sources, versions))
+        checks.append(source_check(layer, state, loaded_version, sources, versions, retry_until))
 
     if checks:
         with engine.begin() as connection:

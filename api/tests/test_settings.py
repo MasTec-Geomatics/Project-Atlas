@@ -33,6 +33,7 @@ DATABASE_ENV = {
     "DATABASE_SSLROOTCERT": "",
     "REFERENCE_DATABASE_SSLMODE": "prefer",
     "REFERENCE_DATABASE_SSLROOTCERT": "",
+    "REFERENCE_DATABASE_CONNECT_TIMEOUT": "15",
 }
 
 # Prints the parts of both database URLs the settings build, as JSON.

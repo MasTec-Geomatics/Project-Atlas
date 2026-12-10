@@ -680,6 +680,23 @@ def test_failed_success_record_rolls_back_the_swap(
     assert inspect(clean_engine).get_table_names(schema="staging") == []
 
 
+def test_swap_deadline_bounds_the_advisory_lock_wait(clean_engine: Engine) -> None:
+    layer = "boundaries.states"
+    with clean_engine.begin() as holder:
+        holder.execute(select(func.pg_advisory_xact_lock(func.hashtext(layer))))
+        with clean_engine.connect() as waiter:
+            # A regression must fail promptly even if the advisory lock is unbounded.
+            waiter.execute(text("SET LOCAL statement_timeout = '2s'"))
+            token = load.LOAD_DEADLINE.set(time.monotonic() + 0.2)
+            try:
+                with pytest.raises(load.LoadDeadlineError):
+                    load.swap(waiter, layer, "TX", [])
+            finally:
+                load.LOAD_DEADLINE.reset(token)
+
+    assert not inspect(clean_engine).has_table("states", schema="boundaries")
+
+
 def test_progress_recovers_after_database_disconnect(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

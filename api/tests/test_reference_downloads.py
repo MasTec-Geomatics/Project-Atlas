@@ -1,11 +1,15 @@
 """HTTP retries and cache publication without a live provider."""
 
+import io
 import threading
 import time
+import zipfile
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -110,7 +114,11 @@ def test_shared_download_lock_respects_waiting_load_deadline() -> None:
     lock = threading.Lock()
     token = load.LOAD_DEADLINE.set(time.monotonic() + 0.02)
     try:
-        with lock, pytest.raises(load.LoadDeadlineError), load.lock_or_cancel(lock):
+        with (
+            lock,
+            pytest.raises(load.LoadDeadlineError),
+            load.lock_or_cancel(lock, load.deadline()),
+        ):
             pytest.fail("the waiting load acquired an already held lock")
     finally:
         load.LOAD_DEADLINE.reset(token)
@@ -180,21 +188,59 @@ def test_rate_limit_backoff_can_be_canceled(provider_http: Callable) -> None:
         load.LOAD_CANCEL.reset(token)
 
 
-def test_retry_backoff_is_bounded_by_deadline(provider_http: Callable) -> None:
+@pytest.mark.parametrize("standalone", [False, True])
+def test_retry_backoff_is_bounded_by_deadline(
+    provider_http: Callable, monkeypatch: pytest.MonkeyPatch, *, standalone: bool
+) -> None:
     requests: list[httpx.Request] = []
+    waits: list[float] = []
+    now = 100.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+
+    @contextmanager
+    def acquire(_lock: threading.Lock, ends: float) -> Iterator[None]:
+        nonlocal now
+        assert ends == 110
+        now += 3
+        yield
 
     def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal now
         requests.append(request)
+        now += 2
         return httpx.Response(429, headers={"Retry-After": "30"})
 
     provider_http(handle)
-    token = load.LOAD_DEADLINE.set(time.monotonic() + 0.1)
+    monkeypatch.setattr(load, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(load, "lock_or_cancel", acquire)
+    monkeypatch.setattr(load, "DownloadStopper", lambda _ends: NullStopper())
+    monkeypatch.setattr(
+        load, "settings", load.settings.model_copy(update={"reference_load_timeout": 10})
+    )
+    token = load.LOAD_DEADLINE.set(None if standalone else 110)
     try:
         with pytest.raises(load.LoadDeadlineError):
             load.download(URL)
     finally:
         load.LOAD_DEADLINE.reset(token)
+
+    assert waits == [5]
     assert len(requests) == 1
+
+
+class NullStopper:
+    def __enter__(self) -> NullStopper:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        pass
+
+    def trace(self, *_args: object) -> None:
+        pass
 
 
 def test_share_retries_listing_and_file(
@@ -220,13 +266,63 @@ def test_share_retries_listing_and_file(
         path = load.download_share_file(share, "data", "data.gpkg")
     assert path.read_bytes() == b"map"
     assert [request.method for request in requests] == ["GET", "GET", "POST", "POST", "POST"]
+    assert len({request.extensions["trace"] for request in requests}) == 1
 
 
 def test_invalid_archive_is_not_cached(provider_http: Callable) -> None:
     provider_http(lambda _request: httpx.Response(200, stream=httpx.ByteStream(b"bad archive")))
-    url = "https://example.test/features.zip"
+    url = "https://example.test/features.v1.ZIP?download=1"
     with pytest.raises(load.LoadError, match="valid ZIP") as raised:
         load.download(url)
 
     assert load.failure_category(raised.value) == "invalid_source_response"
     assert not list(load.DOWNLOADS_DIR.iterdir())
+
+
+def test_asctime_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    fixed = datetime(1994, 11, 6, 8, 49, 7, tzinfo=UTC)
+    monkeypatch.setattr(load, "datetime", SimpleNamespace(now=lambda _tz: fixed))
+    assert load.retry_after("Sun Nov  6 08:49:37 1994") == 30
+    assert load.retry_after("invalid date") == 0
+
+
+def test_corrupt_zip_data_is_rejected_and_evicted(provider_http: Callable) -> None:
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as archive:
+        archive.writestr("dataset.gpkg", b"original data")
+    good = content.getvalue()
+    bad = good.replace(b"original data", b"corrupted abc")
+    assert zipfile.is_zipfile(io.BytesIO(bad))
+    url = "https://example.test/features.v1.zip"
+    kept = load.kept_download(url)
+    kept.write_bytes(bad)
+    version = kept.with_suffix(".version")
+    version.write_text("stale")
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        assert not kept.exists()
+        assert not version.exists()
+        return httpx.Response(200, stream=httpx.ByteStream(bad))
+
+    provider_http(respond)
+    with pytest.raises(load.LoadError, match="valid ZIP"):
+        load.download(url)
+    assert not list(load.DOWNLOADS_DIR.iterdir())
+
+    provider_http(lambda _request: httpx.Response(200, stream=httpx.ByteStream(good)))
+    assert load.download(url)[0].read_bytes() == good
+    assert load.link_suffix("https://example.test/region.osm.pbf") == ".osm.pbf"
+
+
+def test_expired_scan_retry_budget_still_checks_each_url(provider_http: Callable) -> None:
+    attempts: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.url.path)
+        return httpx.Response(503 if request.url.path == "/unavailable" else 200)
+
+    provider_http(respond)
+    retry_until = time.monotonic()
+    assert "503" in (load.current_version("https://example.test/unavailable", retry_until)[1] or "")
+    assert load.current_version("https://example.test/available", retry_until) == (None, None)
+    assert attempts == ["/unavailable", "/available"]

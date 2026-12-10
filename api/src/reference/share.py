@@ -90,12 +90,14 @@ class Share:
         action: Where the page's form is sent.
         view_state: The page's session token.
         files: Each file name to the click that asks for it.
+        trace: The shared connection trace for listing and downloading.
     """
 
     client: httpx.Client
     action: str
     view_state: str
     files: dict[str, str]
+    trace: Callable[[str, dict[str, Any]], None]
 
 
 @contextmanager
@@ -153,7 +155,9 @@ def open_share(
             table.feed(part)
         new_view_state = NEW_VIEW_STATE.search(every_row.text)
         view_state = new_view_state.group(1) if new_view_state else page.view_state
-        yield Share(client=client, action=action, view_state=view_state, files=table.files)
+        yield Share(
+            client=client, action=action, view_state=view_state, files=table.files, trace=trace
+        )
 
 
 @contextmanager
@@ -161,7 +165,6 @@ def stream_file(
     share: Share,
     name: str,
     timeout: httpx.Timeout,
-    trace: Callable[[str, dict[str, Any]], None],
 ) -> Iterator[httpx.Response]:
     """Ask a share for one of its files.
 
@@ -169,7 +172,6 @@ def stream_file(
         share: The open share.
         name: The file name, such as ``pipeline001.zip``.
         timeout: Connect and read timeouts.
-        trace: Receives connection events so a stalled request can be stopped.
 
     Yields:
         The response, with the file as its body.
@@ -189,7 +191,7 @@ def stream_file(
         click: click,
     }
     with share.client.stream(
-        "POST", share.action, data=data, timeout=timeout, extensions={"trace": trace}
+        "POST", share.action, data=data, timeout=timeout, extensions={"trace": share.trace}
     ) as response:
         response.raise_for_status()
         if response.headers.get("content-type", "").startswith("text/html"):
