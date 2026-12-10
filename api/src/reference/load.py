@@ -2240,10 +2240,12 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
         loaded = list(session.scalars(query))
 
     to_check: list[tuple[str, str, str | None, list[Source]]] = []
+    run_ids: list[int] = []
     for run in loaded:
         sources = find_sources(engine, run.layer, run.state, federal_only=run.federal_only)
         if any(source.access_type == "file" for source in sources):
             to_check.append((run.layer, run.state, run.source_version, sources))
+            run_ids.append(run.id)
 
     versions: dict[str, tuple[str | None, str | None]] = {}
     checks: list[dict[str, Any]] = []
@@ -2254,7 +2256,13 @@ def check_sources(engine: Engine, *, progress: SourcesProgress | None = None) ->
 
     if checks:
         with engine.begin() as connection:
-            connection.execute(insert(SourceCheck), checks)
+            connection.execute(
+                insert(SourceCheck),
+                [
+                    {**check, "load_run_id": run_id}
+                    for check, run_id in zip(checks, run_ids, strict=True)
+                ],
+            )
     log.info(
         "sources_checked",
         checked=len(checks),

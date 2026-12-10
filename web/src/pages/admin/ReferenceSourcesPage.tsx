@@ -677,7 +677,7 @@ export function ReferenceSourcesPage() {
             </Alert>
           )}
           {lastCheck?.checked_at && lastCheck.updates.length === 0 && (
-            <Text>Every loaded layer is up to date.</Text>
+            <Text>No updates found for the layers checked.</Text>
           )}
           {lastCheck && lastCheck.updates.length > 0 && (
             <Table.ScrollContainer minWidth={0} type="native">

@@ -131,6 +131,35 @@ the file's fields for it.
 A separate change check asks each source for its current version or last-updated date without downloading the data. It
 runs weekly and records the result in `public.source_checks`. A check never starts a load.
 
+Each result records the load it checked and counts only for that load. Once the layer is loaded again for the state, the
+result is no longer shown, even if the check was running during the load. The new load has no result until the next
+check, and never gets one if its sources are all services or shares.
+
+### Rolling Back
+
+An API from before `federal_only` checks every state against its own source first, so its update results are wrong for
+states loaded federal-only.
+
+- **Roll back the API only.** Leave the reference migrations in place; the older API works with them, and
+  `public.load_runs` keeps which loads were federal-only.
+- **Pause change checks** while the older API is serving: stop the weekly check, and don't use **Check for updates** or
+  act on its results. The newer API ignores checks the older one recorded. After upgrading again, run a check.
+- **If the schema has to be downgraded** below `7d1e5c0a9b42`, save the federal-only loads first. The downgrade drops the
+  column, and upgrading again marks every load as not federal-only:
+
+  ```sql
+  CREATE TABLE public.federal_only_runs AS SELECT id FROM public.load_runs WHERE federal_only;
+  ```
+
+  After upgrading again, and before any change check, put them back:
+
+  ```sql
+  UPDATE public.load_runs SET federal_only = true WHERE id IN (SELECT id FROM public.federal_only_runs);
+  DROP TABLE public.federal_only_runs;
+  ```
+
+  If they weren't saved, load the affected layers again. Until then their update results can't be trusted.
+
 ### Maintainer Admin Page
 
 **Load:**

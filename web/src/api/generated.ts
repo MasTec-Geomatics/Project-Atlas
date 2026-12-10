@@ -1966,6 +1966,9 @@ export const getReferenceListSourceChecksUrl = () => {
 /**
  * Read what the last change check found.
  *
+ * A check counts only for the load it checked. A layer and state loaded again since is
+ * left out until it's checked again.
+ *
  * Args:
  *     engine: Engine for the reference database.
  *
@@ -2019,6 +2022,9 @@ export type ReferenceListSourceChecksQueryError = ErrorType<unknown>;
 /**
  * Read what the last change check found.
  *
+ * A check counts only for the load it checked. A layer and state loaded again since is
+ * left out until it's checked again.
+ *
  * Args:
  *     engine: Engine for the reference database.
  *
@@ -2049,6 +2055,9 @@ export function useReferenceListSourceChecks<
 ): DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * Read what the last change check found.
+ *
+ * A check counts only for the load it checked. A layer and state loaded again since is
+ * left out until it's checked again.
  *
  * Args:
  *     engine: Engine for the reference database.
@@ -2081,6 +2090,9 @@ export function useReferenceListSourceChecks<
 /**
  * Read what the last change check found.
  *
+ * A check counts only for the load it checked. A layer and state loaded again since is
+ * left out until it's checked again.
+ *
  * Args:
  *     engine: Engine for the reference database.
  *
@@ -2103,6 +2115,9 @@ export function useReferenceListSourceChecks<
 ): UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 /**
  * Read what the last change check found.
+ *
+ * A check counts only for the load it checked. A layer and state loaded again since is
+ * left out until it's checked again.
  *
  * Args:
  *     engine: Engine for the reference database.

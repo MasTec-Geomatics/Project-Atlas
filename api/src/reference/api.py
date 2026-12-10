@@ -762,6 +762,9 @@ def run_source_checks(engine: ReferenceEngine) -> StreamingResponse:
 def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
     """Read what the last change check found.
 
+    A check counts only for the load it checked. A layer and state loaded again since is
+    left out until it's checked again.
+
     Args:
         engine: Engine for the reference database.
 
@@ -769,27 +772,31 @@ def list_source_checks(engine: ReferenceEngine) -> SourceChecksRead:
         When the last check ran, and each loaded layer and state whose newest check found
         a newer file or an error, with when it was last loaded.
     """
+    loaded = (
+        select(LoadRun.id, LoadRun.finished_at)
+        .where(LoadRun.status == "succeeded")
+        .ext(distinct_on(LoadRun.layer, LoadRun.state))
+        .order_by(LoadRun.layer, LoadRun.state, LoadRun.started_at.desc())
+        .subquery()
+    )
     newest = (
-        select(SourceCheck)
+        select(SourceCheck, loaded.c.finished_at)
+        .join(loaded, SourceCheck.load_run_id == loaded.c.id)
         .ext(distinct_on(SourceCheck.layer, SourceCheck.state))
         .order_by(SourceCheck.layer, SourceCheck.state, SourceCheck.checked_at.desc())
     )
-    pulled = (
-        select(LoadRun.layer, LoadRun.state, func.max(LoadRun.finished_at))
-        .where(LoadRun.status == "succeeded")
-        .group_by(LoadRun.layer, LoadRun.state)
-    )
     with Session(engine) as session:
-        checked_at = session.scalar(select(func.max(SourceCheck.checked_at)))
-        last_pulled = {(layer, state): at for layer, state, at in session.execute(pulled)}
+        checked_at = session.scalar(
+            select(func.max(SourceCheck.checked_at)).where(SourceCheck.load_run_id.is_not(None))
+        )
         updates = [
             SourceUpdateRead(
                 layer=check.layer,
                 state=check.state,
-                last_pulled=last_pulled.get((check.layer, check.state)),
+                last_pulled=last_pulled,
                 error=check.error,
             )
-            for check in session.scalars(newest)
+            for check, last_pulled in session.execute(newest)
             if check.update_available or check.error is not None
         ]
     return SourceChecksRead(checked_at=checked_at, updates=updates)

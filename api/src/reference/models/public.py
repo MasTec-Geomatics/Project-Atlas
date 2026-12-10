@@ -6,6 +6,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     Identity,
     Index,
     func,
@@ -97,11 +98,16 @@ class LoadRun(ReferenceBase):
 
 
 class SourceCheck(ReferenceBase):
-    """One row per change check of a layer's source for a state."""
+    """One row per change check of a layer's source for a state.
+
+    ``load_run_id`` is the load whose version was checked. The result says nothing about
+    any later load. It's empty for checks from before it was recorded.
+    """
 
     __tablename__ = "source_checks"
     __table_args__ = (
         Index(None, "layer", "state", "checked_at"),
+        Index(None, "load_run_id"),
         {"schema": "public"},
     )
 
@@ -112,3 +118,6 @@ class SourceCheck(ReferenceBase):
     source_version: Mapped[str | None]
     update_available: Mapped[bool]
     error: Mapped[str | None]
+    load_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("public.load_runs.id", ondelete="CASCADE")
+    )

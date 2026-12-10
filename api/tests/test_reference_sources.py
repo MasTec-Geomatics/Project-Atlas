@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, insert
 
 from src.app import app
+from src.reference import load
 from src.reference.load import plan_loads, run_loads
 from src.reference.models.public import LoadRun, SourceCheck
 from tests.conftest import Provider, Share
@@ -212,8 +213,31 @@ def test_check_passes_the_share_file_name(api_engine: Engine, share: Share, tmp_
     assert share.downloads() == ["well001.zip"]
 
 
+def add_run(engine: Engine, layer: str, state: str, finished: datetime) -> int:
+    """Insert one successful ``public.load_runs`` row and return its id."""
+    with engine.begin() as connection:
+        return connection.execute(
+            insert(LoadRun)
+            .values(
+                layer=layer,
+                state=state,
+                status="succeeded",
+                started_at=finished,
+                finished_at=finished,
+            )
+            .returning(LoadRun.id)
+        ).scalar_one()
+
+
 def add_check(
-    engine: Engine, layer: str, state: str, checked: datetime, *, update: bool, error: str | None
+    engine: Engine,
+    layer: str,
+    state: str,
+    checked: datetime,
+    *,
+    run_id: int | None,
+    update: bool,
+    error: str | None,
 ) -> None:
     """Insert one ``public.source_checks`` row."""
     with engine.begin() as connection:
@@ -224,6 +248,7 @@ def add_check(
                 checked_at=checked,
                 update_available=update,
                 error=error,
+                load_run_id=run_id,
             )
         )
 
@@ -295,37 +320,64 @@ def test_run_source_checks_failure(api_engine: Engine, provider: Provider) -> No
 def test_updates_from_the_last_check(api_engine: Engine) -> None:
     """Only the layers whose last check found an update or an error are listed."""
     pulled = datetime(2026, 11, 1, tzinfo=UTC)
-    with api_engine.begin() as connection:
-        connection.execute(
-            insert(LoadRun).values(
-                layer="boundaries.states",
-                state="TX",
-                status="succeeded",
-                started_at=pulled,
-                finished_at=pulled,
-            )
-        )
+    states_tx = add_run(api_engine, "boundaries.states", "TX", pulled)
+    states_la = add_run(api_engine, "boundaries.states", "LA", pulled)
+    wetlands = add_run(api_engine, "hydro.wetlands", "TX", pulled)
     first = datetime(2026, 11, 2, tzinfo=UTC)
     last = datetime(2026, 11, 9, tzinfo=UTC)
-    add_check(api_engine, "boundaries.states", "TX", first, update=False, error=None)
-    add_check(api_engine, "boundaries.states", "TX", last, update=True, error=None)
-    add_check(api_engine, "boundaries.states", "LA", last, update=False, error=None)
-    add_check(api_engine, "hydro.wetlands", "TX", last, update=False, error="HTTP 404")
+    for layer, state, checked, run_id, update, error in (
+        ("boundaries.states", "TX", first, states_tx, False, None),
+        ("boundaries.states", "TX", last, states_tx, True, None),
+        ("boundaries.states", "LA", last, states_la, False, None),
+        ("hydro.wetlands", "TX", last, wetlands, False, "HTTP 404"),
+    ):
+        add_check(api_engine, layer, state, checked, run_id=run_id, update=update, error=error)
 
     response = client.get(f"{URL}/checks")
 
+    pulled_text = "2026-11-01T00:00:00Z"
     assert response.json() == {
         "checked_at": "2026-11-09T00:00:00Z",
         "updates": [
             {
                 "layer": "boundaries.states",
                 "state": "TX",
-                "last_pulled": "2026-11-01T00:00:00Z",
+                "last_pulled": pulled_text,
                 "error": None,
             },
-            {"layer": "hydro.wetlands", "state": "TX", "last_pulled": None, "error": "HTTP 404"},
+            {
+                "layer": "hydro.wetlands",
+                "state": "TX",
+                "last_pulled": pulled_text,
+                "error": "HTTP 404",
+            },
         ],
     }
+
+
+def test_load_during_a_check_drops_its_result(api_engine: Engine, provider: Provider) -> None:
+    """A check that started before a load finished says nothing about the new load."""
+    load_wetlands(api_engine, provider, ["TX"])
+    (provider.folder / "wetlands.zip").unlink()
+    load.check_sources(api_engine)
+    assert len(client.get(f"{URL}/checks").json()["updates"]) == 1
+
+    def load_again(*_: object) -> None:
+        """Finish another load once the check has read which loads to check."""
+        add_run(api_engine, "hydro.wetlands", "TX", datetime.now(UTC))
+
+    load.check_sources(api_engine, progress=load_again)
+
+    assert client.get(f"{URL}/checks").json()["updates"] == []
+
+
+def test_check_without_its_load_is_not_shown(api_engine: Engine) -> None:
+    """A check from an API that didn't record the load counts as not checked."""
+    when = datetime(2026, 11, 1, tzinfo=UTC)
+    add_run(api_engine, "hydro.wetlands", "TX", when)
+    add_check(api_engine, "hydro.wetlands", "TX", when, run_id=None, update=True, error=None)
+
+    assert client.get(f"{URL}/checks").json() == {"checked_at": None, "updates": []}
 
 
 def test_no_checks_yet(api_engine: Engine) -> None:
