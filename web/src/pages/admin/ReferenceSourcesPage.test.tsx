@@ -1,4 +1,4 @@
-import { screen } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
@@ -85,5 +85,56 @@ describe("/admin/reference/sources updates", () => {
 
     expect(await screen.findByText(/Loads not checked: 1\./)).toBeInTheDocument();
     expect(screen.queryByText(/Loads checked/)).not.toBeInTheDocument();
+  });
+});
+
+describe("/admin/reference/sources heavy scheduling", () => {
+  it("preserves a concurrent Heavy change until the switch is edited", async () => {
+    const sourceUrl = "/api/v1/reference/sources";
+    async function wetlandsSource() {
+      const sources = (await (await fetch(sourceUrl)).json()) as {
+        id: number;
+        layer: string;
+        is_heavy: boolean;
+      }[];
+      return sources.find((source) => source.layer === "hydro.wetlands")!;
+    }
+
+    const user = userEvent.setup();
+    const page = renderRoute("/admin/reference/sources");
+    const edit = { name: /Edit.*wetlands/i };
+    const save = { name: "Save" };
+    await user.click(await screen.findByRole("button", edit));
+    expect(await screen.findByRole("switch", { name: /^Heavy\b/ })).not.toBeChecked();
+
+    const source = await wetlandsSource();
+    const concurrent = await fetch(`${sourceUrl}/${source.id}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Reference-Maintainer-Token": "test-reference-maintainer",
+      },
+      body: JSON.stringify({ is_heavy: true }),
+    });
+    expect(concurrent.ok).toBe(true);
+
+    await user.type(screen.getByLabelText("Attribution"), "Updated credit");
+    await user.click(screen.getByRole("button", save));
+    await waitFor(() => expect(screen.queryByRole("button", save)).not.toBeInTheDocument());
+    expect((await wetlandsSource()).is_heavy).toBe(true);
+    page.unmount();
+    renderRoute("/admin/reference/sources");
+
+    await user.click(await screen.findByRole("button", edit));
+    const heavy = await screen.findByRole("switch", { name: /^Heavy\b/ });
+    expect(heavy).toBeChecked();
+    await user.click(heavy);
+    await user.type(
+      await screen.findByLabelText(/^Source maintainer token/),
+      "test-reference-maintainer",
+    );
+    await user.click(screen.getByRole("button", save));
+    await waitFor(() => expect(screen.queryByRole("button", save)).not.toBeInTheDocument());
+    expect((await wetlandsSource()).is_heavy).toBe(false);
   });
 });

@@ -19,11 +19,12 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from compression.zstd import ZstdError
 from datetime import datetime
+from secrets import compare_digest
 from typing import Annotated, Any, Literal
 
 import httpx
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Engine, and_, false, func, select
@@ -31,6 +32,7 @@ from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from src.core.config import settings
 from src.core.database import reference_engine
 from src.reference.load import (
     CheckedLink,
@@ -171,6 +173,7 @@ class SourceCreate(BaseModel):
         license: Source license.
         attribution: Required attribution text.
         is_enabled: Whether loads use this source.
+        is_heavy: Whether loads using this source count toward the heavy load limit.
     """
 
     layer: str
@@ -185,6 +188,7 @@ class SourceCreate(BaseModel):
     license: str | None = None
     attribution: str | None = None
     is_enabled: bool = True
+    is_heavy: bool = False
 
 
 class SourceUpdate(BaseModel):
@@ -201,6 +205,7 @@ class SourceUpdate(BaseModel):
         license: Source license.
         attribution: Required attribution text.
         is_enabled: Whether loads use this source.
+        is_heavy: Whether loads using this source count toward the heavy load limit.
     """
 
     download_url: str | None = Field(default=None, pattern=URL_PATTERN)
@@ -213,6 +218,7 @@ class SourceUpdate(BaseModel):
     license: str | None = None
     attribution: str | None = None
     is_enabled: bool | None = None
+    is_heavy: bool = False
 
 
 class SourceRead(BaseModel):
@@ -232,6 +238,7 @@ class SourceRead(BaseModel):
         license: Source license.
         attribution: Required attribution text.
         is_enabled: Whether loads use this source.
+        is_heavy: Whether loads using this source count toward the heavy load limit.
         updated_at: When the row was last changed.
     """
 
@@ -250,6 +257,7 @@ class SourceRead(BaseModel):
     license: str | None
     attribution: str | None
     is_enabled: bool
+    is_heavy: bool
     updated_at: datetime
 
 
@@ -618,13 +626,26 @@ def list_sources(engine: ReferenceEngine) -> list[SourceRead]:
         return [SourceRead.model_validate(source) for source in session.scalars(query)]
 
 
+def require_source_maintainer(request: Request) -> None:
+    """Require the configured maintainer credential for a Heavy classification write."""
+    configured = settings.reference_source_maintainer_token
+    token = request.headers.get("X-Reference-Maintainer-Token", "")
+    if (
+        configured is None
+        or not token
+        or not compare_digest(token.encode(), configured.get_secret_value().encode())
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "A source maintainer token is required.")
+
+
 @router.post("/sources", status_code=status.HTTP_201_CREATED)
-def create_source(body: SourceCreate, engine: ReferenceEngine) -> SourceRead:
+def create_source(body: SourceCreate, engine: ReferenceEngine, request: Request) -> SourceRead:
     """Add a source. A layer can have several sources for one state, such as one per county.
 
     Args:
         body: The new source.
         engine: Engine for the reference database.
+        request: Request carrying the maintainer credential for a heavy source.
 
     Returns:
         The saved source.
@@ -632,6 +653,8 @@ def create_source(body: SourceCreate, engine: ReferenceEngine) -> SourceRead:
     Raises:
         HTTPException: 422 for an unknown layer or state code.
     """
+    if body.is_heavy:
+        require_source_maintainer(request)
     check_layer_and_state(body.layer, body.state)
 
     with Session(engine) as session, session.begin():
@@ -643,13 +666,16 @@ def create_source(body: SourceCreate, engine: ReferenceEngine) -> SourceRead:
 
 
 @router.patch("/sources/{source_id}")
-def update_source(source_id: int, body: SourceUpdate, engine: ReferenceEngine) -> SourceRead:
+def update_source(
+    source_id: int, body: SourceUpdate, engine: ReferenceEngine, request: Request
+) -> SourceRead:
     """Change a source. Only the fields sent are changed.
 
     Args:
         source_id: The source's id.
         body: The fields to change.
         engine: Engine for the reference database.
+        request: Request carrying the maintainer credential for Heavy changes.
 
     Returns:
         The updated source.
@@ -657,6 +683,8 @@ def update_source(source_id: int, body: SourceUpdate, engine: ReferenceEngine) -
     Raises:
         HTTPException: 404 when there is no source with that id.
     """
+    if "is_heavy" in body.model_fields_set:
+        require_source_maintainer(request)
     with Session(engine) as session, session.begin():
         source = session.get(Source, source_id)
         if source is None:

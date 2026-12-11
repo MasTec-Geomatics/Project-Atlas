@@ -109,6 +109,7 @@ def test_sources_columns(reference_engine: Engine) -> None:
         "attribution",
         "is_enabled",
         "updated_at",
+        "is_heavy",
     ]
 
 

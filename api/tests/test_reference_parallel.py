@@ -296,3 +296,30 @@ def test_every_source_host_keeps_its_limit(
 
     assert len(runs) == 2
     assert most_at_once(runs) == 1
+
+
+def test_heavy_loads_wait_without_blocking_a_light_load(
+    clean_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A heavy source anywhere in a plan uses one slot, leaving room for light loads."""
+    monkeypatch.setattr(
+        load, "settings", settings.model_copy(update={"reference_max_heavy_loads": 1})
+    )
+    state_wetlands(clean_engine, provider.folder, provider.paced_url, ["TX", "LA", "OK"])
+    for state in ("TX", "LA"):
+        name = f"heavy_{state.lower()}"
+        write_zip(provider.folder, name, WETLANDS)
+        add_source(
+            clean_engine,
+            layer="hydro.wetlands",
+            state=state,
+            download_url=f"{provider.paced_url}/{name}.zip",
+            is_heavy=True,
+        )
+
+    with recorded_runs(clean_engine) as runs:
+        load_wetlands(clean_engine, ["TX", "LA", "OK"])
+
+    assert {run.state for run in runs} == {"TX", "LA", "OK"}
+    assert most_at_once([run for run in runs if run.state in {"TX", "LA"}]) == 1
+    assert most_at_once([run for run in runs if run.state in {"TX", "OK"}]) == 2
