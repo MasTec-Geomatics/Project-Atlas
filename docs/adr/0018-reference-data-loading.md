@@ -132,13 +132,15 @@ Several loads run at once, across every load request:
 
 1. Record the affected run IDs, layers, states, and `federal_only` values from `GET /api/v1/reference/loads`.
    Save the Heavy change before submitting replacement requests.
-2. If replacing a `boundaries.states` run, stop submitting loads that need its outline. Cancel affected queued or
-   running loads that clip to that state's outline **before** canceling the outline, including dependents in other
-   requests. Use `GET /api/v1/reference/loads` to verify each recorded dependent run by ID. Proceed only when each
-   is `canceled` or otherwise terminal (`failed` or `succeeded`). A run missing from this endpoint may have been
-   superseded. Verify its terminal status by ID in `public.load_runs` before proceeding. If a dependent has
-   reached swapping, let it finish and record it for retry if it used the old outline. The original request can
-   release its dependents as soon as its outline run ends, even while the replacement is still queued.
+2. If replacing a `boundaries.states` run, pause new load requests for that state. Record and cancel every other
+   queued or running load for the state **before** canceling the outline, across all requests and both
+   `federal_only` modes. A queued run keeps its planned clipping settings, which the load list does not show.
+   Use `GET /api/v1/reference/loads` to verify each recorded run by ID. Proceed only when each is terminal
+   (`canceled`, `failed`, or `succeeded`). A run missing from this endpoint may have been superseded. Verify
+   its terminal status by ID in `public.load_runs` before proceeding. If a run has reached swapping, let it
+   finish. Record every pair from this step for retry after verifying the replacement outline, even if its run
+   finished while you were canceling loads. The original request can release its dependents as soon as its
+   outline run ends, even while the replacement is still queued.
 3. Use **Cancel** on **Load layers** for the other affected runs. Verify their terminal status by run ID before
    resubmitting. Submit replacement outlines in their own request. Use `GET /api/v1/reference/loads` to identify
    each new outline run ID and confirm it reports `status: succeeded` and `rows_loaded > 0`. Then verify the
