@@ -115,6 +115,9 @@ Several loads run at once, across every load request:
 - **Heavy-load limit:** at most `REFERENCE_MAX_HEAVY_LOADS` loads with a heavy source run at once (default 1).
   Mark memory-intensive sources **Heavy** in the admin page. A load counts toward this limit if any of its sources
   are heavy. Other loads can start while a heavy load waits, subject to the overall and provider limits.
+  The classification is set when the load is requested. To apply a Heavy change to affected queued loads, save the
+  change, use **Cancel** on **Load layers**, wait for cancellation, and submit the same loads again in the same mode.
+  If a load starts before it can be canceled, cancel it before swapping or let it finish before resubmitting.
 - **One download per link:** loads that share a link, such as five states' counties from one national file, wait while
   the first one downloads it, then all read the same kept file at once. The download is deleted after the last load
   using it finishes, unless one of them failed.

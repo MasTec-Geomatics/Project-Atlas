@@ -105,7 +105,7 @@ describe("/admin/reference/sources heavy scheduling", () => {
     const edit = { name: /Edit.*wetlands/i };
     const save = { name: "Save" };
     await user.click(await screen.findByRole("button", edit));
-    expect(await screen.findByLabelText("Heavy")).not.toBeChecked();
+    expect(await screen.findByRole("switch", { name: /^Heavy\b/ })).not.toBeChecked();
 
     const source = await wetlandsSource();
     const concurrent = await fetch(`${sourceUrl}/${source.id}`, {
@@ -123,7 +123,7 @@ describe("/admin/reference/sources heavy scheduling", () => {
     renderRoute("/admin/reference/sources");
 
     await user.click(await screen.findByRole("button", edit));
-    const heavy = await screen.findByLabelText("Heavy");
+    const heavy = await screen.findByRole("switch", { name: /^Heavy\b/ });
     expect(heavy).toBeChecked();
     await user.click(heavy);
     await user.click(screen.getByRole("button", save));

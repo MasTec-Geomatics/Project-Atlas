@@ -320,13 +320,23 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
       license: form.license || null,
       attribution: form.attribution || null,
       is_enabled: form.isEnabled,
-      is_heavy: form.isHeavy,
     };
     if (editing) {
-      update.mutate({ sourceId: editing.id, data: settings });
+      update.mutate({
+        sourceId: editing.id,
+        data: {
+          ...settings,
+          ...(form.isHeavy !== editing.is_heavy ? { is_heavy: form.isHeavy } : {}),
+        },
+      });
     } else {
       create.mutate({
-        data: { layer: form.layer, state: federal ? null : form.state, ...settings },
+        data: {
+          layer: form.layer,
+          state: federal ? null : form.state,
+          ...settings,
+          is_heavy: form.isHeavy,
+        },
       });
     }
   }
@@ -528,6 +538,7 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
 
       <Switch
         label="Heavy"
+        description="Applies to new load requests. On Load layers, cancel and resubmit affected queued loads."
         checked={form.isHeavy}
         onChange={(event) => setForm({ ...form, isHeavy: event.currentTarget.checked })}
       />
