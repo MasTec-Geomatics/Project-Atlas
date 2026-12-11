@@ -130,7 +130,8 @@ Several loads run at once. The API process shares these limits across its load r
 
 ### Recovering Queued Loads After a Heavy Change
 
-1. If replacing a `boundaries.states` run, pause new load requests for that state before listing active runs.
+1. If replacing a `boundaries.states` run, pause new load requests for that state. Wait for every in-flight
+   `POST /api/v1/reference/loads` that includes the state to finish before listing active runs.
    Record the affected run IDs, layers, states, and `federal_only` values from `GET /api/v1/reference/loads`.
    Save the Heavy change before submitting replacement requests.
 2. Before canceling a `boundaries.states` run, record and cancel every other queued or running load for the

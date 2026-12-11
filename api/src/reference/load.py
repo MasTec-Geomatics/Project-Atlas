@@ -575,17 +575,31 @@ def run_loads(
     queued = [loads for loads in plans if id(loads) in run_of]
     outlines = [loads for loads in queued if loads[0].layer == STATES_LAYER]
     others = [loads for loads in queued if loads[0].layer != STATES_LAYER]
-    LINKS.add(queued)
+    planned_runs = [(run_of[id(loads)], loads) for loads in queued]
+    try:
+        futures = SCHEDULER.register(engine, planned_runs)
+    except SQLAlchemyError as registration_error:
+        futures = {}
+        for run_id, loads in planned_runs:
+            future: Future[None] = Future()
+            futures[run_id] = future
+            run_log = log.bind(layer=loads[0].layer, state=loads[0].state, run_id=run_id)
+            try:
+                succeeded = reconcile_failed_run(
+                    engine, run_id, registration_error, run_log, "load_not_started"
+                )
+            except LoadOutcomeUnknownError as unknown_error:
+                future.set_exception(unknown_error)
+            else:
+                if succeeded:
+                    future.set_result(None)
+                else:
+                    future.set_exception(registration_error)
     for group in (outlines, others):
-        futures = [
-            SCHEDULER.submit(
-                load_hosts(loads),
-                partial(run_plan, engine, loads, run_of[id(loads)]),
-                is_heavy=any(source.is_heavy for source in loads),
-            )
-            for loads in group
-        ]
-        for loads, future in zip(group, futures, strict=True):
+        ids = [run_of[id(loads)] for loads in group]
+        SCHEDULER.submit(ids)
+        for loads, run_id in zip(group, ids, strict=True):
+            future = futures[run_id]
             error = future.exception()
             pair = id(loads)
             if isinstance(error, LoadOutcomeUnknownError):
@@ -683,8 +697,15 @@ def host_limit(host: str) -> int:
     return HOST_LOAD_LIMITS.get(host, settings.reference_loads_per_host)
 
 
-# A queued load: its servers, work, future, and whether it needs a heavy slot.
-QueuedLoad = tuple[Sequence[str], Callable[[], None], Future[None], bool]
+@dataclass
+class QueuedLoad:
+    """A registered plan waiting for admission."""
+
+    loads: Sequence[Load]
+    hosts: Sequence[str]
+    work: Callable[[], None]
+    future: Future[None]
+    is_heavy: bool
 
 
 class LoadScheduler:
@@ -698,30 +719,70 @@ class LoadScheduler:
     """
 
     def __init__(self) -> None:
-        self._queue: list[QueuedLoad] = []
+        self._pending: dict[int, QueuedLoad] = {}
+        self._queue: list[int] = []
         self._running = 0
         self._running_heavy = 0
         self._running_on: dict[str, int] = defaultdict(int)
         self._lock = threading.Lock()
 
-    def submit(
-        self, hosts: Sequence[str], work: Callable[[], None], *, is_heavy: bool
-    ) -> Future[None]:
-        """Queue a load and return its future, starting it now if there's room.
-
-        Args:
-            hosts: Every provider server the load reads from.
-            work: The load to run.
-            is_heavy: Whether the load uses at least one heavy source.
-
-        Returns:
-            The future that holds the load's result or error.
-        """
-        future: Future[None] = Future()
+    def register(
+        self, engine: Engine, plans: Sequence[tuple[int, Sequence[Load]]]
+    ) -> dict[int, Future[None]]:
+        """Reserve links for live plans, including those waiting for outlines."""
+        if not plans:
+            return {}
+        futures: dict[int, Future[None]] = {}
         with self._lock:
-            self._queue.append((hosts, work, future, is_heavy))
+            with engine.connect() as connection:
+                live = set(
+                    connection.scalars(
+                        select(LoadRun.id).where(
+                            LoadRun.id.in_([run_id for run_id, _ in plans]),
+                            LoadRun.status == "queued",
+                        )
+                    )
+                )
+            LINKS.add([loads for run_id, loads in plans if run_id in live])
+            for run_id, loads in plans:
+                future: Future[None] = Future()
+                futures[run_id] = future
+                if run_id not in live:
+                    future.set_result(None)
+                    continue
+                self._pending[run_id] = QueuedLoad(
+                    loads,
+                    load_hosts(loads),
+                    partial(run_plan, engine, loads, run_id),
+                    future,
+                    any(source.is_heavy for source in loads),
+                )
+        return futures
+
+    def submit(self, run_ids: Sequence[int]) -> None:
+        """Make registered plans eligible to run after their prerequisites finish."""
+        with self._lock:
+            self._queue.extend(run_id for run_id in run_ids if run_id in self._pending)
             self._start_what_fits()
-        return future
+
+    def cancel_queued(self, engine: Engine, run_id: int) -> bool:
+        """Commit the queued cancellation before releasing its future and links."""
+        with self._lock:
+            with engine.begin() as connection:
+                result = connection.execute(
+                    update(LoadRun)
+                    .where(LoadRun.id == run_id, LoadRun.status == "queued")
+                    .values(status="canceled", finished_at=func.now())
+                )
+            if not result.rowcount:
+                return False
+            queued = self._pending.pop(run_id, None)
+            if queued is not None:
+                if run_id in self._queue:
+                    self._queue.remove(run_id)
+                LINKS.finish(queued.loads, [], run_id=run_id, succeeded=True)
+                queued.future.set_result(None)
+            return True
 
     def _fits(self, hosts: Sequence[str]) -> bool:
         """Return whether a load on these servers can start now."""
@@ -729,18 +790,18 @@ class LoadScheduler:
 
     def _start_what_fits(self) -> None:
         """Start every queued load that has room, in queue order. Holds ``_lock``."""
-        waiting: list[QueuedLoad] = []
-        for queued in self._queue:
-            hosts, _, future, is_heavy = queued
+        waiting: list[int] = []
+        for run_id in self._queue:
+            queued = self._pending[run_id]
+            hosts, is_heavy = queued.hosts, queued.is_heavy
             if (
                 self._running >= settings.reference_max_loads
                 or (is_heavy and self._running_heavy >= settings.reference_max_heavy_loads)
                 or not self._fits(hosts)
             ):
-                waiting.append(queued)
+                waiting.append(run_id)
                 continue
-            if not future.set_running_or_notify_cancel():
-                continue
+            del self._pending[run_id]
             self._running += 1
             if is_heavy:
                 self._running_heavy += 1
@@ -753,13 +814,13 @@ class LoadScheduler:
 
     def _run(self, queued: QueuedLoad) -> None:
         """Run one load, then free its room and start whatever now fits."""
-        hosts, work, future, is_heavy = queued
+        hosts, is_heavy = queued.hosts, queued.is_heavy
         try:
-            work()
+            queued.work()
         except BaseException as error:
-            future.set_exception(error)
+            queued.future.set_exception(error)
         else:
-            future.set_result(None)
+            queued.future.set_result(None)
         finally:
             with self._lock:
                 self._running -= 1
@@ -994,13 +1055,7 @@ def cancel_run(engine: Engine, run_id: int) -> bool:
     Returns:
         ``False`` when the load isn't queued, or isn't running in this API process.
     """
-    with engine.begin() as connection:
-        result = connection.execute(
-            update(LoadRun)
-            .where(LoadRun.id == run_id, LoadRun.status == "queued")
-            .values(status="canceled", finished_at=func.now())
-        )
-    if result.rowcount:
+    if SCHEDULER.cancel_queued(engine, run_id):
         log.info("load_canceled", run_id=run_id, queued=True)
         return True
     return cancel_load(run_id)
