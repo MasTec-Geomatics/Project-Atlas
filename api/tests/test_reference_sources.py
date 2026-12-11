@@ -887,3 +887,19 @@ def test_only_retrieval_settings_invalidate_source_verification(
     assert bool(updates) is requires_reload
     if requires_reload:
         assert updates[0]["error"] is None
+
+
+def test_create_edit_and_list_heavy_source(api_engine: Engine) -> None:
+    default = client.post(URL, json=PLACES_SOURCE)
+    assert default.status_code == 201
+    assert default.json()["is_heavy"] is False
+    created = client.post(URL, json={**PLACES_SOURCE, "state": "TX", "is_heavy": True})
+    assert created.status_code == 201
+    assert created.json()["is_heavy"] is True
+
+    source_url = f"{URL}/{created.json()['id']}"
+    edited = client.patch(source_url, json={"is_heavy": False})
+    assert edited.status_code == 200
+    assert edited.json()["is_heavy"] is False
+    assert client.patch(source_url, json={"is_heavy": True}).json()["is_heavy"] is True
+    assert [source["is_heavy"] for source in client.get(URL).json()] == [False, True]
