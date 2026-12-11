@@ -134,12 +134,29 @@ Several loads run at once, across every load request:
    Save the Heavy change before submitting replacement requests.
 2. If replacing a `boundaries.states` run, stop submitting loads that need its outline. Cancel affected queued or
    running loads that clip to that state's outline **before** canceling the outline, including dependents in other
-   requests. On **Load layers**, wait for them to show **Canceled**. If a dependent has reached swapping, let it finish
-   and include it in the later retry if it needs the replacement outline. The original request can release its
-   dependents as soon as its original outline run ends, even if a replacement is still queued.
-3. Use **Cancel** on **Load layers** for the other affected queued runs and wait for cancellation. If a run has
-   already started, cancel it before swapping or let it finish. Submit any replacement outlines in their own
-   request and confirm that each needed outline shows **Succeeded** before submitting dependent retries.
+   requests. Use `GET /api/v1/reference/loads` to verify each recorded dependent run by ID. Proceed only when each
+   is `canceled` or otherwise terminal (`failed` or `succeeded`). A run missing from this endpoint may have been
+   superseded. Verify its terminal status by ID in `public.load_runs` before proceeding. If a dependent has
+   reached swapping, let it finish and record it for retry if it used the old outline. The original request can
+   release its dependents as soon as its outline run ends, even while the replacement is still queued.
+3. Use **Cancel** on **Load layers** for the other affected runs. Verify their terminal status by run ID before
+   resubmitting. Submit replacement outlines in their own request. Use `GET /api/v1/reference/loads` to identify
+   each new outline run ID and confirm it reports `status: succeeded` and `rows_loaded > 0`. Then verify the
+   needed outline in the reference database. For Texas, run:
+
+   ```sql
+   SELECT count(*) AS outline_rows,
+          count(*) FILTER (
+              WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
+                AND ST_Dimension(geom) = 2 AND ST_IsValid(geom)
+          ) AS usable_rows
+   FROM boundaries.states
+   WHERE state = 'TX';
+   ```
+
+   Confirm that both counts are equal and greater than zero for each needed state. Keep dependent retries on hold
+   if either check fails. Correct the outline source or filter and retry the outline first.
+
 4. Resubmit the remaining affected pairs in their original mode. For only the canceled states of a federal-only
    batch, send those exact pairs with `federal_only: true` to `POST /api/v1/reference/loads`. For example, if Texas
    and Louisiana were canceled for wetlands, send:
