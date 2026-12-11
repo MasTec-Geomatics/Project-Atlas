@@ -171,6 +171,7 @@ class SourceCreate(BaseModel):
         license: Source license.
         attribution: Required attribution text.
         is_enabled: Whether loads use this source.
+        is_heavy: Whether loads using this source count toward the heavy load limit.
     """
 
     layer: str
@@ -185,6 +186,7 @@ class SourceCreate(BaseModel):
     license: str | None = None
     attribution: str | None = None
     is_enabled: bool = True
+    is_heavy: bool = False
 
 
 class SourceUpdate(BaseModel):
@@ -201,6 +203,7 @@ class SourceUpdate(BaseModel):
         license: Source license.
         attribution: Required attribution text.
         is_enabled: Whether loads use this source.
+        is_heavy: Whether loads using this source count toward the heavy load limit.
     """
 
     download_url: str | None = Field(default=None, pattern=URL_PATTERN)
@@ -213,6 +216,7 @@ class SourceUpdate(BaseModel):
     license: str | None = None
     attribution: str | None = None
     is_enabled: bool | None = None
+    is_heavy: bool = False
 
 
 class SourceRead(BaseModel):
@@ -232,6 +236,7 @@ class SourceRead(BaseModel):
         license: Source license.
         attribution: Required attribution text.
         is_enabled: Whether loads use this source.
+        is_heavy: Whether loads using this source count toward the heavy load limit.
         updated_at: When the row was last changed.
     """
 
@@ -250,6 +255,7 @@ class SourceRead(BaseModel):
     license: str | None
     attribution: str | None
     is_enabled: bool
+    is_heavy: bool
     updated_at: datetime
 
 

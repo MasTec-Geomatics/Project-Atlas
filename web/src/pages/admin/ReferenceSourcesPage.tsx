@@ -10,6 +10,7 @@ import {
   Radio,
   Select,
   Stack,
+  Switch,
   Table,
   Text,
   TextInput,
@@ -80,6 +81,7 @@ interface FormValues {
   license: string;
   attribution: string;
   isEnabled: boolean;
+  isHeavy: boolean;
 }
 
 const EMPTY_FORM: FormValues = {
@@ -99,6 +101,7 @@ const EMPTY_FORM: FormValues = {
   license: "",
   attribution: "",
   isEnabled: true,
+  isHeavy: false,
 };
 
 /** Whether a name can be a layer: lowercase `schema.table`, such as `energy.pipelines`. */
@@ -127,6 +130,7 @@ function formFromSource(source: SourceRead): FormValues {
     license: source.license ?? "",
     attribution: source.attribution ?? "",
     isEnabled: source.is_enabled,
+    isHeavy: source.is_heavy,
   };
 }
 
@@ -316,6 +320,7 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
       license: form.license || null,
       attribution: form.attribution || null,
       is_enabled: form.isEnabled,
+      is_heavy: form.isHeavy,
     };
     if (editing) {
       update.mutate({ sourceId: editing.id, data: settings });
@@ -519,6 +524,12 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
         description="Loads use only enabled sources"
         checked={form.isEnabled}
         onChange={(event) => setForm({ ...form, isEnabled: event.currentTarget.checked })}
+      />
+
+      <Switch
+        label="Heavy"
+        checked={form.isHeavy}
+        onChange={(event) => setForm({ ...form, isHeavy: event.currentTarget.checked })}
       />
 
       {save.isError && (
@@ -748,6 +759,7 @@ export function ReferenceSourcesPage() {
                   <col className={classes.linkColumn} />
                   <col className={classes.formatColumn} />
                   <col className={classes.enabledColumn} />
+                  <col className={classes.enabledColumn} />
                   <col className={classes.editColumn} />
                 </colgroup>
                 <Table.Thead>
@@ -757,6 +769,7 @@ export function ReferenceSourcesPage() {
                     <Table.Th>Link</Table.Th>
                     <Table.Th>Format</Table.Th>
                     <Table.Th>Enabled</Table.Th>
+                    <Table.Th>Heavy</Table.Th>
                     <Table.Th>
                       <VisuallyHidden>Edit</VisuallyHidden>
                     </Table.Th>
@@ -772,6 +785,7 @@ export function ReferenceSourcesPage() {
                       </Table.Td>
                       <Table.Td>{source.format}</Table.Td>
                       <Table.Td>{source.is_enabled ? "Yes" : "No"}</Table.Td>
+                      <Table.Td>{source.is_heavy ? "Yes" : "No"}</Table.Td>
                       <Table.Td>
                         <Button
                           variant="default"

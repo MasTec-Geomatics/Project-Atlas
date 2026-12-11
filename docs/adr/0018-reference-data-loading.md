@@ -109,9 +109,12 @@ Several loads run at once, across every load request:
   load holds a database connection while it copies, and the cluster's connections are shared with the API and QGIS.
 - **Provider limit:** at most `REFERENCE_LOADS_PER_HOST` loads run at once against one provider's server (default 3).
   `REFERENCE_HOST_LOAD_LIMITS` sets a server's own limit, at least 1; the RRC (`mft.rrc.texas.gov`) gets 1, because it refuses
-  connections when it gets more. A load starts only when both limits have room, so a server at its limit doesn't hold
+  connections when it gets more. A load needs room under both limits, so a server at its limit doesn't hold
   up loads for other servers. Only running loads have a thread, so there are never more load threads than
   `REFERENCE_MAX_LOADS`, however many loads are queued.
+- **Heavy-load limit:** at most `REFERENCE_MAX_HEAVY_LOADS` loads with a heavy source run at once (default 1).
+  Mark memory-intensive sources **Heavy** in the admin page. A load counts toward this limit if any of its sources
+  are heavy. Other loads can start while a heavy load waits, subject to the overall and provider limits.
 - **One download per link:** loads that share a link, such as five states' counties from one national file, wait while
   the first one downloads it, then all read the same kept file at once. The download is deleted after the last load
   using it finishes, unless one of them failed.

@@ -250,6 +250,7 @@ export type SourceCreateKeep = { [key: string]: string[] } | null;
  *     license: Source license.
  *     attribution: Required attribution text.
  *     is_enabled: Whether loads use this source.
+ *     is_heavy: Whether loads using this source count toward the heavy load limit.
  */
 export interface SourceCreate {
   layer: string;
@@ -267,6 +268,7 @@ export interface SourceCreate {
   license?: string | null;
   attribution?: string | null;
   is_enabled?: boolean;
+  is_heavy?: boolean;
 }
 
 export type SourceReadKeep = { [key: string]: string[] } | null;
@@ -288,6 +290,7 @@ export type SourceReadKeep = { [key: string]: string[] } | null;
  *     license: Source license.
  *     attribution: Required attribution text.
  *     is_enabled: Whether loads use this source.
+ *     is_heavy: Whether loads using this source count toward the heavy load limit.
  *     updated_at: When the row was last changed.
  */
 export interface SourceRead {
@@ -304,6 +307,7 @@ export interface SourceRead {
   license: string | null;
   attribution: string | null;
   is_enabled: boolean;
+  is_heavy: boolean;
   updated_at: string;
 }
 
@@ -323,6 +327,7 @@ export type SourceUpdateKeep = { [key: string]: string[] } | null;
  *     license: Source license.
  *     attribution: Required attribution text.
  *     is_enabled: Whether loads use this source.
+ *     is_heavy: Whether loads using this source count toward the heavy load limit.
  */
 export interface SourceUpdate {
   download_url?: string | null;
@@ -335,6 +340,7 @@ export interface SourceUpdate {
   license?: string | null;
   attribution?: string | null;
   is_enabled?: boolean | null;
+  is_heavy?: boolean;
 }
 
 export type SourcesCheckEventStage =

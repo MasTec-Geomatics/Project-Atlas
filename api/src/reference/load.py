@@ -307,6 +307,7 @@ class Load:
         file_name: For a share, the files to load, such as ``pipeline{county}.zip``.
         source_signature: Fingerprint of the effective source settings captured at planning.
         federal_only: Whether the load was planned from federal sources only.
+        is_heavy: Whether this source counts toward the heavy load limit.
     """
 
     layer: str
@@ -320,6 +321,7 @@ class Load:
     file_name: str | None = None
     source_signature: str | None = None
     federal_only: bool = False
+    is_heavy: bool = False
 
 
 def fill(text_value: str, state: str) -> str:
@@ -483,6 +485,7 @@ def plan_loads(
             },
             clip_to_state=source.clip_to_state,
             file_name=None if source.file_name is None else fill(source.file_name, state),
+            is_heavy=source.is_heavy,
             federal_only=federal_only,
         )
         for source in sources
@@ -576,7 +579,11 @@ def run_loads(
     LINKS.add(queued)
     for group in (outlines, others):
         futures = [
-            SCHEDULER.submit(load_hosts(loads), partial(run_plan, engine, loads, run_of[id(loads)]))
+            SCHEDULER.submit(
+                load_hosts(loads),
+                partial(run_plan, engine, loads, run_of[id(loads)]),
+                is_heavy=any(source.is_heavy for source in loads),
+            )
             for loads in group
         ]
         for loads, future in zip(group, futures, strict=True):
@@ -677,39 +684,43 @@ def host_limit(host: str) -> int:
     return HOST_LOAD_LIMITS.get(host, settings.reference_loads_per_host)
 
 
-# A queued load: every server it reads from, the work to run, and its future.
-QueuedLoad = tuple[Sequence[str], Callable[[], None], Future[None]]
+# A queued load: its servers, work, future, and whether it needs a heavy slot.
+QueuedLoad = tuple[Sequence[str], Callable[[], None], Future[None], bool]
 
 
 class LoadScheduler:
-    """Start each load once the total limit and every server it reads from have room.
+    """Start each load when the total, per-host, and applicable heavy limits have room.
 
     Loads wait in one queue, in the order they were asked for. Whenever a load is queued
     or one finishes, the queue is read from the front, and each load that fits is started
-    on its own thread. A load whose server is at its limit is skipped, so it doesn't hold
-    up loads for other servers. Only running loads have a thread, so there are never more
+    on its own thread. A load waiting for a host or heavy slot is skipped so other loads
+    can start. Only running loads have a thread, so there are never more
     than ``reference_max_loads`` load threads, however many loads are queued.
     """
 
     def __init__(self) -> None:
         self._queue: list[QueuedLoad] = []
         self._running = 0
+        self._running_heavy = 0
         self._running_on: dict[str, int] = defaultdict(int)
         self._lock = threading.Lock()
 
-    def submit(self, hosts: Sequence[str], work: Callable[[], None]) -> Future[None]:
+    def submit(
+        self, hosts: Sequence[str], work: Callable[[], None], *, is_heavy: bool
+    ) -> Future[None]:
         """Queue a load and return its future, starting it now if there's room.
 
         Args:
             hosts: Every provider server the load reads from.
             work: The load to run.
+            is_heavy: Whether the load uses at least one heavy source.
 
         Returns:
             The future that holds the load's result or error.
         """
         future: Future[None] = Future()
         with self._lock:
-            self._queue.append((hosts, work, future))
+            self._queue.append((hosts, work, future, is_heavy))
             self._start_what_fits()
         return future
 
@@ -721,13 +732,19 @@ class LoadScheduler:
         """Start every queued load that has room, in queue order. Holds ``_lock``."""
         waiting: list[QueuedLoad] = []
         for queued in self._queue:
-            hosts, _, future = queued
-            if self._running >= settings.reference_max_loads or not self._fits(hosts):
+            hosts, _, future, is_heavy = queued
+            if (
+                self._running >= settings.reference_max_loads
+                or (is_heavy and self._running_heavy >= settings.reference_max_heavy_loads)
+                or not self._fits(hosts)
+            ):
                 waiting.append(queued)
                 continue
             if not future.set_running_or_notify_cancel():
                 continue
             self._running += 1
+            if is_heavy:
+                self._running_heavy += 1
             for host in hosts:
                 self._running_on[host] += 1
             # A daemon thread, so stopping the API doesn't wait for a load. A load stopped
@@ -737,7 +754,7 @@ class LoadScheduler:
 
     def _run(self, queued: QueuedLoad) -> None:
         """Run one load, then free its room and start whatever now fits."""
-        hosts, work, future = queued
+        hosts, work, future, is_heavy = queued
         try:
             work()
         except BaseException as error:
@@ -747,6 +764,8 @@ class LoadScheduler:
         finally:
             with self._lock:
                 self._running -= 1
+                if is_heavy:
+                    self._running_heavy -= 1
                 for host in hosts:
                     self._running_on[host] -= 1
                     if not self._running_on[host]:

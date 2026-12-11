@@ -28,6 +28,7 @@ Table public.sources {
   license text
   attribution text
   is_enabled boolean [not null, default: true]
+  is_heavy boolean [not null, default: false]
   updated_at timestamptz [not null, default: `now()`]
 
   indexes {
