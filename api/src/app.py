@@ -1,10 +1,14 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import sentry_sdk
 import structlog
 from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 from fastapi_swagger_ui_theme import setup_swagger_ui_theme
+from prometheus_fastapi_instrumentator import Instrumentator, metrics
+from sentry_sdk.integrations.logging import LoggingIntegration
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.core.config import settings
@@ -15,6 +19,23 @@ from src.reference.api import router as reference_router
 from src.reference.load import fail_interrupted_runs, failure_details
 
 configure_logging(settings.app_env, settings.root_log_level, settings.log_dir)
+if settings.sentry_dsn:
+    sentry_sdk.init(
+        dsn=settings.sentry_dsn.get_secret_value(),
+        environment=settings.app_env,
+        release=PROJECT_VERSION,
+        traces_sample_rate=settings.sentry_traces_sample_rate,
+        integrations=[LoggingIntegration(level=None, event_level=logging.ERROR)],
+        data_collection={
+            "stack_frame_variables": False,
+            "user_info": False,
+            "http_bodies": [],
+            "http_headers": {"request": {"mode": "off"}},
+            "cookies": {"mode": "off"},
+            "url_query_params": {"mode": "off"},
+            "database_query_data": False,
+        },
+    )
 
 log = structlog.get_logger(__name__)
 
@@ -90,3 +111,10 @@ def health_check() -> dict[str, str]:
 
 
 app.include_router(api_v1)
+
+instrumentator = Instrumentator(
+    should_group_status_codes=False,
+    excluded_handlers=[r"^/metrics$", r"^/api/health$"],
+)
+instrumentator.add(metrics.requests(), metrics.latency())
+instrumentator.instrument(app).expose(app, include_in_schema=False)

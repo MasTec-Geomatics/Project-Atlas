@@ -80,6 +80,7 @@ import structlog
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from geoalchemy2 import Geometry
+from prometheus_client import Counter, Gauge
 from psycopg.conninfo import make_conninfo
 from pydantic import SecretStr
 from sqlalchemy import (
@@ -120,6 +121,12 @@ from src.reference.share import Share, ShareError, open_share, stream_file
 from src.reference.state_codes import STATE_FIPS
 
 log = structlog.get_logger(__name__)
+
+LOADS_RUNNING = Gauge("atlas_loads_running", "Reference loads occupying scheduler slots.")
+LOADS_QUEUED = Gauge("atlas_loads_queued", "Reference loads waiting in the scheduler queue.")
+LOADS_FINISHED = Counter(
+    "atlas_loads_finished", "Reference loads recorded as finished.", ["status", "layer"]
+)
 
 STAGING_SCHEMA = "staging"
 
@@ -734,24 +741,28 @@ class LoadScheduler:
             # that way is recorded as failed when the API starts again.
             threading.Thread(target=self._run, args=(queued,), daemon=True).start()
         self._queue = waiting
+        LOADS_RUNNING.set(self._running)
+        LOADS_QUEUED.set(len(waiting))
 
     def _run(self, queued: QueuedLoad) -> None:
         """Run one load, then free its room and start whatever now fits."""
         hosts, work, future = queued
+        error: BaseException | None = None
         try:
             work()
-        except BaseException as error:
-            future.set_exception(error)
-        else:
+        except BaseException as caught:
+            error = caught
+        with self._lock:
+            self._running -= 1
+            for host in hosts:
+                self._running_on[host] -= 1
+                if not self._running_on[host]:
+                    del self._running_on[host]
+            self._start_what_fits()
+        if error is None:
             future.set_result(None)
-        finally:
-            with self._lock:
-                self._running -= 1
-                for host in hosts:
-                    self._running_on[host] -= 1
-                    if not self._running_on[host]:
-                        del self._running_on[host]
-                self._start_what_fits()
+        else:
+            future.set_exception(error)
 
 
 SCHEDULER = LoadScheduler()
@@ -977,12 +988,14 @@ def cancel_run(engine: Engine, run_id: int) -> bool:
         ``False`` when the load isn't queued, or isn't running in this API process.
     """
     with engine.begin() as connection:
-        result = connection.execute(
+        layer = connection.scalar(
             update(LoadRun)
             .where(LoadRun.id == run_id, LoadRun.status == "queued")
             .values(status="canceled", finished_at=func.now())
+            .returning(LoadRun.layer)
         )
-    if result.rowcount:
+    if layer is not None:
+        LOADS_FINISHED.labels(status="canceled", layer=layer).inc()
         log.info("load_canceled", run_id=run_id, queued=True)
         return True
     return cancel_load(run_id)
@@ -1238,6 +1251,7 @@ def run_layer_until_deadline(
                     raise LoadDeadlineError(too_long_message()) from error
                 raise
             check_load_deadline(ends)
+        LOADS_FINISHED.labels(status="succeeded", layer=layer).inc()
         run_log.info("load_succeeded", rows_loaded=rows_loaded)
     except LoadCanceledError:
         run_log.info("load_canceled", error_category="user_cancellation")
@@ -2578,7 +2592,7 @@ def fail_interrupted_runs(engine: Engine) -> int:
         How many loads were recorded as failed.
     """
     with engine.begin() as connection:
-        result = connection.execute(
+        layers = connection.scalars(
             update(LoadRun)
             .where(LoadRun.status.in_(("queued", "running")))
             .values(
@@ -2589,10 +2603,13 @@ def fail_interrupted_runs(engine: Engine) -> int:
                 error="The API restarted during this load.",
                 finished_at=func.now(),
             )
-        )
-    if result.rowcount:
-        log.warning("interrupted_loads_failed", count=result.rowcount)
-    return result.rowcount
+            .returning(LoadRun.layer)
+        ).all()
+    for layer in layers:
+        LOADS_FINISHED.labels(status="failed", layer=layer).inc()
+    if layers:
+        log.warning("interrupted_loads_failed", count=len(layers))
+    return len(layers)
 
 
 def finish_run(
@@ -2604,7 +2621,9 @@ def finish_run(
 ) -> None:
     """Record a failed or canceled load once its work has stopped."""
     with engine.begin() as connection:
-        finalize_run(connection, run_id, status=status, error=error)
+        layer = finalize_run(connection, run_id, status=status, error=error)
+    if layer is not None:
+        LOADS_FINISHED.labels(status=status, layer=layer).inc()
 
 
 def finalize_run(
@@ -2616,9 +2635,9 @@ def finalize_run(
     source_signature: str | None = None,
     rows_loaded: int | None = None,
     error: str | None = None,
-) -> None:
-    """Record the outcome inside the caller's transaction."""
-    result = connection.execute(
+) -> str | None:
+    """Record the outcome inside the caller's transaction and return the updated layer."""
+    layer = connection.scalar(
         update(LoadRun)
         # A disconnect during commit can leave the client unsure whether the swap and
         # its success row committed. A later failure update must preserve a terminal row.
@@ -2634,9 +2653,11 @@ def finalize_run(
             error=error,
             finished_at=func.clock_timestamp(),
         )
+        .returning(LoadRun.layer)
     )
-    if status == "succeeded" and result.rowcount != 1:
+    if status == "succeeded" and layer is None:
         raise LoadError("The load run changed before the replacement data could be committed.")
+    return layer
 
 
 @dataclass(frozen=True)
