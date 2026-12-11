@@ -80,6 +80,7 @@ import structlog
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from geoalchemy2 import Geometry
+from prometheus_client import Counter, Gauge
 from psycopg.conninfo import make_conninfo
 from pydantic import SecretStr
 from sqlalchemy import (
@@ -120,6 +121,12 @@ from src.reference.share import Share, ShareError, open_share, stream_file
 from src.reference.state_codes import STATE_FIPS
 
 log = structlog.get_logger(__name__)
+
+LOADS_RUNNING = Gauge("atlas_loads_running", "Reference loads occupying scheduler slots.")
+LOADS_QUEUED = Gauge("atlas_loads_queued", "Reference loads waiting in the scheduler queue.")
+LOADS_FINISHED = Counter(
+    "atlas_loads_finished", "Reference loads recorded as finished.", ["status", "layer"]
+)
 
 STAGING_SCHEMA = "staging"
 
@@ -746,6 +753,7 @@ class LoadScheduler:
                     future,
                     any(source.is_heavy for source in loads),
                 )
+            LOADS_QUEUED.set(len(self._pending))
         # A cancel racing this read either appears in the snapshot or removes the
         # registered entry itself. Neither path can restore a removed entry.
         live: set[int] = set()
@@ -763,6 +771,7 @@ class LoadScheduler:
             for run_id in futures.keys() - live:
                 with self._lock:
                     queued = self._pending.pop(run_id, None)
+                    LOADS_QUEUED.set(len(self._pending))
                 self._release_queued(run_id, queued)
         return futures
 
@@ -780,16 +789,20 @@ class LoadScheduler:
         queued = None
         try:
             with engine.begin() as connection:
-                result = connection.execute(
+                layer = connection.scalar(
                     update(LoadRun)
                     .where(LoadRun.id == run_id, LoadRun.status == "queued")
                     .values(status="canceled", finished_at=func.now())
+                    .returning(LoadRun.layer)
                 )
-            canceled = bool(result.rowcount)
+            canceled = layer is not None
+            if layer is not None:
+                LOADS_FINISHED.labels(status="canceled", layer=layer).inc()
         finally:
             with self._lock:
                 if canceled:
                     queued = self._pending.pop(run_id, None)
+                    LOADS_QUEUED.set(len(self._pending))
                     if run_id in self._queue:
                         self._queue.remove(run_id)
                 self._canceling[run_id] -= 1
@@ -836,17 +849,18 @@ class LoadScheduler:
             # that way is recorded as failed when the API starts again.
             threading.Thread(target=self._run, args=(queued,), daemon=True).start()
         self._queue = waiting
+        LOADS_RUNNING.set(self._running)
+        LOADS_QUEUED.set(len(self._pending))
 
     def _run(self, queued: QueuedLoad) -> None:
         """Run one load, then free its room and start whatever now fits."""
         hosts, is_heavy = queued.hosts, queued.is_heavy
+        error: BaseException | None = None
         try:
             queued.work()
-        except BaseException as error:
-            queued.future.set_exception(error)
-        else:
-            queued.future.set_result(None)
-        finally:
+        except BaseException as caught:
+            error = caught
+        try:
             with self._lock:
                 self._running -= 1
                 if is_heavy:
@@ -856,6 +870,11 @@ class LoadScheduler:
                     if not self._running_on[host]:
                         del self._running_on[host]
                 self._start_what_fits()
+        finally:
+            if error is None:
+                queued.future.set_result(None)
+            else:
+                queued.future.set_exception(error)
 
 
 SCHEDULER = LoadScheduler()
@@ -1300,6 +1319,7 @@ def run_layer_until_deadline(
     run = LayerRun(engine, run_id)
     run_log.info("load_started", sources=len(loads))
     cancel_token = LOAD_CANCEL.set(cancel)
+    success_update_written = False
     try:
         settings.reference_work_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
@@ -1337,8 +1357,8 @@ def run_layer_until_deadline(
                 if getattr(error.orig, "sqlstate", None) in {"55P03", "57014"}:
                     raise LoadDeadlineError(too_long_message()) from error
                 raise
+            success_update_written = True
             check_load_deadline(ends)
-        run_log.info("load_succeeded", rows_loaded=rows_loaded)
     except LoadCanceledError:
         run_log.info("load_canceled", error_category="user_cancellation")
         try:
@@ -1350,6 +1370,8 @@ def run_layer_until_deadline(
         # Record interrupts as well so they do not leave a running row behind.
         if not reconcile_failed_run(engine, run.run_id, error, run_log, "load_failed"):
             raise
+    else:
+        run_log.info("load_succeeded", rows_loaded=rows_loaded)
     finally:
         LOAD_CANCEL.reset(cancel_token)
         with RUNNING_LOADS_LOCK:
@@ -1358,6 +1380,10 @@ def run_layer_until_deadline(
             drop_staged(engine, {name for _, name in run.staged})
         except SQLAlchemyError as recording_error:
             run_log.error("staging_tables_not_dropped", **failure_details(recording_error))
+    # Only the worker that wrote the terminal update counts it, once the commit has
+    # returned or reconciliation has confirmed that the run is already succeeded.
+    if success_update_written:
+        LOADS_FINISHED.labels(status="succeeded", layer=layer).inc()
     return run.downloaded
 
 
@@ -2702,7 +2728,7 @@ def fail_interrupted_runs(engine: Engine) -> int:
         How many loads were recorded as failed.
     """
     with engine.begin() as connection:
-        result = connection.execute(
+        layers = connection.scalars(
             update(LoadRun)
             .where(LoadRun.status.in_(("queued", "running")))
             .values(
@@ -2713,10 +2739,13 @@ def fail_interrupted_runs(engine: Engine) -> int:
                 error="The API restarted during this load.",
                 finished_at=func.now(),
             )
-        )
-    if result.rowcount:
-        log.warning("interrupted_loads_failed", count=result.rowcount)
-    return result.rowcount
+            .returning(LoadRun.layer)
+        ).all()
+    for layer in layers:
+        LOADS_FINISHED.labels(status="failed", layer=layer).inc()
+    if layers:
+        log.warning("interrupted_loads_failed", count=len(layers))
+    return len(layers)
 
 
 def finish_run(
@@ -2728,7 +2757,9 @@ def finish_run(
 ) -> None:
     """Record a failed or canceled load once its work has stopped."""
     with engine.begin() as connection:
-        finalize_run(connection, run_id, status=status, error=error)
+        layer = finalize_run(connection, run_id, status=status, error=error)
+    if layer is not None:
+        LOADS_FINISHED.labels(status=status, layer=layer).inc()
 
 
 def finalize_run(
@@ -2740,9 +2771,9 @@ def finalize_run(
     source_signature: str | None = None,
     rows_loaded: int | None = None,
     error: str | None = None,
-) -> None:
-    """Record the outcome inside the caller's transaction."""
-    result = connection.execute(
+) -> str | None:
+    """Record the outcome inside the caller's transaction and return the updated layer."""
+    layer = connection.scalar(
         update(LoadRun)
         # A disconnect during commit can leave the client unsure whether the swap and
         # its success row committed. A later failure update must preserve a terminal row.
@@ -2758,9 +2789,11 @@ def finalize_run(
             error=error,
             finished_at=func.clock_timestamp(),
         )
+        .returning(LoadRun.layer)
     )
-    if status == "succeeded" and result.rowcount != 1:
+    if status == "succeeded" and layer is None:
         raise LoadError("The load run changed before the replacement data could be committed.")
+    return layer
 
 
 @dataclass(frozen=True)

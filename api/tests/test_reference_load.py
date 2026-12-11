@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from prometheus_client import REGISTRY
 from sqlalchemy import (
     Connection,
     Engine,
@@ -1491,6 +1492,16 @@ def test_lost_commit_response_uses_persisted_load_outcome(
     monkeypatch.setattr(load, "finalize_run", mark_success)
     monkeypatch.setattr(clean_engine, "begin", lose_commit_response)
     monkeypatch.setattr(clean_engine, "connect", connect_after_commit)
+
+    def succeeded_count() -> float:
+        return (
+            REGISTRY.get_sample_value(
+                "atlas_loads_finished_total", {"status": "succeeded", "layer": layer}
+            )
+            or 0.0
+        )
+
+    before = succeeded_count()
     if confirm_status:
         load_states(clean_engine, layer, ["TX"])
         assert "load_success_confirmed" in events(caplog)
@@ -1501,6 +1512,7 @@ def test_lost_commit_response_uses_persisted_load_outcome(
         assert unknown["original_error"]["error_category"] == "database_connectivity_failure"
         assert unknown["original_error"]["error_location"] != unknown["error_location"]
 
+    assert succeeded_count() - before == int(confirm_status)
     assert "load_failed" not in events(caplog)
     assert rows(clean_engine, select(LoadRun.status)) == [("succeeded",), ("succeeded",)]
 

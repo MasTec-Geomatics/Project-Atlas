@@ -84,6 +84,10 @@ class Settings(BaseSettings):
         api_port: Port the API listens on.
         log_level: Overrides the level ``app_env`` picks; empty means no override.
         log_dir: Folder for the rotating JSON log file.
+        sentry_dsn: Sentry project DSN. Empty or unset disables error reporting and tracing.
+        sentry_traces_sample_rate: Fraction of traces to send, from 0 to 1. Defaults to 0.
+        metrics_bearer_token: Bearer token the Prometheus collector sends to scrape the API.
+            An empty or unset token disables scrapes.
     """
 
     model_config = SettingsConfigDict(
@@ -121,6 +125,9 @@ class Settings(BaseSettings):
     api_port: int
     log_level: LogLevel | None = None
     log_dir: Path
+    sentry_dsn: SecretStr | None = None
+    sentry_traces_sample_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    metrics_bearer_token: SecretStr | None = None
 
     @field_validator("log_level", mode="before")
     @classmethod
