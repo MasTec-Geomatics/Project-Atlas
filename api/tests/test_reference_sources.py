@@ -866,6 +866,7 @@ def test_legacy_load_version_equality_does_not_verify_source(
     [
         ({"attribution": "Updated credit"}, False),
         ({"license": "Updated license"}, False),
+        ({"is_heavy": True}, False),
         ({"source_layer": "new_layer"}, True),
         ({"keep": {"name": ["selected"]}}, True),
     ],
@@ -902,4 +903,7 @@ def test_create_edit_and_list_heavy_source(api_engine: Engine) -> None:
     assert edited.status_code == 200
     assert edited.json()["is_heavy"] is False
     assert client.patch(source_url, json={"is_heavy": True}).json()["is_heavy"] is True
+    unchanged = client.patch(source_url, json={"attribution": "Updated credit"})
+    assert unchanged.status_code == 200
+    assert unchanged.json()["is_heavy"] is True
     assert [source["is_heavy"] for source in client.get(URL).json()] == [False, True]

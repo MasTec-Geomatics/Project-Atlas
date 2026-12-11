@@ -548,12 +548,11 @@ def run_loads(
     """Run each layer and state's loads, several at once, downloading each link only once.
 
     ``boundaries.states`` loads run first, because loads cut at the state line read the
-    state outlines. The rest then run up to ``reference_max_loads`` at once across every
-    request, and up to each provider server's limit at once. A load starts only when both
-    are free, so a server at its limit doesn't hold up loads for other servers. Loads
-    that share a link wait while the first one downloads
-    it, then read the same kept file. A link's download is deleted once every load using
-    it has finished, unless one of them failed.
+    state outlines. Across requests in this process, loads share the overall and per-host
+    limits. Plans with a heavy source also share the heavy limit. A load waiting for a
+    slot lets other loads start when they fit. Loads that share a link wait while the first
+    one downloads it, then read the same kept file. A link's download is deleted once every load
+    using it has finished, unless one of them failed.
 
     A load canceled while it's queued never starts.
 
