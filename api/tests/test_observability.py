@@ -178,7 +178,7 @@ def test_running_queued_and_canceled_load_metrics(
 ) -> None:
     with TestClient(app) as client:
         before = Scrape(client)
-        with second_load_waiting(api_engine, provider, monkeypatch):
+        with second_load_waiting(api_engine, provider, monkeypatch, FIRST):
             during = Scrape(client)
             for name in ("atlas_loads_running", "atlas_loads_queued"):
                 assert any(sample.name == name for sample in during.samples)

@@ -103,15 +103,22 @@ If the download or staging fails, every state that uses that link is recorded as
 
 ### Loads at the Same Time
 
-Several loads run at once, across every load request:
+Several loads run at once. The API process shares these limits across its load requests:
 
 - **Overall limit:** at most `REFERENCE_MAX_LOADS` loads run at once (default 4), across every request. Each running
   load holds a database connection while it copies, and the cluster's connections are shared with the API and QGIS.
 - **Provider limit:** at most `REFERENCE_LOADS_PER_HOST` loads run at once against one provider's server (default 3).
   `REFERENCE_HOST_LOAD_LIMITS` sets a server's own limit, at least 1; the RRC (`mft.rrc.texas.gov`) gets 1, because it refuses
-  connections when it gets more. A load starts only when both limits have room, so a server at its limit doesn't hold
+  connections when it gets more. A load needs room under both limits, so a server at its limit doesn't hold
   up loads for other servers. Only running loads have a thread, so there are never more load threads than
   `REFERENCE_MAX_LOADS`, however many loads are queued.
+- **Heavy-load limit:** at most `REFERENCE_MAX_HEAVY_LOADS` loads with a heavy source run at once (default 1).
+  Set `REFERENCE_SOURCE_MAINTAINER_TOKEN` in the API environment and give the token to source maintainers.
+  Maintainers enter it when changing **Heavy** in the admin page or send it in the
+  `X-Reference-Maintainer-Token` header when writing the classification through the API.
+  Mark memory-intensive sources **Heavy** in the admin page. A load counts toward this limit if any of its sources
+  are heavy. Other loads can start while a heavy load waits, subject to the overall and provider limits.
+  The classification is set when the load is requested. See [Recovering queued loads after a Heavy change](#recovering-queued-loads-after-a-heavy-change).
 - **One download per link:** loads that share a link, such as five states' counties from one national file, wait while
   the first one downloads it, then all read the same kept file at once. The download is deleted after the last load
   using it finishes, unless one of them failed.
@@ -123,6 +130,56 @@ Several loads run at once, across every load request:
   minutes.
 - **One swap per layer at a time:** two states of the same layer can stage at once, but their swaps take turns, so they
   don't both create the table or add the same column.
+
+### Recovering Queued Loads After a Heavy Change
+
+1. If replacing a `boundaries.states` run, pause new load requests for that state. Wait for every in-flight
+   `POST /api/v1/reference/loads` that includes the state to finish before listing active runs.
+   Record the affected run IDs, layers, states, and `federal_only` values from `GET /api/v1/reference/loads`.
+   Save the Heavy change before submitting replacement requests.
+2. Before canceling a `boundaries.states` run, record and cancel every other queued or running load for the
+   state, across all requests and both `federal_only` modes. Use **Cancel** on **Load layers** or send
+   `POST /api/v1/reference/loads/{run_id}/cancel` for the recorded ID. A queued run keeps its planned clipping
+   settings, which the load list does not show.
+   Use `GET /api/v1/reference/loads` to verify each recorded run by ID. Proceed only when each is terminal
+   (`canceled`, `failed`, or `succeeded`). A run missing from this endpoint may have been superseded. Verify
+   its terminal status by ID in `public.load_runs` before proceeding. If a run has reached swapping, let it
+   finish. Record every pair from this step for retry after verifying the replacement outline, even if its run
+   finished while you were canceling loads. The original request can release its dependents as soon as its
+   outline run ends, even while the replacement is still queued.
+3. Cancel the outline run and any other affected runs still active. Verify their terminal status by run ID before
+   resubmitting. Submit replacement outlines in their own request, keeping each run's original `federal_only`
+   value. Use `GET /api/v1/reference/loads` to identify each new outline run ID and confirm it reports
+   `status: succeeded` and `rows_loaded > 0`. Then verify the needed outline in the reference database.
+   For Texas, run:
+
+   ```sql
+   SELECT count(*) AS outline_rows,
+          count(*) FILTER (
+              WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
+                AND ST_Dimension(geom) = 2 AND ST_IsValid(geom)
+          ) AS usable_rows
+   FROM boundaries.states
+   WHERE state = 'TX';
+   ```
+
+   Confirm that both counts are equal and greater than zero for each needed state. Keep dependent retries on hold
+   if either check fails. An empty or unusable replacement rolls back, preserving the published outline.
+   Correct the outline source or filter and retry the outline first.
+
+4. Resubmit the remaining affected pairs in their original mode. For only the canceled states of a federal-only
+   batch, send those exact pairs with `federal_only: true` to `POST /api/v1/reference/loads`. For example, if Texas
+   and Louisiana were canceled for wetlands, send:
+
+   ```json
+   [
+     {"layer": "hydro.wetlands", "state": "TX", "federal_only": true},
+     {"layer": "hydro.wetlands", "state": "LA", "federal_only": true}
+   ]
+   ```
+
+   Individual state selections on **Load layers** use the normal state-first mode. Choose **All states (Federal only)**
+   only when deliberately rerunning the entire layer, including states that already succeeded.
 
 ### Checking a Link
 

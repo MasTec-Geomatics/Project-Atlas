@@ -7,9 +7,11 @@ import {
   Drawer,
   Group,
   Progress,
+  PasswordInput,
   Radio,
   Select,
   Stack,
+  Switch,
   Table,
   Text,
   TextInput,
@@ -80,6 +82,7 @@ interface FormValues {
   license: string;
   attribution: string;
   isEnabled: boolean;
+  isHeavy: boolean;
 }
 
 const EMPTY_FORM: FormValues = {
@@ -99,6 +102,7 @@ const EMPTY_FORM: FormValues = {
   license: "",
   attribution: "",
   isEnabled: true,
+  isHeavy: false,
 };
 
 /** Whether a name can be a layer: lowercase `schema.table`, such as `energy.pipelines`. */
@@ -127,6 +131,7 @@ function formFromSource(source: SourceRead): FormValues {
     license: source.license ?? "",
     attribution: source.attribution ?? "",
     isEnabled: source.is_enabled,
+    isHeavy: source.is_heavy,
   };
 }
 
@@ -225,8 +230,13 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
   const checkAbort = useRef<AbortController | null>(null);
   useEffect(() => () => checkAbort.current?.abort(), []);
 
-  const create = useReferenceCreateSource({ mutation: { onSuccess: onSaved } });
-  const update = useReferenceUpdateSource({ mutation: { onSuccess: onSaved } });
+  const [maintainerToken, setMaintainerToken] = useState("");
+  const changesHeavy = form.isHeavy !== (editing?.is_heavy ?? false);
+  const request = changesHeavy
+    ? { headers: { "X-Reference-Maintainer-Token": maintainerToken } }
+    : undefined;
+  const create = useReferenceCreateSource({ mutation: { onSuccess: onSaved }, request });
+  const update = useReferenceUpdateSource({ mutation: { onSuccess: onSaved }, request });
   const save = editing ? update : create;
 
   const federal = form.state === FEDERAL;
@@ -318,10 +328,21 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
       is_enabled: form.isEnabled,
     };
     if (editing) {
-      update.mutate({ sourceId: editing.id, data: settings });
+      update.mutate({
+        sourceId: editing.id,
+        data: {
+          ...settings,
+          ...(changesHeavy ? { is_heavy: form.isHeavy } : {}),
+        },
+      });
     } else {
       create.mutate({
-        data: { layer: form.layer, state: federal ? null : form.state, ...settings },
+        data: {
+          layer: form.layer,
+          state: federal ? null : form.state,
+          ...settings,
+          is_heavy: form.isHeavy,
+        },
       });
     }
   }
@@ -521,6 +542,31 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
         onChange={(event) => setForm({ ...form, isEnabled: event.currentTarget.checked })}
       />
 
+      <Switch
+        label="Heavy"
+        description="Applies when a load is requested."
+        checked={form.isHeavy}
+        onChange={(event) => setForm({ ...form, isHeavy: event.currentTarget.checked })}
+      />
+      {changesHeavy && (
+        <PasswordInput
+          label="Source maintainer token"
+          value={maintainerToken}
+          onChange={(event) => setMaintainerToken(event.currentTarget.value)}
+          required
+        />
+      )}
+      {editing && (
+        <Anchor
+          size="sm"
+          href="https://github.com/MasTec-Geomatics/Project-Atlas/blob/main/docs/adr/0018-reference-data-loading.md#recovering-queued-loads-after-a-heavy-change"
+          target="_blank"
+          rel="noreferrer"
+        >
+          Recover queued loads after a Heavy change
+        </Anchor>
+      )}
+
       {save.isError && (
         <Alert color="var(--color-rust)" title="The source wasn't saved">
           {errorMessage(save.error)}
@@ -530,7 +576,7 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
       <Group justify="flex-end">
         <Button
           onClick={submit}
-          disabled={form.format === null || !shareReady}
+          disabled={form.format === null || !shareReady || (changesHeavy && !maintainerToken)}
           loading={save.isPending}
         >
           Save
@@ -748,6 +794,7 @@ export function ReferenceSourcesPage() {
                   <col className={classes.linkColumn} />
                   <col className={classes.formatColumn} />
                   <col className={classes.enabledColumn} />
+                  <col className={classes.enabledColumn} />
                   <col className={classes.editColumn} />
                 </colgroup>
                 <Table.Thead>
@@ -757,6 +804,7 @@ export function ReferenceSourcesPage() {
                     <Table.Th>Link</Table.Th>
                     <Table.Th>Format</Table.Th>
                     <Table.Th>Enabled</Table.Th>
+                    <Table.Th>Heavy</Table.Th>
                     <Table.Th>
                       <VisuallyHidden>Edit</VisuallyHidden>
                     </Table.Th>
@@ -772,6 +820,7 @@ export function ReferenceSourcesPage() {
                       </Table.Td>
                       <Table.Td>{source.format}</Table.Td>
                       <Table.Td>{source.is_enabled ? "Yes" : "No"}</Table.Td>
+                      <Table.Td>{source.is_heavy ? "Yes" : "No"}</Table.Td>
                       <Table.Td>
                         <Button
                           variant="default"

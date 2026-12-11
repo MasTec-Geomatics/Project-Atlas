@@ -451,6 +451,29 @@ def test_missing_keep_field_leaves_the_layer_alone(
     assert rows(clean_engine, select(states.c.name)) == [("Texas",)]
 
 
+def test_empty_outline_replacement_preserves_live_outline(
+    clean_engine: Engine, provider: Provider
+) -> None:
+    add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
+    with clean_engine.begin() as connection:
+        connection.execute(
+            update(Source)
+            .where(Source.layer == "boundaries.states")
+            .values(keep={"STUSPS": ["no-match"]})
+        )
+
+    with pytest.raises(LoadError, match="replacement outline for TX"):
+        load_states(clean_engine, "boundaries.states", ["TX"])
+
+    for name in ("boundaries.states", "boundaries.states_tx"):
+        outline = loaded_table(name, "name")
+        assert rows(clean_engine, select(outline.c.name)) == [("Texas",)]
+    assert rows(clean_engine, select(LoadRun.status).order_by(LoadRun.id)) == [
+        ("succeeded",),
+        ("failed",),
+    ]
+
+
 def test_no_source(clean_engine: Engine) -> None:
     """A layer with no enabled source for the state can't be planned."""
     with pytest.raises(LoadError, match=r"No enabled source for hydro\.wetlands in TX"):
@@ -1312,6 +1335,14 @@ def test_swap_deadline_rolls_back_replacement(
 ) -> None:
     add_state_outlines(clean_engine, provider.url, provider.folder, ["TX"])
     layer = "boundaries.states"
+    [source] = plan_loads(clean_engine, layer, "TX")
+    with clean_engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE staging.deadline_outline AS "
+                "SELECT stusps, geom FROM boundaries.states"
+            )
+        )
     if blocker == "slow_delete":
         with clean_engine.begin() as connection:
             connection.execute(
@@ -1337,7 +1368,7 @@ def test_swap_deadline_rolls_back_replacement(
                 token = load.LOAD_DEADLINE.set(time.monotonic() + 0.5)
                 try:
                     with pytest.raises(load.LoadDeadlineError) as raised:
-                        load.swap(waiter, layer, "TX", [])
+                        load.swap(waiter, layer, "TX", [(source, "deadline_outline")])
                 finally:
                     load.LOAD_DEADLINE.reset(token)
         if blocker == "slow_delete":
@@ -1345,8 +1376,9 @@ def test_swap_deadline_rolls_back_replacement(
             assert isinstance(cause, OperationalError)
             assert getattr(cause.orig, "sqlstate", None) == "57014"
     finally:
-        if blocker == "slow_delete":
-            with clean_engine.begin() as connection:
+        with clean_engine.begin() as connection:
+            connection.execute(text("DROP TABLE staging.deadline_outline"))
+            if blocker == "slow_delete":
                 connection.execute(text("DROP TRIGGER slow_delete ON boundaries.states"))
                 connection.execute(text("DROP FUNCTION staging.slow_delete()"))
 

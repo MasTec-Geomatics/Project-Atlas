@@ -49,6 +49,7 @@ class Source(ReferenceBase):
     license: Mapped[str | None]
     attribution: Mapped[str | None]
     is_enabled: Mapped[bool] = mapped_column(server_default="true")
+    is_heavy: Mapped[bool] = mapped_column(server_default="false")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
