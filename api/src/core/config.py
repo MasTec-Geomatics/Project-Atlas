@@ -71,6 +71,7 @@ class Settings(BaseSettings):
         reference_work_dir: Folder where reference loads download and unzip source files.
         reference_max_loads: How many reference loads run at once, across every request.
         reference_max_heavy_loads: How many loads with a heavy source may run at once.
+        reference_source_maintainer_token: Credential required to change Heavy classification.
         reference_loads_per_host: How many reference loads run at once against one
             provider's server, unless ``reference_host_load_limits`` sets its own.
         reference_host_load_limits: Provider servers with their own limit, by host name,
@@ -112,6 +113,7 @@ class Settings(BaseSettings):
     reference_work_dir: Path
     reference_max_loads: PositiveInt = 4
     reference_max_heavy_loads: PositiveInt = 1
+    reference_source_maintainer_token: SecretStr | None = None
     reference_loads_per_host: PositiveInt = 3
     reference_host_load_limits: dict[str, PositiveInt] = {"mft.rrc.texas.gov": 1}
     reference_load_timeout: PositiveInt = 6 * 60 * 60

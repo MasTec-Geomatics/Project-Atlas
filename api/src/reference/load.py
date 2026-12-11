@@ -721,6 +721,7 @@ class LoadScheduler:
     def __init__(self) -> None:
         self._pending: dict[int, QueuedLoad] = {}
         self._queue: list[int] = []
+        self._canceling: dict[int, int] = defaultdict(int)
         self._running = 0
         self._running_heavy = 0
         self._running_on: dict[str, int] = defaultdict(int)
@@ -733,23 +734,11 @@ class LoadScheduler:
         if not plans:
             return {}
         futures: dict[int, Future[None]] = {}
+        LINKS.add([loads for _, loads in plans])
         with self._lock:
-            with engine.connect() as connection:
-                live = set(
-                    connection.scalars(
-                        select(LoadRun.id).where(
-                            LoadRun.id.in_([run_id for run_id, _ in plans]),
-                            LoadRun.status == "queued",
-                        )
-                    )
-                )
-            LINKS.add([loads for run_id, loads in plans if run_id in live])
             for run_id, loads in plans:
                 future: Future[None] = Future()
                 futures[run_id] = future
-                if run_id not in live:
-                    future.set_result(None)
-                    continue
                 self._pending[run_id] = QueuedLoad(
                     loads,
                     load_hosts(loads),
@@ -757,6 +746,24 @@ class LoadScheduler:
                     future,
                     any(source.is_heavy for source in loads),
                 )
+        # A cancel racing this read either appears in the snapshot or removes the
+        # registered entry itself. Neither path can restore a removed entry.
+        live: set[int] = set()
+        try:
+            with engine.connect() as connection:
+                live = set(
+                    connection.scalars(
+                        select(LoadRun.id).where(
+                            LoadRun.id.in_(list(futures)),
+                            LoadRun.status == "queued",
+                        )
+                    )
+                )
+        finally:
+            for run_id in futures.keys() - live:
+                with self._lock:
+                    queued = self._pending.pop(run_id, None)
+                self._release_queued(run_id, queued)
         return futures
 
     def submit(self, run_ids: Sequence[int]) -> None:
@@ -768,21 +775,38 @@ class LoadScheduler:
     def cancel_queued(self, engine: Engine, run_id: int) -> bool:
         """Commit the queued cancellation before releasing its future and links."""
         with self._lock:
+            self._canceling[run_id] += 1
+        canceled = False
+        queued = None
+        try:
             with engine.begin() as connection:
                 result = connection.execute(
                     update(LoadRun)
                     .where(LoadRun.id == run_id, LoadRun.status == "queued")
                     .values(status="canceled", finished_at=func.now())
                 )
-            if not result.rowcount:
-                return False
-            queued = self._pending.pop(run_id, None)
-            if queued is not None:
-                if run_id in self._queue:
-                    self._queue.remove(run_id)
+            canceled = bool(result.rowcount)
+        finally:
+            with self._lock:
+                if canceled:
+                    queued = self._pending.pop(run_id, None)
+                    if run_id in self._queue:
+                        self._queue.remove(run_id)
+                self._canceling[run_id] -= 1
+                if not self._canceling[run_id]:
+                    del self._canceling[run_id]
+                    if run_id in self._queue:
+                        self._start_what_fits()
+            self._release_queued(run_id, queued)
+        return canceled
+
+    @staticmethod
+    def _release_queued(run_id: int, queued: QueuedLoad | None) -> None:
+        if queued is not None:
+            try:
                 LINKS.finish(queued.loads, [], run_id=run_id, succeeded=True)
+            finally:
                 queued.future.set_result(None)
-            return True
 
     def _fits(self, hosts: Sequence[str]) -> bool:
         """Return whether a load on these servers can start now."""
@@ -795,7 +819,8 @@ class LoadScheduler:
             queued = self._pending[run_id]
             hosts, is_heavy = queued.hosts, queued.is_heavy
             if (
-                self._running >= settings.reference_max_loads
+                run_id in self._canceling
+                or self._running >= settings.reference_max_loads
                 or (is_heavy and self._running_heavy >= settings.reference_max_heavy_loads)
                 or not self._fits(hosts)
             ):
@@ -1055,6 +1080,8 @@ def cancel_run(engine: Engine, run_id: int) -> bool:
     Returns:
         ``False`` when the load isn't queued, or isn't running in this API process.
     """
+    if cancel_load(run_id):
+        return True
     if SCHEDULER.cancel_queued(engine, run_id):
         log.info("load_canceled", run_id=run_id, queued=True)
         return True
@@ -2561,14 +2588,38 @@ def swap(connection: Connection, layer: str, state: str, staged: Sequence[tuple[
             set_database_deadline(connection, ends)
             connection.execute(insert(table).from_select(columns, rows))
 
+        set_database_deadline(connection, ends)
+        rows_loaded = connection.scalar(select(func.count()).select_from(table).where(in_state))
+        if layer == STATES_LAYER:
+            set_database_deadline(connection, ends)
+            unusable = connection.scalar(
+                select(
+                    select(literal(1))
+                    .select_from(table)
+                    .where(
+                        in_state,
+                        or_(
+                            table.c.geom.is_(None),
+                            func.ST_IsEmpty(table.c.geom),
+                            func.ST_Dimension(table.c.geom) != 2,
+                            ~func.ST_IsValid(table.c.geom),
+                        ),
+                    )
+                    .exists()
+                )
+            )
+            if not rows_loaded or unusable:
+                raise LoadError(
+                    f"The replacement outline for {state} has no usable state boundary.",
+                    category="invalid_state_outline",
+                )
+
         view_schema, view_name = state_view_name(layer, state).split(".")
         view = Table(view_name, MetaData(), schema=view_schema)
         set_database_deadline(connection, ends)
         connection.execute(DropView(view, if_exists=True))
         set_database_deadline(connection, ends)
         connection.execute(CreateView(select(table).where(in_state), view_name, schema=view_schema))
-        set_database_deadline(connection, ends)
-        rows_loaded = connection.scalar(select(func.count()).select_from(table).where(in_state))
     except DBAPIError as error:
         if getattr(error.orig, "sqlstate", None) in {"55P03", "57014"}:
             raise LoadDeadlineError(too_long_message()) from error

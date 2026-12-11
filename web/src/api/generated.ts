@@ -1596,6 +1596,7 @@ export const getReferenceCreateSourceUrl = () => {
  * Args:
  *     body: The new source.
  *     engine: Engine for the reference database.
+ *     request: Request carrying the maintainer credential for a heavy source.
  *
  * Returns:
  *     The saved source.
@@ -1667,6 +1668,7 @@ export type ReferenceCreateSourceMutationVariables = { data: SourceCreate };
  * Args:
  *     body: The new source.
  *     engine: Engine for the reference database.
+ *     request: Request carrying the maintainer credential for a heavy source.
  *
  * Returns:
  *     The saved source.
@@ -1730,6 +1732,7 @@ export const getReferenceUpdateSourceUrl = (sourceId: number) => {
  *     source_id: The source's id.
  *     body: The fields to change.
  *     engine: Engine for the reference database.
+ *     request: Request carrying the maintainer credential for Heavy changes.
  *
  * Returns:
  *     The updated source.
@@ -1803,6 +1806,7 @@ export type ReferenceUpdateSourceMutationVariables = { sourceId: number; data: S
  *     source_id: The source's id.
  *     body: The fields to change.
  *     engine: Engine for the reference database.
+ *     request: Request carrying the maintainer credential for Heavy changes.
  *
  * Returns:
  *     The updated source.

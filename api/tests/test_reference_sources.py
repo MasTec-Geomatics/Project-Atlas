@@ -5,10 +5,12 @@ import json
 from compression.zstd import ZstdError
 from datetime import UTC, datetime
 from pathlib import Path
+from secrets import token_urlsafe
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import Engine, event, func, insert, select
 
 from src.app import app
@@ -38,6 +40,17 @@ NOT_CHECKED: dict[str, Any] = {
     "unchecked_count": 0,
     "updates": [],
 }
+
+
+@pytest.fixture
+def maintainer_headers(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    token = token_urlsafe()
+    monkeypatch.setattr(
+        api,
+        "settings",
+        api.settings.model_copy(update={"reference_source_maintainer_token": SecretStr(token)}),
+    )
+    return {"X-Reference-Maintainer-Token": token}
 
 
 def test_add_federal_and_state_sources(api_engine: Engine) -> None:
@@ -872,12 +885,19 @@ def test_legacy_load_version_equality_does_not_verify_source(
     ],
 )
 def test_only_retrieval_settings_invalidate_source_verification(
-    api_engine: Engine, provider: Provider, changes: dict[str, Any], *, requires_reload: bool
+    api_engine: Engine,
+    provider: Provider,
+    changes: dict[str, Any],
+    maintainer_headers: dict[str, str],
+    *,
+    requires_reload: bool,
 ) -> None:
     load_wetlands(api_engine, provider, ["TX"])
     assert load.check_sources(api_engine) == 1
     [source] = client.get(URL).json()
-    assert client.patch(f"{URL}/{source['id']}", json=changes).is_success
+    assert client.patch(
+        f"{URL}/{source['id']}", json=changes, headers=maintainer_headers
+    ).is_success
     updates = client.get(f"{URL}/checks").json()["updates"]
     if requires_reload:
         assert "source settings changed" in updates[0]["error"]
@@ -890,19 +910,37 @@ def test_only_retrieval_settings_invalidate_source_verification(
         assert updates[0]["error"] is None
 
 
-def test_create_edit_and_list_heavy_source(api_engine: Engine) -> None:
+def test_create_edit_and_list_heavy_source(
+    api_engine: Engine, maintainer_headers: dict[str, str]
+) -> None:
     default = client.post(URL, json=PLACES_SOURCE)
     assert default.status_code == 201
     assert default.json()["is_heavy"] is False
-    created = client.post(URL, json={**PLACES_SOURCE, "state": "TX", "is_heavy": True})
+    heavy = {**PLACES_SOURCE, "state": "TX", "is_heavy": True}
+    assert client.post(URL, json=heavy).status_code == 403
+    created = client.post(URL, json=heavy, headers=maintainer_headers)
     assert created.status_code == 201
     assert created.json()["is_heavy"] is True
 
     source_url = f"{URL}/{created.json()['id']}"
-    edited = client.patch(source_url, json={"is_heavy": False})
+    assert client.patch(source_url, json={"is_heavy": False}).status_code == 403
+    assert (
+        client.patch(
+            source_url,
+            json={"is_heavy": False},
+            headers={"X-Reference-Maintainer-Token": "wrong"},
+        ).status_code
+        == 403
+    )
+    edited = client.patch(source_url, json={"is_heavy": False}, headers=maintainer_headers)
     assert edited.status_code == 200
     assert edited.json()["is_heavy"] is False
-    assert client.patch(source_url, json={"is_heavy": True}).json()["is_heavy"] is True
+    assert (
+        client.patch(source_url, json={"is_heavy": True}, headers=maintainer_headers).json()[
+            "is_heavy"
+        ]
+        is True
+    )
     unchanged = client.patch(source_url, json={"attribution": "Updated credit"})
     assert unchanged.status_code == 200
     assert unchanged.json()["is_heavy"] is True

@@ -7,6 +7,7 @@ import {
   Drawer,
   Group,
   Progress,
+  PasswordInput,
   Radio,
   Select,
   Stack,
@@ -229,8 +230,13 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
   const checkAbort = useRef<AbortController | null>(null);
   useEffect(() => () => checkAbort.current?.abort(), []);
 
-  const create = useReferenceCreateSource({ mutation: { onSuccess: onSaved } });
-  const update = useReferenceUpdateSource({ mutation: { onSuccess: onSaved } });
+  const [maintainerToken, setMaintainerToken] = useState("");
+  const changesHeavy = form.isHeavy !== (editing?.is_heavy ?? false);
+  const request = changesHeavy
+    ? { headers: { "X-Reference-Maintainer-Token": maintainerToken } }
+    : undefined;
+  const create = useReferenceCreateSource({ mutation: { onSuccess: onSaved }, request });
+  const update = useReferenceUpdateSource({ mutation: { onSuccess: onSaved }, request });
   const save = editing ? update : create;
 
   const federal = form.state === FEDERAL;
@@ -326,7 +332,7 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
         sourceId: editing.id,
         data: {
           ...settings,
-          ...(form.isHeavy !== editing.is_heavy ? { is_heavy: form.isHeavy } : {}),
+          ...(changesHeavy ? { is_heavy: form.isHeavy } : {}),
         },
       });
     } else {
@@ -542,6 +548,14 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
         checked={form.isHeavy}
         onChange={(event) => setForm({ ...form, isHeavy: event.currentTarget.checked })}
       />
+      {changesHeavy && (
+        <PasswordInput
+          label="Source maintainer token"
+          value={maintainerToken}
+          onChange={(event) => setMaintainerToken(event.currentTarget.value)}
+          required
+        />
+      )}
       {editing && (
         <Anchor
           size="sm"
@@ -562,7 +576,7 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
       <Group justify="flex-end">
         <Button
           onClick={submit}
-          disabled={form.format === null || !shareReady}
+          disabled={form.format === null || !shareReady || (changesHeavy && !maintainerToken)}
           loading={save.isPending}
         >
           Save

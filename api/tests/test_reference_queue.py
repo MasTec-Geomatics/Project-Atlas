@@ -16,12 +16,13 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from threading import Event
 from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 
 from src.app import app
 from src.reference import load
@@ -133,6 +134,45 @@ def test_cancel_a_queued_load(
     assert canceled["finished_at"] is not None
     assert statuses()[SECOND]["status"] == "canceled"
     assert provider.requests("second.zip") == []
+
+
+def test_running_cancel_bypasses_stalled_queued_cancel(
+    api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with second_load_waiting(api_engine, provider, monkeypatch, FIRST) as loads:
+        entered = Event()
+        release = Event()
+
+        def stall_queued_cancel(
+            _connection: Any,
+            _cursor: Any,
+            statement: str,
+            parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            if (
+                statement.startswith("UPDATE public.load_runs")
+                and isinstance(parameters, dict)
+                and loads[SECOND]["id"] == parameters.get("id_1")
+                and "canceled" in parameters.values()
+            ):
+                entered.set()
+                assert release.wait(STALL)
+
+        event.listen(api_engine, "before_cursor_execute", stall_queued_cancel)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                queued = pool.submit(client.post, f"{URL}/{loads[SECOND]['id']}/cancel")
+                try:
+                    assert entered.wait(STALL / 2)
+                    running = pool.submit(client.post, f"{URL}/{loads[FIRST]['id']}/cancel")
+                    assert running.result(timeout=5).status_code == 202
+                finally:
+                    release.set()
+                assert queued.result(timeout=STALL).status_code == 202
+        finally:
+            event.remove(api_engine, "before_cursor_execute", stall_queued_cancel)
 
 
 def test_cancel_before_background_registration(

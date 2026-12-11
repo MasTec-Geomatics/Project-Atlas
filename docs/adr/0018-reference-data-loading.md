@@ -113,6 +113,9 @@ Several loads run at once. The API process shares these limits across its load r
   up loads for other servers. Only running loads have a thread, so there are never more load threads than
   `REFERENCE_MAX_LOADS`, however many loads are queued.
 - **Heavy-load limit:** at most `REFERENCE_MAX_HEAVY_LOADS` loads with a heavy source run at once (default 1).
+  Set `REFERENCE_SOURCE_MAINTAINER_TOKEN` in the API environment and give the token to source maintainers.
+  Maintainers enter it when changing **Heavy** in the admin page or send it in the
+  `X-Reference-Maintainer-Token` header when writing the classification through the API.
   Mark memory-intensive sources **Heavy** in the admin page. A load counts toward this limit if any of its sources
   are heavy. Other loads can start while a heavy load waits, subject to the overall and provider limits.
   The classification is set when the load is requested. See [Recovering queued loads after a Heavy change](#recovering-queued-loads-after-a-heavy-change).
@@ -161,7 +164,8 @@ Several loads run at once. The API process shares these limits across its load r
    ```
 
    Confirm that both counts are equal and greater than zero for each needed state. Keep dependent retries on hold
-   if either check fails. Correct the outline source or filter and retry the outline first.
+   if either check fails. An empty or unusable replacement rolls back, preserving the published outline.
+   Correct the outline source or filter and retry the outline first.
 
 4. Resubmit the remaining affected pairs in their original mode. For only the canceled states of a federal-only
    batch, send those exact pairs with `federal_only: true` to `POST /api/v1/reference/loads`. For example, if Texas

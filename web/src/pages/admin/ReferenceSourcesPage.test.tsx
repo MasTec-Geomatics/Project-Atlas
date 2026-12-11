@@ -110,7 +110,10 @@ describe("/admin/reference/sources heavy scheduling", () => {
     const source = await wetlandsSource();
     const concurrent = await fetch(`${sourceUrl}/${source.id}`, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Reference-Maintainer-Token": "test-reference-maintainer",
+      },
       body: JSON.stringify({ is_heavy: true }),
     });
     expect(concurrent.ok).toBe(true);
@@ -126,6 +129,10 @@ describe("/admin/reference/sources heavy scheduling", () => {
     const heavy = await screen.findByRole("switch", { name: /^Heavy\b/ });
     expect(heavy).toBeChecked();
     await user.click(heavy);
+    await user.type(
+      await screen.findByLabelText(/^Source maintainer token/),
+      "test-reference-maintainer",
+    );
     await user.click(screen.getByRole("button", save));
     await waitFor(() => expect(screen.queryByRole("button", save)).not.toBeInTheDocument());
     expect((await wetlandsSource()).is_heavy).toBe(false);

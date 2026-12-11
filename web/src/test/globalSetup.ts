@@ -170,6 +170,7 @@ export default async function setup(project: TestProject): Promise<() => Promise
         API_PORT: "8000",
         // Up to 4 loads at once, 3 on one server, as the API's own defaults.
         REFERENCE_MAX_LOADS: "4",
+        REFERENCE_SOURCE_MAINTAINER_TOKEN: "test-reference-maintainer",
         REFERENCE_LOADS_PER_HOST: "3",
         REFERENCE_HOST_LOAD_LIMITS: "{}",
         // A load stops after 10 seconds, so a slow load never holds up the next test long.
