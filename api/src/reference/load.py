@@ -752,17 +752,19 @@ class LoadScheduler:
             work()
         except BaseException as caught:
             error = caught
-        with self._lock:
-            self._running -= 1
-            for host in hosts:
-                self._running_on[host] -= 1
-                if not self._running_on[host]:
-                    del self._running_on[host]
-            self._start_what_fits()
-        if error is None:
-            future.set_result(None)
-        else:
-            future.set_exception(error)
+        try:
+            with self._lock:
+                self._running -= 1
+                for host in hosts:
+                    self._running_on[host] -= 1
+                    if not self._running_on[host]:
+                        del self._running_on[host]
+                self._start_what_fits()
+        finally:
+            if error is None:
+                future.set_result(None)
+            else:
+                future.set_exception(error)
 
 
 SCHEDULER = LoadScheduler()
@@ -1213,6 +1215,7 @@ def run_layer_until_deadline(
     run = LayerRun(engine, run_id)
     run_log.info("load_started", sources=len(loads))
     cancel_token = LOAD_CANCEL.set(cancel)
+    success_update_written = False
     try:
         settings.reference_work_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
@@ -1250,9 +1253,8 @@ def run_layer_until_deadline(
                 if getattr(error.orig, "sqlstate", None) in {"55P03", "57014"}:
                     raise LoadDeadlineError(too_long_message()) from error
                 raise
+            success_update_written = True
             check_load_deadline(ends)
-        LOADS_FINISHED.labels(status="succeeded", layer=layer).inc()
-        run_log.info("load_succeeded", rows_loaded=rows_loaded)
     except LoadCanceledError:
         run_log.info("load_canceled", error_category="user_cancellation")
         try:
@@ -1264,6 +1266,8 @@ def run_layer_until_deadline(
         # Record interrupts as well so they do not leave a running row behind.
         if not reconcile_failed_run(engine, run.run_id, error, run_log, "load_failed"):
             raise
+    else:
+        run_log.info("load_succeeded", rows_loaded=rows_loaded)
     finally:
         LOAD_CANCEL.reset(cancel_token)
         with RUNNING_LOADS_LOCK:
@@ -1272,6 +1276,10 @@ def run_layer_until_deadline(
             drop_staged(engine, {name for _, name in run.staged})
         except SQLAlchemyError as recording_error:
             run_log.error("staging_tables_not_dropped", **failure_details(recording_error))
+    # Only the worker that wrote the terminal update counts it, once the commit has
+    # returned or reconciliation has confirmed that the run is already succeeded.
+    if success_update_written:
+        LOADS_FINISHED.labels(status="succeeded", layer=layer).inc()
     return run.downloaded
 
 

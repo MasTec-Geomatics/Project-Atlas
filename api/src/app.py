@@ -1,14 +1,18 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from hmac import compare_digest
+from typing import Annotated
 
 import sentry_sdk
 import structlog
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from fastapi.routing import APIRoute
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi_swagger_ui_theme import setup_swagger_ui_theme
 from prometheus_fastapi_instrumentator import Instrumentator, metrics
 from sentry_sdk.integrations.logging import LoggingIntegration
+from sentry_sdk.integrations.stdlib import StdlibIntegration
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.core.config import settings
@@ -26,6 +30,8 @@ if settings.sentry_dsn:
         release=PROJECT_VERSION,
         traces_sample_rate=settings.sentry_traces_sample_rate,
         integrations=[LoggingIntegration(level=None, event_level=logging.ERROR)],
+        # The SDK puts subprocess arguments into both breadcrumbs and span names.
+        disabled_integrations=[StdlibIntegration],
         data_collection={
             "stack_frame_variables": False,
             "user_info": False,
@@ -112,9 +118,27 @@ def health_check() -> dict[str, str]:
 
 app.include_router(api_v1)
 
+
+def require_metrics_token(
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))
+    ],
+) -> None:
+    """Limit direct scrapes to a collector with the configured bearer token."""
+    token = settings.metrics_bearer_token
+    if not token:
+        raise HTTPException(status_code=404)
+    if credentials is None or not compare_digest(
+        credentials.credentials.encode(), token.get_secret_value().encode()
+    ):
+        raise HTTPException(status_code=401, headers={"WWW-Authenticate": "Bearer"})
+
+
 instrumentator = Instrumentator(
     should_group_status_codes=False,
     excluded_handlers=[r"^/metrics$", r"^/api/health$"],
 )
 instrumentator.add(metrics.requests(), metrics.latency())
-instrumentator.instrument(app).expose(app, include_in_schema=False)
+instrumentator.instrument(app).expose(
+    app, include_in_schema=False, dependencies=[Depends(require_metrics_token)]
+)
