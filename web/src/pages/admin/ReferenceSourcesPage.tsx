@@ -538,10 +538,20 @@ function SourceForm({ editing, layers, states, onSaved }: SourceFormProps) {
 
       <Switch
         label="Heavy"
-        description="Applies to new load requests. On Load layers, cancel and resubmit affected queued loads."
+        description="Applies when a load is requested."
         checked={form.isHeavy}
         onChange={(event) => setForm({ ...form, isHeavy: event.currentTarget.checked })}
       />
+      {editing && (
+        <Anchor
+          size="sm"
+          href="https://github.com/MasTec-Geomatics/Project-Atlas/blob/main/docs/adr/0018-reference-data-loading.md#recovering-queued-loads-after-a-heavy-change"
+          target="_blank"
+          rel="noreferrer"
+        >
+          Recover queued loads after a Heavy change
+        </Anchor>
+      )}
 
       {save.isError && (
         <Alert color="var(--color-rust)" title="The source wasn't saved">

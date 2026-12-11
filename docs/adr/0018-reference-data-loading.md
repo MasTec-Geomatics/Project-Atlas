@@ -115,9 +115,7 @@ Several loads run at once, across every load request:
 - **Heavy-load limit:** at most `REFERENCE_MAX_HEAVY_LOADS` loads with a heavy source run at once (default 1).
   Mark memory-intensive sources **Heavy** in the admin page. A load counts toward this limit if any of its sources
   are heavy. Other loads can start while a heavy load waits, subject to the overall and provider limits.
-  The classification is set when the load is requested. To apply a Heavy change to affected queued loads, save the
-  change, use **Cancel** on **Load layers**, wait for cancellation, and submit the same loads again in the same mode.
-  If a load starts before it can be canceled, cancel it before swapping or let it finish before resubmitting.
+  The classification is set when the load is requested. See [Recovering queued loads after a Heavy change](#recovering-queued-loads-after-a-heavy-change).
 - **One download per link:** loads that share a link, such as five states' counties from one national file, wait while
   the first one downloads it, then all read the same kept file at once. The download is deleted after the last load
   using it finishes, unless one of them failed.
@@ -129,6 +127,32 @@ Several loads run at once, across every load request:
   minutes.
 - **One swap per layer at a time:** two states of the same layer can stage at once, but their swaps take turns, so they
   don't both create the table or add the same column.
+
+### Recovering Queued Loads After a Heavy Change
+
+1. Record the affected run IDs, layers, states, and `federal_only` values from `GET /api/v1/reference/loads`.
+   Save the Heavy change before submitting replacement requests.
+2. If replacing a `boundaries.states` run, stop submitting loads that need its outline. Cancel affected queued or
+   running loads that clip to that state's outline **before** canceling the outline, including dependents in other
+   requests. On **Load layers**, wait for them to show **Canceled**. If a dependent has reached swapping, let it finish
+   and include it in the later retry if it needs the replacement outline. The original request can release its
+   dependents as soon as its original outline run ends, even if a replacement is still queued.
+3. Use **Cancel** on **Load layers** for the other affected queued runs and wait for cancellation. If a run has
+   already started, cancel it before swapping or let it finish. Submit any replacement outlines in their own
+   request and confirm that each needed outline shows **Succeeded** before submitting dependent retries.
+4. Resubmit the remaining affected pairs in their original mode. For only the canceled states of a federal-only
+   batch, send those exact pairs with `federal_only: true` to `POST /api/v1/reference/loads`. For example, if Texas
+   and Louisiana were canceled for wetlands, send:
+
+   ```json
+   [
+     {"layer": "hydro.wetlands", "state": "TX", "federal_only": true},
+     {"layer": "hydro.wetlands", "state": "LA", "federal_only": true}
+   ]
+   ```
+
+   Individual state selections on **Load layers** use the normal state-first mode. Choose **All states (Federal only)**
+   only when deliberately rerunning the entire layer, including states that already succeeded.
 
 ### Checking a Link
 
