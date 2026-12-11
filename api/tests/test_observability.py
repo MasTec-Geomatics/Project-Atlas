@@ -2,6 +2,8 @@
 
 import json
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ from sentry_sdk.envelope import Envelope
 from sentry_sdk.transport import Transport
 from sqlalchemy import Engine
 
+from src import app as app_module
 from src.app import app
 from src.core import config, logging
 from src.core.project import PROJECT_VERSION
@@ -62,6 +65,11 @@ def test_sentry_startup(dsn: str | None, monkeypatch: pytest.MonkeyPatch) -> Non
 
         assert calls == 1
         log = structlog.get_logger(__name__)
+        query_value = "-".join(("private", "service", "query"))
+        subprocess.run(
+            [sys.executable, "-c", "pass", f"https://example.invalid/service?key={query_value}"],
+            check=True,
+        )
         log.error("load_failed", layer="boundaries.counties")
         try:
             local_password = "-".join(("sensitive", "local", "value"))
@@ -71,6 +79,7 @@ def test_sentry_startup(dsn: str | None, monkeypatch: pytest.MonkeyPatch) -> Non
             log.exception("load_exception")
 
         [plain, exception] = transport.events
+        assert query_value not in json.dumps(plain)
         assert "load_failed" in str(plain["logentry"])
         assert plain["level"] == "error"
         assert plain["environment"] == config.settings.app_env
@@ -85,9 +94,23 @@ def test_sentry_startup(dsn: str | None, monkeypatch: pytest.MonkeyPatch) -> Non
         sentry_sdk.get_global_scope().set_client(previous_client)
 
 
+METRICS_HEADERS = {"Authorization": "Bearer test-collector-token"}
+
+
+@pytest.fixture
+def metrics_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        app_module,
+        "settings",
+        config.settings.model_copy(
+            update={"metrics_bearer_token": SecretStr("test-collector-token")}
+        ),
+    )
+
+
 class Scrape:
     def __init__(self, client: TestClient) -> None:
-        response = client.get("/metrics")
+        response = client.get("/metrics", headers=METRICS_HEADERS)
         assert response.status_code == 200
         self.samples = [
             sample
@@ -104,9 +127,11 @@ class Scrape:
         )
 
 
-@pytest.mark.usefixtures("api_engine")
+@pytest.mark.usefixtures("api_engine", "metrics_token")
 def test_http_metrics() -> None:
     with TestClient(app) as client:
+        assert client.get("/metrics").status_code == 401
+        assert client.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 401
         before = Scrape(client)
         assert client.get(STATES_URL).status_code == 200
         assert client.get("/api/health").status_code == 200
@@ -121,6 +146,16 @@ def test_http_metrics() -> None:
         )
 
 
+@pytest.mark.usefixtures("api_engine")
+def test_metrics_disabled_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        app_module, "settings", config.settings.model_copy(update={"metrics_bearer_token": None})
+    )
+    with TestClient(app) as client:
+        assert client.get("/metrics", headers=METRICS_HEADERS).status_code == 404
+
+
+@pytest.mark.usefixtures("metrics_token")
 def test_finished_load_metrics(api_engine: Engine, provider: Provider) -> None:
     add_counties(api_engine, provider)
     add_source(api_engine, layer=FIRST, download_url=f"{provider.url}/missing.zip")
@@ -137,6 +172,7 @@ def test_finished_load_metrics(api_engine: Engine, provider: Provider) -> None:
             assert after.value(name, **labels) - before.value(name, **labels) == 1
 
 
+@pytest.mark.usefixtures("metrics_token")
 def test_running_queued_and_canceled_load_metrics(
     api_engine: Engine, provider: Provider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
